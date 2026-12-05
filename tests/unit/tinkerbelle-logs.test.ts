@@ -35,7 +35,7 @@ describe('where a log comes from', () => {
 
   test('a container and a pod have the runtime log or the file', () => {
     expect(logCommand({ kind: 'docker', container: 'web', directory: '/app' }, { from: 'runtime', lines: 50 })).toEqual(['docker', 'logs', '--follow', '--tail', '50', 'web'])
-    expect(logCommand({ kind: 'docker', container: 'web', directory: '/app' }, { from: 'file' })).toEqual(['docker', 'exec', 'web', 'sh', '-c', 'tail -n 200 -F "$(ls -t \'/app/storage/logs\'/*.log 2>/dev/null | head -n 1)"'])
+    expect(logCommand({ kind: 'docker', container: 'web', directory: '/app' }, { from: 'file' })).toEqual(['docker', 'exec', 'web', 'sh', '-c', 'f="$(ls -t \'/app/storage/logs\'/*.log 2>/dev/null | head -n 1)"; [ -n "$f" ] || f=\'/app/storage/logs/stacks.log\'; tail -n 200 -F "$f"'])
     expect(logCommand({ kind: 'kube', pod: 'api-0', namespace: 'prod', container: 'app', directory: '/app' }, { from: 'runtime' }))
       .toEqual(['kubectl', '--namespace', 'prod', 'logs', '--follow', '--tail=200', 'api-0', '-c', 'app'])
   })

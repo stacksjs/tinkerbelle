@@ -1,7 +1,9 @@
 import type { Subprocess } from 'bun'
+import type { TinkerCompletionItem } from './protocol'
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 import process from 'node:process'
+import { pathToFileURL } from 'node:url'
 import { SETTLED_DECLARATION, type TypeView, typeView } from './type-view'
 
 /**
@@ -38,6 +40,77 @@ export interface Diagnostic {
   to: Position
   message: string
   severity: 'error' | 'warning' | 'info'
+}
+
+/** Convert a 0-based `{ line, column }` editor position into a character offset inside `text`. */
+export function offsetAtPosition(text: string, at: Position): number {
+  const lines = text.split('\n')
+  const line = Math.max(0, Math.min(at.line, lines.length - 1))
+  let offset = 0
+  for (let index = 0; index < line; index++)
+    offset += lines[index]!.length + 1
+  return offset + Math.max(0, Math.min(at.column, lines[line]!.length))
+}
+
+const RUNTIME_COMPLETION_KINDS: Record<string, string> = {
+  model: 'class',
+  variable: 'variable',
+  global: 'constant',
+  method: 'method',
+  property: 'property',
+  keyword: 'keyword',
+}
+
+/**
+ * Merge static TypeScript LSP completions with live completions from the booted session.
+ * Live session variables and models fill in names created in earlier REPL runs and work on
+ * remote targets (SSH, Docker, Kubernetes) where no local language server is running.
+ */
+export function mergeCompletions(lspItems: CompletionEntry[], runtimeItems: TinkerCompletionItem[]): CompletionEntry[] {
+  if (!runtimeItems.length)
+    return lspItems
+  const seen = new Set<string>()
+  const merged: CompletionEntry[] = []
+
+  // Keep live session variables and models ahead when they are not already offered by LSP,
+  // while preserving LSP's rich typed entries whenever both know the same symbol.
+  const lspByLabel = new Map<string, CompletionEntry>()
+  for (const item of lspItems) {
+    if (!lspByLabel.has(item.label))
+      lspByLabel.set(item.label, item)
+  }
+
+  for (const item of runtimeItems) {
+    if ((item.kind === 'variable' || item.kind === 'model') && !lspByLabel.has(item.label) && !seen.has(item.label)) {
+      seen.add(item.label)
+      merged.push({
+        label: item.label,
+        kind: RUNTIME_COMPLETION_KINDS[item.kind] ?? 'text',
+        ...(item.detail ? { detail: item.detail } : {}),
+        sort: item.kind === 'variable' ? `0_${item.label}` : `1_${item.label}`,
+      })
+    }
+  }
+
+  for (const item of lspItems) {
+    if (seen.has(item.label))
+      continue
+    seen.add(item.label)
+    merged.push(item)
+  }
+
+  for (const item of runtimeItems) {
+    if (seen.has(item.label))
+      continue
+    seen.add(item.label)
+    merged.push({
+      label: item.label,
+      kind: RUNTIME_COMPLETION_KINDS[item.kind] ?? 'text',
+      ...(item.detail ? { detail: item.detail } : {}),
+    })
+  }
+
+  return merged.slice(0, 400)
 }
 
 const COMPLETION_KINDS: Record<number, string> = {
@@ -85,9 +158,9 @@ const SESSION_GLOBALS = [
 ].join('\n')
 
 export class LanguageService {
-  private proc: Subprocess<'pipe', 'pipe', 'pipe'>
+  private proc: Subprocess<'pipe', 'pipe', 'ignore'>
   private nextId = 1
-  private pending = new Map<number, { resolve: (value: unknown) => void, reject: (error: Error) => void }>()
+  private pending = new Map<number, { resolve: (value: unknown) => void, reject: (error: Error) => void, timer: ReturnType<typeof setTimeout> }>()
   private ready: Promise<void>
   private version = 0
   private opened = false
@@ -99,19 +172,23 @@ export class LanguageService {
   readonly uri: string
 
   constructor(readonly root: string, binary: string, document = 'app/__tinkerbelle_scratch__.ts') {
-    this.uri = `file://${join(root, document)}`
-    this.proc = Bun.spawn([binary, '--lsp', '--stdio'], { cwd: root, stdin: 'pipe', stdout: 'pipe', stderr: 'pipe' })
+    const rootUri = pathToFileURL(root).href
+    this.uri = pathToFileURL(join(root, document)).href
+    // Ignore stderr so a verbose LSP server can never fill the 64 KB pipe buffer and deadlock.
+    this.proc = Bun.spawn([binary, '--lsp', '--stdio'], { cwd: root, stdin: 'pipe', stdout: 'pipe', stderr: 'ignore' })
     void this.read()
     void this.proc.exited.then(() => {
       this.closed = true
-      for (const waiting of this.pending.values())
+      for (const waiting of this.pending.values()) {
+        clearTimeout(waiting.timer)
         waiting.reject(new Error('The language server stopped.'))
+      }
       this.pending.clear()
     })
     this.ready = this.request('initialize', {
       processId: process.pid,
-      rootUri: `file://${root}`,
-      workspaceFolders: [{ uri: `file://${root}`, name: 'project' }],
+      rootUri,
+      workspaceFolders: [{ uri: rootUri, name: 'project' }],
       capabilities: {
         textDocument: {
           completion: { completionItem: { snippetSupport: false, labelDetailsSupport: true } },
@@ -133,17 +210,28 @@ export class LanguageService {
         if (header < 0)
           break
         const length = Number(/Content-Length: (\d+)/i.exec(buffer.subarray(0, header).toString())?.[1] ?? Number.NaN)
-        if (Number.isNaN(length)) {
+        if (Number.isNaN(length) || length < 0) {
           buffer = buffer.subarray(header + 4)
           continue
         }
         if (buffer.length < header + 4 + length)
           break
-        const message = JSON.parse(buffer.subarray(header + 4, header + 4 + length).toString()) as { id?: number, method?: string, result?: unknown, error?: { message: string } }
+        const payload = buffer.subarray(header + 4, header + 4 + length).toString()
         buffer = buffer.subarray(header + 4 + length)
+        let message: { id?: number, method?: string, result?: unknown, error?: { message: string } }
+        try {
+          message = JSON.parse(payload) as { id?: number, method?: string, result?: unknown, error?: { message: string } }
+        }
+        catch {
+          continue
+        }
+        if (!message || typeof message !== 'object')
+          continue
         if (message.id !== undefined && !message.method) {
           const waiting = this.pending.get(message.id)
           this.pending.delete(message.id)
+          if (waiting)
+            clearTimeout(waiting.timer)
           if (message.error)
             waiting?.reject(new Error(message.error.message))
           else
@@ -169,12 +257,17 @@ export class LanguageService {
     this.send({ method, params })
   }
 
-  private request(method: string, params: unknown): Promise<unknown> {
+  private request(method: string, params: unknown, timeoutMs = 15_000): Promise<unknown> {
     if (this.closed)
       return Promise.reject(new Error('The language server stopped.'))
     const id = this.nextId++
     return new Promise((resolve, reject) => {
-      this.pending.set(id, { resolve, reject })
+      const timer = setTimeout(() => {
+        this.pending.delete(id)
+        reject(new Error(`The language server did not answer "${method}" within ${timeoutMs} ms.`))
+      }, timeoutMs)
+      timer.unref?.()
+      this.pending.set(id, { resolve, reject, timer })
       this.send({ id, method, params })
     })
   }

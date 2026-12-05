@@ -41,14 +41,23 @@ const craft = Bun.spawn([
 
 void agent.windowReady.then(() => process.stderr.write('[tinkerbelle] window connected\n'))
 
-const shutdown = (): void => {
-  agent.stop()
-  craft.kill()
+let shuttingDown = false
+const shutdown = async (): Promise<void> => {
+  if (shuttingDown)
+    return
+  shuttingDown = true
+  try {
+    craft.kill()
+  }
+  catch {
+    // Already exited.
+  }
+  await agent.stop().catch(() => {})
   process.exit(0)
 }
-process.on('SIGINT', shutdown)
-process.on('SIGTERM', shutdown)
+process.on('SIGINT', () => { void shutdown() })
+process.on('SIGTERM', () => { void shutdown() })
 
 const code = await craft.exited
-agent.stop()
+await agent.stop().catch(() => {})
 process.exit(code ?? 0)

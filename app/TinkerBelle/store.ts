@@ -1,7 +1,7 @@
 import { Database } from 'bun:sqlite'
 import { mkdirSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { dirname, join } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
 
 /**
  * What TinkerBelle remembers on this machine: what was run, saved snippets, and
@@ -27,6 +27,7 @@ export interface Snippet {
   code: string
   /** The project a snippet belongs to, or null for one available everywhere. */
   connection: string | null
+  tags?: string[]
   createdAt: string
   updatedAt: string
 }
@@ -96,6 +97,9 @@ export class Store {
       this.db.exec('ALTER TABLE connections ADD COLUMN spec TEXT')
     if (!columns.includes('location'))
       this.db.exec('ALTER TABLE connections ADD COLUMN location TEXT')
+    const snippetCols = (this.db.query('PRAGMA table_info(snippets)').all() as Array<{ name: string }>).map(column => column.name)
+    if (!snippetCols.includes('tags'))
+      this.db.exec('ALTER TABLE snippets ADD COLUMN tags TEXT')
   }
 
   /** Record a run. Running the same code again moves it to the top instead of repeating it. */
@@ -142,14 +146,22 @@ export class Store {
       this.db.exec('DELETE FROM history')
   }
 
-  saveSnippet(input: { id?: number, title: string, code: string, connection?: string | null }): Snippet {
+  saveSnippet(input: { id?: number, title: string, code: string, connection?: string | null, tags?: string[] }): Snippet | undefined {
     const now = new Date().toISOString()
     const title = input.title.trim() || 'Untitled'
-    if (input.id) {
-      this.db.query('UPDATE snippets SET title = ?, code = ?, connection = ?, updated_at = ? WHERE id = ?').run(title, input.code, input.connection ?? null, now, input.id)
-      return this.snippet(input.id)!
+    const normalizedTags = Array.isArray(input.tags)
+      ? [...new Set(input.tags.map(t => String(t).trim()).filter(Boolean))].slice(0, 20)
+      : undefined
+    const tagsJson = normalizedTags !== undefined ? JSON.stringify(normalizedTags) : null
+    if (input.id !== undefined) {
+      const existing = this.snippet(input.id)
+      if (!existing)
+        return undefined
+      const nextTags = normalizedTags !== undefined ? tagsJson : (existing.tags?.length ? JSON.stringify(existing.tags) : null)
+      this.db.query('UPDATE snippets SET title = ?, code = ?, connection = ?, tags = ?, updated_at = ? WHERE id = ?').run(title, input.code, input.connection ?? null, nextTags, now, input.id)
+      return this.snippet(input.id)
     }
-    const created = this.db.query('INSERT INTO snippets (title, code, connection, created_at, updated_at) VALUES (?, ?, ?, ?, ?) RETURNING id').get(title, input.code, input.connection ?? null, now, now) as { id: number }
+    const created = this.db.query('INSERT INTO snippets (title, code, connection, tags, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?) RETURNING id').get(title, input.code, input.connection ?? null, tagsJson, now, now) as { id: number }
     return this.snippet(created.id)!
   }
 
@@ -159,11 +171,23 @@ export class Store {
   }
 
   private toSnippet(row: Record<string, unknown>): Snippet {
+    let tags: string[] | undefined
+    if (typeof row.tags === 'string' && row.tags) {
+      try {
+        const parsed = JSON.parse(row.tags)
+        if (Array.isArray(parsed))
+          tags = parsed.map(String).filter(Boolean)
+      }
+      catch {
+        tags = undefined
+      }
+    }
     return {
       id: row.id as number,
       title: row.title as string,
       code: row.code as string,
       connection: (row.connection as string | null) ?? null,
+      ...(tags && tags.length ? { tags } : {}),
       createdAt: row.created_at as string,
       updatedAt: row.updated_at as string,
     }
@@ -228,6 +252,30 @@ export class Store {
 
   setSetting(key: string, value: unknown): void {
     this.db.query('INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value').run(key, JSON.stringify(value))
+  }
+
+  trustedProjects(): string[] {
+    const stored = this.setting<unknown>('trusted.projects', [])
+    return Array.isArray(stored) ? stored.filter((item): item is string => typeof item === 'string' && Boolean(item)) : []
+  }
+
+  isProjectTrusted(root: string): boolean {
+    const canonical = resolve(root)
+    return this.trustedProjects().includes(canonical)
+  }
+
+  trustProject(root: string): string[] {
+    const canonical = resolve(root)
+    const next = [...new Set([...this.trustedProjects(), canonical])]
+    this.setSetting('trusted.projects', next)
+    return next
+  }
+
+  untrustProject(root: string): string[] {
+    const canonical = resolve(root)
+    const next = this.trustedProjects().filter(item => item !== canonical)
+    this.setSetting('trusted.projects', next)
+    return next
   }
 
   close(): void {

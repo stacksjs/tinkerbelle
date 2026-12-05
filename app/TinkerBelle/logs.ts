@@ -1,6 +1,6 @@
 import type { Connection } from './targets'
 import { existsSync, readdirSync, statSync } from 'node:fs'
-import { join, resolve } from 'node:path'
+import { isAbsolute, join, resolve, sep } from 'node:path'
 import { kubectlArguments, sshArguments } from './remote'
 
 /**
@@ -96,25 +96,40 @@ export interface LogSource {
   file?: string
 }
 
+// eslint-disable-next-line no-control-regex
+const LOG_HAS_CONTROL = /[\x00-\x1F\x7F]/
+const LOG_HAS_TRAVERSAL = /(?:^|\/)\.\.(?:\/|$)/
+
 /** The command that follows a target's log. Undefined when the target has no such log (the sandbox). */
 export function logCommand(connection: Connection, source: LogSource): string[] | undefined {
   const lines = String(Math.min(Math.max(source.lines ?? 200, 0), 5000))
-  if (source.file !== undefined && (source.file.includes('\n') || source.file.startsWith('-')))
+  if (source.file !== undefined && (LOG_HAS_CONTROL.test(source.file) || source.file.startsWith('-')))
     return undefined
 
   if (connection.kind === 'sandbox')
     return undefined
   if (connection.kind === 'local') {
     const root = resolve(connection.path)
+    if (source.file !== undefined && isAbsolute(source.file))
+      return undefined
     const file = source.file ?? (newestLogFile(root) ? join(LOG_DIRECTORY, newestLogFile(root)!) : join(LOG_DIRECTORY, 'stacks.log'))
-    return ['tail', '-n', lines, '-F', join(root, file)]
+    const target = resolve(root, file)
+    // Enforce canonical containment within the project root (blocks `../` and absolute escapes).
+    if (target !== root && !target.startsWith(`${root}${sep}`))
+      return undefined
+    return ['tail', '-n', lines, '-F', target]
   }
 
+  if (source.file !== undefined && (source.file.startsWith('/') || LOG_HAS_TRAVERSAL.test(source.file)))
+    return undefined
+
   const directory = connection.directory.replace(/\/$/, '')
+  const fallbackLog = `${directory}/${LOG_DIRECTORY}/stacks.log`
   // On a target the newest file is chosen there, by the shell, when the follow starts.
+  // Fall back cleanly to stacks.log when storage/logs is empty so tail never receives "".
   const tail = source.file !== undefined
-    ? `tail -n ${lines} -F ${shellQuote(source.file.startsWith('/') ? source.file : `${directory}/${source.file}`)}`
-    : `tail -n ${lines} -F "$(ls -t ${shellQuote(`${directory}/${LOG_DIRECTORY}`)}/*.log 2>/dev/null | head -n 1)"`
+    ? `tail -n ${lines} -F ${shellQuote(`${directory}/${source.file}`)}`
+    : `f="$(ls -t ${shellQuote(`${directory}/${LOG_DIRECTORY}`)}/*.log 2>/dev/null | head -n 1)"; [ -n "$f" ] || f=${shellQuote(fallbackLog)}; tail -n ${lines} -F "$f"`
 
   if (connection.kind === 'docker') {
     return source.from === 'runtime'
@@ -177,6 +192,7 @@ export function followLog(command: string[], onLine: (line: LogLine) => void): {
           onLine(parseLogLine(line))
       }
     }
+    pending += decoder.decode()
     if (pending.trim() && !isError)
       onLine(parseLogLine(pending))
   }

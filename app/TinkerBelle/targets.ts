@@ -47,6 +47,10 @@ export function sandboxDirectory(): string {
 const HOSTNAME = /^[\w.-]+$/
 const SIMPLE_NAME = /^[\w.-]+$/
 const JUMP = /^[\w.@:,-]+$/
+// eslint-disable-next-line no-control-regex
+const HAS_CONTROL = /[\x00-\x1F\x7F]/
+const UNSAFE_SHELL_CHARS = /[`$;|&<>\\]/
+const HAS_TRAVERSAL = /(?:^|\/)\.\.(?:\/|$)/
 
 /**
  * Refuse a remote target whose fields could be read as something else. A host
@@ -61,12 +65,17 @@ export function validate(connection: Connection): void {
     if (value !== undefined && (!SIMPLE_NAME.test(value) || value.startsWith('-')))
       fail(`${what} may only contain letters, digits, dots, dashes and underscores.`)
   }
-  if (connection.kind === 'sandbox' || connection.kind === 'local')
+  if (connection.kind === 'sandbox')
     return
+  if (connection.kind === 'local') {
+    if (!connection.path || HAS_CONTROL.test(connection.path))
+      fail('The project path is not valid.')
+    return
+  }
 
-  if (!connection.directory?.startsWith('/'))
-    fail('Give the project directory on the target as an absolute path.')
-  if (connection.envFile !== undefined && (connection.envFile.includes('\n') || connection.envFile.startsWith('-')))
+  if (!connection.directory?.startsWith('/') || HAS_CONTROL.test(connection.directory) || UNSAFE_SHELL_CHARS.test(connection.directory))
+    fail('Give the project directory on the target as a safe absolute path.')
+  if (connection.envFile !== undefined && (HAS_CONTROL.test(connection.envFile) || UNSAFE_SHELL_CHARS.test(connection.envFile) || HAS_TRAVERSAL.test(connection.envFile) || connection.envFile.startsWith('-')))
     fail('The env file name is not valid.')
 
   if (connection.kind === 'ssh') {
@@ -77,8 +86,8 @@ export function validate(connection: Connection): void {
       fail('The port must be between 1 and 65535.')
     if (connection.jump !== undefined && (!JUMP.test(connection.jump) || connection.jump.startsWith('-')))
       fail('The jump host is not valid.')
-    if (connection.identityFile !== undefined && (!connection.identityFile.startsWith('/') || connection.identityFile.includes('\n')))
-      fail('Give the identity file as an absolute path.')
+    if (connection.identityFile !== undefined && (!connection.identityFile.startsWith('/') || HAS_CONTROL.test(connection.identityFile) || UNSAFE_SHELL_CHARS.test(connection.identityFile)))
+      fail('Give the identity file as a safe absolute path.')
     name(connection.container, 'The container')
   }
   if (connection.kind === 'docker')
@@ -89,10 +98,10 @@ export function validate(connection: Connection): void {
     name(locator.pod, 'The pod')
     name(locator.namespace, 'The namespace')
     name(locator.container, 'The container')
-    if (locator.context !== undefined && (locator.context.startsWith('-') || /\s/.test(locator.context)))
+    if (locator.context !== undefined && (locator.context.startsWith('-') || /\s/.test(locator.context) || HAS_CONTROL.test(locator.context)))
       fail('The context is not valid.')
-    if (locator.kubeconfig !== undefined && !locator.kubeconfig.startsWith('/'))
-      fail('Give the kubeconfig as an absolute path.')
+    if (locator.kubeconfig !== undefined && (!locator.kubeconfig.startsWith('/') || HAS_CONTROL.test(locator.kubeconfig) || UNSAFE_SHELL_CHARS.test(locator.kubeconfig)))
+      fail('Give the kubeconfig as a safe absolute path.')
   }
 }
 
@@ -116,7 +125,14 @@ export function summarize(connection: Connection): ConnectionSummary {
   return { kind: 'kube', label, path: connection.directory, where, key: `kube:${where}:${connection.directory}` }
 }
 
-export async function commandFor(connection: Connection): Promise<RunnerCommand> {
+export function projectLocalHooks(root: string): { hasPinnedBun: boolean, hasDriver: boolean } {
+  const canonical = resolve(root)
+  const pinned = join(canonical, 'pantry/.bin', process.platform === 'win32' ? 'bun.exe' : 'bun')
+  const hasDriver = existsSync(join(canonical, '.tinkerbelle/driver.ts')) || existsSync(join(canonical, '.tinkerbelle/driver.js'))
+  return { hasPinnedBun: existsSync(pinned), hasDriver }
+}
+
+export async function commandFor(connection: Connection, options: { allowProjectBun?: boolean } = {}): Promise<RunnerCommand> {
   validate(connection)
   if (connection.kind === 'ssh')
     return sshCommand(connection)
@@ -134,7 +150,8 @@ export async function commandFor(connection: Connection): Promise<RunnerCommand>
     throw new ConnectionError(`${root} does not exist.`)
   if (!existsSync(join(root, 'package.json')))
     throw new ConnectionError(`${root} is not a project: it has no package.json.`)
-  return localCommand({ directory: root, boot: projectKind(root) === 'stacks', bun: projectBun(root) })
+  const bun = options.allowProjectBun === false ? process.execPath : projectBun(root)
+  return localCommand({ directory: root, boot: projectKind(root) === 'stacks', bun })
 }
 
 /** What kind of project a directory is, which decides how its session starts. */

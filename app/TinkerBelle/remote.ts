@@ -18,10 +18,10 @@ import { RUNNER_BUNDLE } from './runner-bundle'
  * Reads `<length>\n<bundle>` from stdin, runs the bundle, serves the session.
  * Written without single quotes so it can be single-quoted in a shell script.
  */
-export const STDIN_LOADER = '(async()=>{const r=Bun.stdin.stream().getReader();let b=new Uint8Array(0);const more=async()=>{const{value:v,done:d}=await r.read();if(d)return false;const n=new Uint8Array(b.length+v.length);n.set(b);n.set(v,b.length);b=n;return true};let i;while((i=b.indexOf(10))<0)if(!await more())process.exit(64);const len=+new TextDecoder().decode(b.subarray(0,i));b=b.subarray(i+1);while(b.length<len)if(!await more())process.exit(65);const code=new TextDecoder().decode(b.subarray(0,len));const rest=b.subarray(len);const f=(0,eval)(code);if(typeof f==="function")f({},require,{exports:{}},"","");const input=(async function*(){if(rest.length)yield rest;for(;;){const{value:v,done:d}=await r.read();if(d)return;yield v}})();const{ok}=await globalThis.__tinkerbelleServe({input,boot:process.env.TINKERBELLE_BOOT!=="0"});process.exit(ok?0:1)})()'
+export const STDIN_LOADER = '(async()=>{const r=Bun.stdin.stream().getReader();const cs=[];let tot=0,hi=-1;const flat=(a,n)=>{const o=new Uint8Array(n);let p=0;for(const c of a){o.set(c,p);p+=c.length}return o};while(hi<0){const{value:v,done:d}=await r.read();if(d)process.exit(64);const idx=v.indexOf(10);if(idx>=0)hi=tot+idx;cs.push(v);tot+=v.length;if(tot>64&&hi<0)process.exit(66)}const pre=flat(cs,tot);const len=Number(new TextDecoder().decode(pre.subarray(0,hi)).trim());if(!Number.isInteger(len)||len<=0||len>50000000)process.exit(66);const tail=pre.subarray(hi+1);const bc=[tail];let bt=tail.length;while(bt<len){const{value:v,done:d}=await r.read();if(d)process.exit(65);bc.push(v);bt+=v.length}const full=bc.length===1?bc[0]:flat(bc,bt);const code=new TextDecoder().decode(full.subarray(0,len));const rest=full.subarray(len);const f=(0,eval)(code);if(typeof f==="function")f({},require,{exports:{}},"","");const input=(async function*(){if(rest.length)yield rest;for(;;){const{value:v,done:d}=await r.read();if(d)return;yield v}})();const{ok}=await globalThis.__tinkerbelleServe({input,boot:process.env.TINKERBELLE_BOOT!=="0"});process.exit(ok?0:1)})()'
 
 /** The packages a runner leaves to the target project's own install; only the session engine travels. */
-const RUNNER_EXTERNALS = ['@stacksjs/config', '@stacksjs/server', '@stacksjs/logging', '@stacksjs/query-builder', '@stacksjs/email']
+const RUNNER_EXTERNALS = ['@stacksjs/config', '@stacksjs/server', '@stacksjs/logging', '@stacksjs/query-builder', '@stacksjs/email', '@stacksjs/database', '@stacksjs/router']
 
 /**
  * What the committed runner was built from: the entry file and the installed
@@ -86,9 +86,26 @@ export interface RemoteSession {
  * shell often has a shorter PATH than a login one.
  */
 export function sessionScript(session: RemoteSession): string {
-  const lines = [`cd ${shellQuote(session.directory)} || { echo "tinkerbelle: cannot enter ${session.directory.replaceAll('"', '')}" >&2; exit 97; }`]
-  if (session.envFile)
-    lines.push(`if [ -f ${shellQuote(session.envFile)} ]; then set -a; . ${shellQuote(session.envFile.startsWith('/') ? session.envFile : `./${session.envFile}`)}; set +a; fi`)
+  const lines = [`cd ${shellQuote(session.directory)} || { echo ${shellQuote(`tinkerbelle: cannot enter ${session.directory}`)} >&2; exit 97; }`]
+  if (session.envFile) {
+    const envPath = shellQuote(session.envFile.startsWith('/') ? session.envFile : `./${session.envFile}`)
+    lines.push(
+      `if [ -f ${envPath} ]; then`,
+      `  _tb_cr=$(printf '\\r')`,
+      `  while IFS= read -r _tb_l || [ -n "$_tb_l" ]; do`,
+      `    _tb_l="\${_tb_l%$_tb_cr}"`,
+      `    case "$_tb_l" in ''|\\#*) continue ;; export\\ *) _tb_l="\${_tb_l#export }" ;; esac`,
+      `    case "$_tb_l" in *=*)`,
+      `      _tb_k="\${_tb_l%%=*}"`,
+      `      _tb_v="\${_tb_l#*=}"`,
+      `      case "$_tb_k" in ''|[!A-Za-z_]*|*[!A-Za-z0-9_]*) continue ;; esac`,
+      `      case "$_tb_v" in '"'*'"') _tb_v="\${_tb_v#\\"}"; _tb_v="\${_tb_v%\\"}" ;; "'"*"'") _tb_v="\${_tb_v#\\'}"; _tb_v="\${_tb_v%\\'}" ;; esac`,
+      `      export "\${_tb_k}=\${_tb_v}"`,
+      `    ;; esac`,
+      `  done < ${envPath}`,
+      'fi',
+    )
+  }
   if (session.boot === false)
     lines.push('export TINKERBELLE_BOOT=0')
   lines.push(

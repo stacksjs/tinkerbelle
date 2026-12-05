@@ -23,6 +23,13 @@ function setup(environment = 'local') {
       onFrame({ type: 'done', id: 'r', ok: true })
     },
     models: () => [{ name: 'User', attributes: ['name'], relations: [] }],
+    routes: async () => [{ method: 'GET', path: '/users', name: 'users.index', middleware: ['auth'] }],
+    schema: async (table?: string) => table === 'missing' ? [] : [{ name: 'users', columns: [{ name: 'id', type: 'INTEGER', primaryKey: true }], rowCount: 3 }],
+    config: async (section?: string) => section === 'app.name' ? 'Shop' : { app: { name: 'Shop', secret: '[REDACTED]' } },
+    sql: async (query: string) => ({ rows: [{ query, ok: 1 }], columns: ['query', 'ok'], durationMs: 0.4 }),
+    complete: async (code: string) => [{ label: `${code}Complete`, kind: 'variable' as const }],
+    reset: async () => ({ ok: true, restarted: false }),
+    cancel: async () => ({ cancelled: true, supported: true }),
   }
   const server = createMCPServer({
     name: 'tinkerbelle',
@@ -83,6 +90,27 @@ describe('TinkerBelle over MCP', () => {
     expect(store.snippets().map(snippet => snippet.title)).toEqual(['Count'])
     expect((await call('get_snippets')).body.result.content[0].text).toContain('User.count()')
   })
+
+  test('routes, schema, config, sql, complete, reset and cancel tools work over MCP', async () => {
+    const { call } = setup()
+    expect(JSON.parse((await call('list_routes')).body.result.content[0].text)).toEqual([{ method: 'GET', path: '/users', name: 'users.index', middleware: ['auth'] }])
+    expect(JSON.parse((await call('get_schema')).body.result.content[0].text)[0]).toMatchObject({ name: 'users', rowCount: 3 })
+    expect(JSON.parse((await call('get_schema', { table: 'missing' })).body.result.content[0].text)).toEqual([])
+    expect(JSON.parse((await call('get_config')).body.result.content[0].text)).toEqual({ app: { name: 'Shop', secret: '[REDACTED]' } })
+    expect(JSON.parse((await call('run_sql', { query: 'SELECT 1' })).body.result.content[0].text)).toMatchObject({ columns: ['query', 'ok'], rows: [{ query: 'SELECT 1', ok: 1 }] })
+    expect(JSON.parse((await call('complete', { code: 'us' })).body.result.content[0].text)).toEqual([{ label: 'usComplete', kind: 'variable' }])
+    expect((await call('reset_session')).body.result.content[0].text).toContain('Session variables cleared')
+    expect((await call('cancel_evaluation')).body.result.content[0].text).toContain('Evaluation cancelled')
+  })
+
+  test('run_sql refuses production unless confirm_production is true', async () => {
+    const { call } = setup('production')
+    const refused = await call('run_sql', { query: 'DELETE FROM users' })
+    expect(refused.body.result.isError).toBe(true)
+    expect(refused.body.result.content[0].text).toContain('Nothing was run')
+    const allowed = await call('run_sql', { query: 'SELECT 1', confirm_production: true })
+    expect(allowed.body.result.isError).toBeFalsy()
+  })
 })
 
 describe('summarizeFrames', () => {
@@ -90,9 +118,10 @@ describe('summarizeFrames', () => {
     const summary = summarizeFrames([
       { type: 'probe', id: 'r', line: 0, kind: 'value', value: 'v' },
       { type: 'query', id: 'r', sql: 'select 1', durationMs: 2 },
+      { type: 'cancelled', id: 'r' },
       { type: 'error', id: 'r', error: 'boom', phase: 'run', durationMs: 3 },
       { type: 'done', id: 'r', ok: false },
     ] as any, value => String(value))
-    expect(summary).toEqual({ ok: false, text: 'line 1: v\nquery (2 ms): select 1\nerror:\nboom' })
+    expect(summary).toEqual({ ok: false, text: 'line 1: v\nquery (2 ms): select 1\ncancelled\nerror:\nboom' })
   })
 })

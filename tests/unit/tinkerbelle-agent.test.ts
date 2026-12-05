@@ -15,23 +15,34 @@ const secrets = {
 
 let base = ''
 let cookie = ''
-let stop = (): void => {}
+let csrf = ''
+let stop: () => Promise<void> | void = () => {}
 
 async function api(path: string, init: RequestInit = {}): Promise<Response> {
-  return fetch(`${base}${path}`, { ...init, headers: { 'content-type': 'application/json', cookie, ...init.headers } })
+  const method = (init.method ?? 'GET').toUpperCase()
+  return fetch(`${base}${path}`, {
+    ...init,
+    headers: {
+      'content-type': 'application/json',
+      cookie,
+      ...(method !== 'GET' && method !== 'HEAD' ? { 'origin': base, 'sec-fetch-site': 'same-origin', 'x-tinkerbelle-csrf': csrf } : {}),
+      ...init.headers,
+    },
+  })
 }
 
 beforeAll(async () => {
   const agent = await startAgent({ storePath: join(mkdtempSync(join(tmpdir(), 'tinkerbelle-agent-')), 'tinkerbelle.sqlite'), secrets })
   stop = agent.stop
   base = `http://127.0.0.1:${agent.port}`
+  csrf = agent.csrfToken
   const trade = await fetch(agent.url, { redirect: 'manual' })
   expect(trade.status).toBe(302)
   cookie = (trade.headers.get('set-cookie') ?? '').split(';')[0]!
   expect(trade.headers.get('set-cookie')).toContain('HttpOnly')
 }, 60_000)
 
-afterAll(() => stop())
+afterAll(async () => { await stop() })
 
 describe('the agent', () => {
   test('answers only its own window and only on its own host', async () => {
@@ -62,7 +73,7 @@ describe('the agent', () => {
   panels: () => [{ title: 'Sales', sections: [{ title: 'Today', rows: [['Orders', 12], ['Meta', { a: 1 }]] }] }],
 }
 `)
-    const connected = await (await api('/__tinkerbelle/connect', { method: 'POST', body: JSON.stringify({ kind: 'local', path: project }) })).json() as any
+    const connected = await (await api('/__tinkerbelle/connect', { method: 'POST', body: JSON.stringify({ kind: 'local', path: project, trust: true }) })).json() as any
     expect(connected.connection).toMatchObject({ kind: 'local', driver: 'bun' })
     const frames = (await (await api('/__tinkerbelle/run', { method: 'POST', body: JSON.stringify({ code: '[booted, shop.id]' }) })).text()).trim().split('\n').map(line => JSON.parse(line))
     expect(frames.find(frame => frame.type === 'result').value.items).toEqual([{ t: 'boolean', v: true }, { t: 'number', v: 7 }])
@@ -96,7 +107,24 @@ describe('the agent', () => {
     expect((await fetch(`${base}/__tinkerbelle/mcp`, { method: 'POST', headers: { cookie, 'content-type': 'application/json' }, body: '{}' })).status).toBe(401)
 
     const listed = await (await rpc(enabled.token, 'tools/list', {})).json() as any
-    expect(listed.result.tools.map((tool: any) => tool.name)).toEqual(['list_connections', 'evaluate', 'list_models', 'get_snippets', 'add_snippet'])
+    expect(listed.result.tools.map((tool: any) => tool.name)).toEqual([
+      'list_connections',
+      'evaluate',
+      'list_models',
+      'list_routes',
+      'get_schema',
+      'get_config',
+      'run_sql',
+      'explain_sql',
+      'inspect_queue',
+      'inspect_cache',
+      'list_features',
+      'complete',
+      'reset_session',
+      'cancel_evaluation',
+      'get_snippets',
+      'add_snippet',
+    ])
 
     const ran = await (await rpc(enabled.token, 'tools/call', { name: 'evaluate', arguments: { code: 'const viaMcp = 6; viaMcp * 7' } })).json() as any
     expect(ran.result.content[0].text).toContain('42')
@@ -113,6 +141,62 @@ describe('the agent', () => {
     expect(JSON.stringify(await (await api('/__tinkerbelle/ai')).json())).not.toContain('sk-test-not-real')
     expect(kept.get('ai.openai')).toBe('sk-test-not-real')
   })
+
+  test('routes, schema, config, sql, complete, reset and cancel endpoints work end to end', async () => {
+    await api('/__tinkerbelle/connect', { method: 'POST', body: JSON.stringify({ kind: 'sandbox' }) })
+
+    // Seed in-memory db, route, config and session variable
+    await api('/__tinkerbelle/run', {
+      method: 'POST',
+      body: JSON.stringify({
+        code: `
+          const { Database } = await import('bun:sqlite')
+          const db = new Database(':memory:')
+          db.exec('CREATE TABLE widgets (id INTEGER PRIMARY KEY, label TEXT NOT NULL)')
+          db.exec("INSERT INTO widgets (label) VALUES ('spark'), ('gear')")
+          globalThis.db = db
+          globalThis.route = { routes: [{ method: 'get', path: '/widgets', name: 'widgets.index' }] }
+          globalThis.config = { app: { name: 'SandboxApp', apiSecret: 'top-secret' } }
+          const liveAgentVar = { greeting: 'hi' }
+          liveAgentVar.greeting
+        `,
+      }),
+    })
+
+    const routes = await (await api('/__tinkerbelle/routes')).json() as any
+    expect(routes.routes).toEqual([{ method: 'GET', path: '/widgets', name: 'widgets.index' }])
+
+    const schema = await (await api('/__tinkerbelle/schema')).json() as any
+    expect(schema.tables[0]).toMatchObject({ name: 'widgets', rowCount: 2 })
+
+    const cfg = await (await api('/__tinkerbelle/config?section=app')).json() as any
+    expect(cfg.config).toEqual({ name: 'SandboxApp', apiSecret: '[REDACTED]' })
+
+    const sql = await (await api('/__tinkerbelle/sql', { method: 'POST', body: JSON.stringify({ query: 'SELECT label FROM widgets ORDER BY id' }) })).json() as any
+    expect(sql.columns).toEqual(['label'])
+    expect(sql.rows).toEqual([{ label: 'spark' }, { label: 'gear' }])
+
+    const completed = await (await api('/__tinkerbelle/complete', { method: 'POST', body: JSON.stringify({ code: 'liveAgent' }) })).json() as any
+    expect(completed.items.some((item: any) => item.label === 'liveAgentVar')).toBe(true)
+
+    const langCompleted = await (await api('/__tinkerbelle/language', { method: 'POST', body: JSON.stringify({ op: 'complete', text: 'liveAgent', line: 0, column: 9 }) })).json() as any
+    expect(langCompleted.available).toBe(true)
+    expect(langCompleted.items.some((item: any) => item.label === 'liveAgentVar')).toBe(true)
+
+    // Cancel an in-flight eval without killing session
+    const slowFetch = api('/__tinkerbelle/run', { method: 'POST', body: JSON.stringify({ code: 'await new Promise(() => {})' }) })
+    await Bun.sleep(60)
+    const cancelRes = await (await api('/__tinkerbelle/cancel', { method: 'POST', body: '{}' })).json() as any
+    expect(cancelRes).toEqual({ cancelled: true, supported: true })
+    const slowFrames = (await (await slowFetch).text()).trim().split('\n').filter(Boolean).map(line => JSON.parse(line))
+    expect(slowFrames.some((frame: any) => frame.type === 'cancelled')).toBe(true)
+
+    // Reset clears user variables without restarting
+    const resetRes = await (await api('/__tinkerbelle/reset', { method: 'POST' })).json() as any
+    expect(resetRes).toEqual({ ok: true, restarted: false })
+    const afterReset = (await (await api('/__tinkerbelle/run', { method: 'POST', body: JSON.stringify({ code: 'typeof liveAgentVar' }) })).text()).trim().split('\n').map(line => JSON.parse(line))
+    expect(afterReset.find((frame: any) => frame.type === 'result')?.value).toEqual({ t: 'string', v: 'undefined' })
+  }, 30_000)
 })
 
 describe('the agent with Pro locked', () => {
@@ -126,7 +210,17 @@ describe('the agent with Pro locked', () => {
       const origin = `http://127.0.0.1:${locked.port}`
       const trade = await fetch(locked.url, { redirect: 'manual' })
       const session = (trade.headers.get('set-cookie') ?? '').split(';')[0]!
-      const call = (path: string, init: RequestInit = {}) => fetch(`${origin}${path}`, { ...init, headers: { 'content-type': 'application/json', 'cookie': session } })
+      const call = (path: string, init: RequestInit = {}) => {
+        const method = (init.method ?? 'GET').toUpperCase()
+        return fetch(`${origin}${path}`, {
+          ...init,
+          headers: {
+            'content-type': 'application/json',
+            'cookie': session,
+            ...(method !== 'GET' && method !== 'HEAD' ? { 'origin': origin, 'sec-fetch-site': 'same-origin', 'x-tinkerbelle-csrf': locked.csrfToken } : {}),
+          },
+        })
+      }
 
       expect(await (await call('/__tinkerbelle/license')).json()).toMatchObject({ pro: false, source: 'none' })
       expect((await call('/__tinkerbelle/connect', { method: 'POST', body: JSON.stringify({ kind: 'sandbox' }) })).status).toBe(200)
@@ -135,12 +229,16 @@ describe('the agent with Pro locked', () => {
       expect(remote.status).toBe(402)
       expect(await remote.json()).toMatchObject({ needsPro: 'remote' })
 
+      const discover = await call('/__tinkerbelle/discover', { method: 'POST', body: JSON.stringify({ what: 'containers' }) })
+      expect(discover.status).toBe(402)
+      expect(await discover.json()).toMatchObject({ needsPro: 'remote' })
+
       expect((await call('/__tinkerbelle/ai/suggest', { method: 'POST', body: JSON.stringify({ before: 'x.' }) })).status).toBe(402)
       expect((await call('/__tinkerbelle/mcp-settings', { method: 'POST', body: JSON.stringify({ enabled: true }) })).status).toBe(402)
       expect(await (await call('/__tinkerbelle/license', { method: 'POST', body: JSON.stringify({ key: 'ABCD' }) })).json()).toMatchObject({ ok: false, reason: 'not-open' })
     }
     finally {
-      locked.stop()
+      await locked.stop()
     }
   }, 60_000)
 })
