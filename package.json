@@ -64,11 +64,12 @@
     "build:desktop": "./buddy build:desktop"
   },
   "dependencies": {
-    "@stacksjs/actions": "^0.75.628",
-    "@stacksjs/env": "^0.75.628",
-    "@stacksjs/path": "^0.75.628",
+    "@stacksjs/actions": "^0.75.777",
+    "@stacksjs/env": "^0.75.777",
+    "@stacksjs/path": "^0.75.789",
     "@stacksjs/stx": "0.2.913",
-    "stacks": "^0.75.628"
+    "@stacksjs/tinker": "^0.75.789",
+    "stacks": "^0.75.777"
   },
   "workspaces": [
     "storage/framework",
