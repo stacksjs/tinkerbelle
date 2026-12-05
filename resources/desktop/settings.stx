@@ -16,13 +16,32 @@ const themeClass = derived(() => prefs().theme === 'dark' || (prefs().theme !== 
 // The picker says "auto" for what the preference calls "system".
 const appearance = derived(() => prefs().theme === 'system' ? 'auto' : prefs().theme)
 
+let csrfToken = ''
+
+async function ensureCsrf() {
+  if (csrfToken) return csrfToken
+  const response = await fetch('/__tinkerbelle/state').catch(() => null)
+  if (response && response.ok) {
+    csrfToken = response.headers.get('x-tinkerbelle-csrf') || ''
+    if (!csrfToken) {
+      const body = await response.json().catch(() => ({}))
+      csrfToken = body.csrfToken || ''
+    }
+  }
+  return csrfToken
+}
+
 async function send(path, body, method) {
-  const response = await fetch(path, { method: method || 'POST', headers: { 'content-type': 'application/json' }, body: body === undefined ? undefined : JSON.stringify(body) })
+  const token = await ensureCsrf()
+  const headers = { 'content-type': 'application/json', ...(token ? { 'x-tinkerbelle-csrf': token } : {}) }
+  const response = await fetch(path, { method: method || 'POST', headers, body: body === undefined ? undefined : JSON.stringify(body) })
   return { ok: response.ok, body: await response.json().catch(() => ({})) }
 }
 
 async function loadPreferences() {
   const response = await fetch('/__tinkerbelle/preferences')
+  const headerToken = response.headers.get('x-tinkerbelle-csrf')
+  if (headerToken) csrfToken = headerToken
   if (response.ok) prefs.set(await response.json())
 }
 
@@ -407,6 +426,7 @@ void loadUpdate()
           <SettingsGroup header="Run">
             <SettingsRow label="Run the code" keywords="shortcut key keyboard"><span class="tb-keys"><kbd class="tb-key">{{ MOD }}</kbd><kbd class="tb-key">{{ ENTER }}</kbd></span></SettingsRow>
             <SettingsRow label="Run the selection" keywords="shortcut key keyboard"><span class="tb-keys"><kbd class="tb-key">{{ MOD }}</kbd><kbd class="tb-key">{{ SHIFT }}</kbd><kbd class="tb-key">{{ ENTER }}</kbd></span></SettingsRow>
+            <SettingsRow label="Stop running code" keywords="shortcut key keyboard cancel abort stop"><span class="tb-keys"><kbd class="tb-key">{{ 'Esc' }}</kbd></span></SettingsRow>
           </SettingsGroup>
           <SettingsGroup header="Window">
             <SettingsRow label="Commands, projects, snippets and history" keywords="shortcut key keyboard"><span class="tb-keys"><kbd class="tb-key">{{ MOD }}</kbd><kbd class="tb-key">{{ 'K' }}</kbd></span></SettingsRow>
