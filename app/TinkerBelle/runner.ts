@@ -210,14 +210,17 @@ export class Runner {
    */
   private send(data: string | Uint8Array): boolean {
     try {
-      this.proc.stdin.write(data)
+      const written = this.proc.stdin.write(data) as unknown
+      if (written && typeof (written as Promise<unknown>).catch === 'function')
+        void (written as Promise<unknown>).catch(() => {})
       const flushed = this.proc.stdin.flush() as unknown
       if (flushed && typeof (flushed as Promise<unknown>).catch === 'function')
         void (flushed as Promise<unknown>).catch(() => {})
       return true
     }
     catch (error) {
-      if ((error as { code?: string }).code === 'EPIPE')
+      const code = (error as { code?: string }).code
+      if (code === 'EPIPE' || code === 'ERR_STREAM_DESTROYED' || code === 'ECONNRESET' || code === 'EBADF')
         return false
       throw error
     }

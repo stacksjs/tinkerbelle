@@ -3,7 +3,7 @@
   "configVersion": 1,
   "workspaces": {
     "": {
-      "name": "stacks",
+      "name": "tinkerbelle",
       "dependencies": {
         "@stacksjs/actions": "^0.75.777",
         "@stacksjs/env": "^0.75.777",
