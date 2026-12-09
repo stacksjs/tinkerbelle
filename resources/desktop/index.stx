@@ -327,7 +327,7 @@ const filteredFeatures = derived(() => {
 const sqlExplain = state(null)
 const sqlExplaining = state(false)
 
-// Snippet Manager + {{var}} substitution modal
+// Snippet Manager + placeholder substitution modal
 const snippetFilter = state('')
 const snippetTagFilter = state('')
 const snippetEditor = state(null)
@@ -1020,7 +1020,7 @@ async function copyExport(format, overrideCtx) {
   }
 }
 
-// Snippet Manager + {{var}} substitution
+// Snippet Manager + placeholder substitution
 async function loadSnippets() {
   try {
     const response = await fetch('/__tinkerbelle/snippets')
@@ -2100,7 +2100,7 @@ void loadUpdate()
         <button type="button" :class="sandboxMode() ? 'px-2 h-6 text-[11px] font-medium rounded-md tb-fill tb-warn-fg shrink-0' : 'px-2 h-6 text-[11px] rounded-md tb-fg-3 tb-hover tb-hover-fg shrink-0'" :aria-pressed="sandboxMode() ? 'true' : 'false'" title="Dry Run: wrap DB execution in an always-rollback transaction" @click="sandboxMode.set(!sandboxMode())" data-tinkerbelle-sandbox-toggle>Dry Run</button>
         <button type="button" :class="readOnlyMode() ? 'px-2 h-6 text-[11px] font-medium rounded-md tb-fill tb-fg shrink-0' : 'px-2 h-6 text-[11px] rounded-md tb-fg-3 tb-hover tb-hover-fg shrink-0'" :aria-pressed="readOnlyMode() ? 'true' : 'false'" title="Read-Only: reject write SQL and enforce DB query_only" @click="readOnlyMode.set(!readOnlyMode())" data-tinkerbelle-readonly-toggle>Read-Only</button>
         <button type="button" :class="autoRun() ? 'px-2 h-6 text-[11px] font-medium rounded-md tb-fill tb-fg shrink-0' : 'px-2 h-6 text-[11px] rounded-md tb-fg-3 tb-hover tb-hover-fg shrink-0'" :disabled="isProduction()" :aria-pressed="autoRun() ? 'true' : 'false'" :title="isProduction() ? 'Auto-Run is disabled on production' : 'Auto-Run on edit (600ms debounce)'" @click="autoRun.set(!autoRun())" data-tinkerbelle-autorun-toggle>Watch</button>
-        <button type="button" class="flex items-center justify-center shrink-0 h-6 w-6 rounded-md tb-fg-2 tb-hover tb-hover-fg disabled:opacity-40" :disabled="!connected() || running() || resetting()" title="Reset session variables" aria-label="Reset session variables" @click="resetSession()" data-tinkerbelle-reset><span class="inline-block h-3.5 w-3.5 i-hugeicons-refresh" aria-hidden="true"></span></button>
+        <button type="button" class="flex items-center justify-center shrink-0 h-6 w-6 rounded-md disabled:opacity-40 tb-fg-2 tb-hover tb-hover-fg" :disabled="!connected() || running() || resetting()" title="Reset session variables" aria-label="Reset session variables" @click="resetSession()" data-tinkerbelle-reset><span class="inline-block h-3.5 w-3.5 i-hugeicons-refresh" aria-hidden="true"></span></button>
         <button type="button" class="flex gap-1.5 items-center shrink-0 tb-run" :disabled="!connected() || cancelling()" :title="running() ? 'Stop running code (Esc)' : 'Run (' + MOD + '+Enter)'" @click="running() ? cancelRun() : runAll()" data-tinkerbelle-run><span :class="running() ? 'i-hugeicons-stop' : 'i-hugeicons-play'" class="inline-block h-3.5 w-3.5" aria-hidden="true"></span>{{ running() ? (cancelling() ? 'Stopping' : 'Stop') : (sandboxMode() ? 'Dry Run' : 'Run') }}</button>
       </header>
 
@@ -2109,7 +2109,7 @@ void loadUpdate()
       @endif
 
       @if(pendingTrust())
-        <div class="flex gap-3 items-center px-3 py-2 text-xs border-b tb-line tb-fill" role="alert" data-tinkerbelle-trust-banner>
+        <div class="flex gap-3 items-center px-3 py-2 text-xs border-b tb-fill tb-line" role="alert" data-tinkerbelle-trust-banner>
           <span class="flex-1 min-w-0">Untrusted project <strong class="font-mono">{{ pendingTrust().path }}</strong> contains {{ (pendingTrust().reasons || []).join(' and ') }}. Skipped for safety until trusted.</span>
           <button type="button" class="px-2.5 h-6 text-xs border rounded tb-line tb-surface" @click="pendingTrust.set(null)">Keep restricted</button>
           <button type="button" class="px-2.5 h-6 font-medium text-xs rounded tb-primary" @click="trustCurrentProject()" data-tinkerbelle-trust-confirm>Trust project</button>
@@ -2198,7 +2198,7 @@ void loadUpdate()
                   placeholder="SELECT * FROM users LIMIT 20"
                   aria-label="SQL query"
                   spellcheck="false"
-                  class="p-2 w-full font-mono text-xs border rounded-md resize-y focus:outline-none tb-fg tb-focus tb-line tb-surface"
+                  class="p-2 w-full font-mono text-xs border rounded-md focus:outline-none resize-y tb-fg tb-focus tb-line tb-surface"
                   data-tinkerbelle-sql-input
                 ></textarea>
                 @if(sqlConfirming())
@@ -2210,15 +2210,15 @@ void loadUpdate()
                 @endif
                 <div class="flex flex-wrap gap-2 items-center">
                   <button type="button" class="px-2.5 h-7 font-medium text-xs rounded-md disabled:opacity-40 tb-primary" :disabled="sqlRunning() || !connected() || !sqlQuery().trim()" @click="runSqlGuarded()" data-tinkerbelle-sql-run>{{ sqlRunning() ? 'Running' : (sandboxMode() ? 'Dry Run SQL' : 'Run SQL') }}</button>
-                  <button type="button" class="px-2.5 h-7 text-xs border rounded-md disabled:opacity-40 tb-line tb-hover" :disabled="sqlExplaining() || !connected() || !sqlQuery().trim()" @click="explainSql()" data-tinkerbelle-sql-explain>{{ sqlExplaining() ? 'Explaining' : 'Explain' }}</button>
+                  <button type="button" class="px-2.5 h-7 text-xs border rounded-md disabled:opacity-40 tb-hover tb-line" :disabled="sqlExplaining() || !connected() || !sqlQuery().trim()" @click="explainSql()" data-tinkerbelle-sql-explain>{{ sqlExplaining() ? 'Explaining' : 'Explain' }}</button>
                   <span class="text-[11px] tb-fg-3">{{ RUN_KEYS }}</span>
                   @if(sqlResult())
                     <span class="ml-auto font-mono text-[11px] tb-fg-3">
                       {{ sqlResult().rows.length }} {{ sqlResult().rows.length === 1 ? 'row' : 'rows' }} · {{ sqlResult().durationMs }} ms{{ sqlResult().rolledBack ? ' · rolled back' : '' }}{{ sqlResult().readOnly ? ' · read-only' : '' }}
                     </span>
-                    <button type="button" class="px-1.5 h-5 text-[10px] rounded tb-fill tb-fg-2 tb-hover-fg" @click="copyExport('json', { rows: sqlResult().rows, columns: sqlResult().columns })">JSON</button>
-                    <button type="button" class="px-1.5 h-5 text-[10px] rounded tb-fill tb-fg-2 tb-hover-fg" @click="copyExport('markdown', { rows: sqlResult().rows, columns: sqlResult().columns })">MD</button>
-                    <button type="button" class="px-1.5 h-5 text-[10px] rounded tb-fill tb-fg-2 tb-hover-fg" @click="copyExport('sql', { rows: sqlResult().rows, columns: sqlResult().columns })">INSERT</button>
+                    <button type="button" class="px-1.5 h-5 text-[10px] rounded tb-fg-2 tb-fill tb-hover-fg" @click="copyExport('json', { rows: sqlResult().rows, columns: sqlResult().columns })">JSON</button>
+                    <button type="button" class="px-1.5 h-5 text-[10px] rounded tb-fg-2 tb-fill tb-hover-fg" @click="copyExport('markdown', { rows: sqlResult().rows, columns: sqlResult().columns })">MD</button>
+                    <button type="button" class="px-1.5 h-5 text-[10px] rounded tb-fg-2 tb-fill tb-hover-fg" @click="copyExport('sql', { rows: sqlResult().rows, columns: sqlResult().columns })">INSERT</button>
                   @endif
                 </div>
               </div>
@@ -2233,7 +2233,7 @@ void loadUpdate()
                       <span class="font-medium uppercase">{{ sqlExplain().dialect }} Query Plan</span>
                       <span class="ml-auto font-mono tb-fg-3">{{ sqlExplain().durationMs }} ms</span>
                     </div>
-                    <pre class="overflow-x-auto p-2.5 font-mono text-[11px] border rounded-md whitespace-pre-wrap tb-line tb-surface">{{ JSON.stringify(sqlExplain().plan, null, 2) }}</pre>
+                    <pre class="overflow-x-auto p-2.5 font-mono text-[11px] whitespace-pre-wrap border rounded-md tb-line tb-surface">{{ JSON.stringify(sqlExplain().plan, null, 2) }}</pre>
                   </div>
                 @elseif(sqlResult() && sqlResult().rows.length)
                   <DataGrid label="SQL result" fileName="tinkerbelle-sql" height="calc(100vh - 18rem)" :rows="sqlResult().rows" :columns="sqlGridColumns()" />
@@ -2262,9 +2262,9 @@ void loadUpdate()
               @endif
               @if(snippetEditor())
                 <div class="p-2.5 space-y-2 border-b tb-line tb-surface" data-tinkerbelle-snippet-form>
-                  <input type="text" :value="snippetEditor().title" @input="snippetEditor.set({ ...snippetEditor(), title: $event.target.value })" placeholder="Snippet title" aria-label="Snippet title" class="px-2.5 h-7 w-full text-xs border rounded-md tb-line tb-surface tb-focus">
-                  <input type="text" :value="snippetEditor().tagsText" @input="snippetEditor.set({ ...snippetEditor(), tagsText: $event.target.value })" placeholder="Tags (comma-separated, e.g. billing, debug)" aria-label="Snippet tags" class="px-2.5 h-7 w-full text-xs border rounded-md tb-line tb-surface tb-focus">
-                  <textarea :value="snippetEditor().code" @input="snippetEditor.set({ ...snippetEditor(), code: $event.target.value })" rows="4" placeholder="Use {{userId}} for parameter prompts" aria-label="Snippet code" spellcheck="false" class="p-2 w-full font-mono text-xs border rounded-md tb-line tb-surface tb-focus"></textarea>
+                  <input type="text" :value="snippetEditor().title" @input="snippetEditor.set({ ...snippetEditor(), title: $event.target.value })" placeholder="Snippet title" aria-label="Snippet title" class="px-2.5 h-7 w-full text-xs border rounded-md tb-focus tb-line tb-surface">
+                  <input type="text" :value="snippetEditor().tagsText" @input="snippetEditor.set({ ...snippetEditor(), tagsText: $event.target.value })" placeholder="Tags (comma-separated, e.g. billing, debug)" aria-label="Snippet tags" class="px-2.5 h-7 w-full text-xs border rounded-md tb-focus tb-line tb-surface">
+                  <textarea :value="snippetEditor().code" @input="snippetEditor.set({ ...snippetEditor(), code: $event.target.value })" rows="4" placeholder="Use {{userId}} for parameter prompts" aria-label="Snippet code" spellcheck="false" class="p-2 w-full font-mono text-xs border rounded-md tb-focus tb-line tb-surface"></textarea>
                   <div class="flex gap-2 items-center text-xs">
                     <label class="flex gap-1.5 items-center tb-fg-2"><input type="checkbox" :checked="snippetEditor().scoped" @change="snippetEditor.set({ ...snippetEditor(), scoped: $event.target.checked })">Current project only</label>
                     <button type="button" class="ml-auto px-2.5 h-6 text-xs border rounded tb-line" @click="snippetEditor.set(null)">Cancel</button>
@@ -2280,17 +2280,17 @@ void loadUpdate()
                     <article class="p-2.5 space-y-1.5 border rounded-lg tb-line tb-surface">
                       <div class="flex gap-2 items-center">
                         <span class="min-w-0 font-medium text-xs truncate tb-fg">{{ item.title }}</span>
-                        <div class="flex gap-1 ml-auto shrink-0">
-                          <button type="button" class="px-1.5 h-5 text-[10px] rounded tb-fill tb-fg-2 tb-hover-fg" @click="applySnippet(item, false)">Load</button>
+                        <div class="flex gap-1 shrink-0 ml-auto">
+                          <button type="button" class="px-1.5 h-5 text-[10px] rounded tb-fg-2 tb-fill tb-hover-fg" @click="applySnippet(item, false)">Load</button>
                           <button type="button" class="px-1.5 h-5 text-[10px] rounded tb-primary" @click="applySnippet(item, true)">Run</button>
-                          <button type="button" class="px-1.5 h-5 text-[10px] rounded tb-fill tb-fg-2 tb-hover-fg" @click="openSnippetEditor(item)">Edit</button>
-                          <button type="button" class="px-1.5 h-5 text-[10px] rounded tb-fill tb-danger-fg" @click="deleteSnippetItem(item.id)">Delete</button>
+                          <button type="button" class="px-1.5 h-5 text-[10px] rounded tb-fg-2 tb-fill tb-hover-fg" @click="openSnippetEditor(item)">Edit</button>
+                          <button type="button" class="px-1.5 h-5 text-[10px] rounded tb-danger-fg tb-fill" @click="deleteSnippetItem(item.id)">Delete</button>
                         </div>
                       </div>
                       @if(item.tags && item.tags.length)
                         <div class="flex flex-wrap gap-1">
                           @foreach(item.tags as tag)
-                            <span class="px-1.5 py-0.5 text-[10px] rounded tb-fill tb-fg-2">#{{ tag }}</span>
+                            <span class="px-1.5 py-0.5 text-[10px] rounded tb-fg-2 tb-fill">#{{ tag }}</span>
                           @endforeach
                         </div>
                       @endif
@@ -2306,8 +2306,8 @@ void loadUpdate()
             <div class="flex flex-1 flex-col min-h-0" data-tinkerbelle-history>
               <div class="flex gap-2 items-center p-2.5 border-b tb-line">
                 <input type="text" :value="historySearch()" @input="scheduleHistorySearch($event.target.value)" placeholder="Search run history" aria-label="Search run history" class="flex-1 px-2.5 h-7 text-xs border rounded-md focus:outline-none tb-focus tb-line tb-surface">
-                <button type="button" class="px-2 h-7 text-[11px] border rounded-md tb-line tb-hover" @click="historyScope.set(historyScope() === 'all' ? 'connection' : 'all'); loadHistory()">{{ historyScope() === 'all' ? 'All' : 'Current' }}</button>
-                <button type="button" class="px-2 h-7 text-[11px] border rounded-md tb-line tb-danger-fg tb-hover" @click="clearHistoryEntries()">Clear</button>
+                <button type="button" class="px-2 h-7 text-[11px] border rounded-md tb-hover tb-line" @click="historyScope.set(historyScope() === 'all' ? 'connection' : 'all'); loadHistory()">{{ historyScope() === 'all' ? 'All' : 'Current' }}</button>
+                <button type="button" class="px-2 h-7 text-[11px] border rounded-md tb-danger-fg tb-hover tb-line" @click="clearHistoryEntries()">Clear</button>
               </div>
               <div class="overflow-y-auto flex-1 p-2.5 space-y-2 min-h-0">
                 @if(historyLoading())
@@ -2321,8 +2321,8 @@ void loadUpdate()
                         <span :class="entry.ok ? 'h-1.5 w-1.5 rounded-full tb-dot-ok' : 'h-1.5 w-1.5 rounded-full tb-dot-danger'" aria-hidden="true"></span>
                         <span class="font-mono tb-fg-3">{{ entry.durationMs !== null && entry.durationMs !== undefined ? entry.durationMs + ' ms' : '' }}</span>
                         <span class="tb-fg-3">{{ entry.createdAt ? entry.createdAt.slice(0, 19).replace('T', ' ') : '' }}</span>
-                        <div class="flex gap-1 ml-auto shrink-0">
-                          <button type="button" class="px-1.5 h-5 text-[10px] rounded tb-fill tb-fg-2 tb-hover-fg" @click="loadHistoryEntry(entry, false)">Load</button>
+                        <div class="flex gap-1 shrink-0 ml-auto">
+                          <button type="button" class="px-1.5 h-5 text-[10px] rounded tb-fg-2 tb-fill tb-hover-fg" @click="loadHistoryEntry(entry, false)">Load</button>
                           <button type="button" class="px-1.5 h-5 text-[10px] rounded tb-primary" @click="loadHistoryEntry(entry, true)">Replay</button>
                         </div>
                       </div>
@@ -2341,19 +2341,19 @@ void loadUpdate()
                   <button type="button" role="tab" :aria-selected="infoTab() === tab.id ? 'true' : 'false'" :class="infoTab() === tab.id ? VIEW_ON + ' text-[11px] font-medium shrink-0' : VIEW_OFF + ' text-[11px] tb-fg-3 shrink-0'" @click="loadInfoTab(tab.id)" :data-tinkerbelle-info-tab="tab.id">{{ tab.title }}</button>
                 @endforeach
                 @if(infoTab() === 'overview' && connected())
-                  <button type="button" class="ml-auto px-2 h-5 text-[11px] rounded shrink-0 tb-fg-3 tb-hover tb-hover-fg" @click="reloadDriver()">Reload driver</button>
+                  <button type="button" class="shrink-0 ml-auto px-2 h-5 text-[11px] rounded tb-fg-3 tb-hover tb-hover-fg" @click="reloadDriver()">Reload driver</button>
                 @elseif(infoTab() === 'routes' && connected())
-                  <button type="button" class="ml-auto px-2 h-5 text-[11px] rounded shrink-0 tb-fg-3 tb-hover tb-hover-fg" @click="loadRoutes()">Refresh</button>
+                  <button type="button" class="shrink-0 ml-auto px-2 h-5 text-[11px] rounded tb-fg-3 tb-hover tb-hover-fg" @click="loadRoutes()">Refresh</button>
                 @elseif(infoTab() === 'schema' && connected())
-                  <button type="button" class="ml-auto px-2 h-5 text-[11px] rounded shrink-0 tb-fg-3 tb-hover tb-hover-fg" @click="loadSchema()">Refresh</button>
+                  <button type="button" class="shrink-0 ml-auto px-2 h-5 text-[11px] rounded tb-fg-3 tb-hover tb-hover-fg" @click="loadSchema()">Refresh</button>
                 @elseif(infoTab() === 'config' && connected())
-                  <button type="button" class="ml-auto px-2 h-5 text-[11px] rounded shrink-0 tb-fg-3 tb-hover tb-hover-fg" @click="loadConfig()">Refresh</button>
+                  <button type="button" class="shrink-0 ml-auto px-2 h-5 text-[11px] rounded tb-fg-3 tb-hover tb-hover-fg" @click="loadConfig()">Refresh</button>
                 @elseif(infoTab() === 'queue' && connected())
-                  <button type="button" class="ml-auto px-2 h-5 text-[11px] rounded shrink-0 tb-fg-3 tb-hover tb-hover-fg" @click="loadQueue()">Refresh</button>
+                  <button type="button" class="shrink-0 ml-auto px-2 h-5 text-[11px] rounded tb-fg-3 tb-hover tb-hover-fg" @click="loadQueue()">Refresh</button>
                 @elseif(infoTab() === 'cache' && connected())
-                  <button type="button" class="ml-auto px-2 h-5 text-[11px] rounded shrink-0 tb-fg-3 tb-hover tb-hover-fg" @click="loadCache()">Refresh</button>
+                  <button type="button" class="shrink-0 ml-auto px-2 h-5 text-[11px] rounded tb-fg-3 tb-hover tb-hover-fg" @click="loadCache()">Refresh</button>
                 @elseif(infoTab() === 'features' && connected())
-                  <button type="button" class="ml-auto px-2 h-5 text-[11px] rounded shrink-0 tb-fg-3 tb-hover tb-hover-fg" @click="loadFeatures()">Refresh</button>
+                  <button type="button" class="shrink-0 ml-auto px-2 h-5 text-[11px] rounded tb-fg-3 tb-hover tb-hover-fg" @click="loadFeatures()">Refresh</button>
                 @endif
               </div>
 
@@ -2393,10 +2393,10 @@ void loadUpdate()
                       @foreach(filteredRoutes() as route)
                         <li class="px-3 py-1.5 font-mono text-xs">
                           <div class="flex gap-2 items-baseline">
-                            <span class="shrink-0 px-1.5 py-0.5 text-[10px] font-medium rounded tb-fill tb-fg">{{ route.method }}</span>
+                            <span class="shrink-0 px-1.5 py-0.5 font-medium text-[10px] rounded tb-fg tb-fill">{{ route.method }}</span>
                             <span class="min-w-0 break-all tb-fg">{{ route.path }}</span>
                             @if(route.name)
-                              <span class="ml-auto shrink-0 text-[10px] tb-fg-3">{{ route.name }}</span>
+                              <span class="shrink-0 ml-auto text-[10px] tb-fg-3">{{ route.name }}</span>
                             @endif
                           </div>
                           @if(route.middleware && route.middleware.length)
@@ -2420,11 +2420,11 @@ void loadUpdate()
                       @foreach(filteredTables() as table)
                         <article class="border rounded-lg tb-line tb-surface">
                           <div class="flex gap-2 items-center px-3 py-1.5">
-                            <button type="button" class="flex flex-1 gap-2 items-baseline min-w-0 text-left font-mono text-xs font-medium tb-fg" @click="expandedTable.set(expandedTable() === table.name ? '' : table.name)">
+                            <button type="button" class="flex flex-1 gap-2 items-baseline min-w-0 font-medium font-mono text-left text-xs tb-fg" @click="expandedTable.set(expandedTable() === table.name ? '' : table.name)">
                               <span class="truncate">{{ table.name }}</span>
-                              <span class="shrink-0 text-[10px] font-normal tb-fg-3">{{ table.columns.length }} cols{{ table.rowCount !== undefined ? ' · ' + table.rowCount + ' rows' : '' }}</span>
+                              <span class="shrink-0 font-normal text-[10px] tb-fg-3">{{ table.columns.length }} cols{{ table.rowCount !== undefined ? ' · ' + table.rowCount + ' rows' : '' }}</span>
                             </button>
-                            <button type="button" class="shrink-0 px-1.5 h-5 text-[10px] rounded tb-fill tb-fg-2 tb-hover-fg" @click="queryTable(table.name)">Query</button>
+                            <button type="button" class="shrink-0 px-1.5 h-5 text-[10px] rounded tb-fg-2 tb-fill tb-hover-fg" @click="queryTable(table.name)">Query</button>
                           </div>
                           @if(expandedTable() === table.name)
                             <ul class="px-3 py-1.5 border-t divide-y tb-divide tb-line">
@@ -2446,7 +2446,7 @@ void loadUpdate()
                 @elseif(infoTab() === 'config')
                   <div class="flex gap-2 items-center">
                     <input type="text" :value="configSection()" @input="configSection.set($event.target.value)" @keydown.enter="loadConfig()" placeholder="Section (e.g. app, database.default)" aria-label="Config section" class="flex-1 px-2.5 h-7 font-mono text-xs border rounded-md focus:outline-none tb-focus tb-line tb-surface">
-                    <button type="button" class="px-2.5 h-7 text-xs border rounded-md tb-line tb-hover" @click="loadConfig()">Read</button>
+                    <button type="button" class="px-2.5 h-7 text-xs border rounded-md tb-hover tb-line" @click="loadConfig()">Read</button>
                   </div>
                   @if(configNote())
                     <p class="text-xs tb-danger-fg" role="alert">{{ configNote() }}</p>
@@ -2454,7 +2454,7 @@ void loadUpdate()
                   @if(configLoading())
                     <p class="text-xs tb-fg-2">Reading config...</p>
                   @elseif(formattedConfig())
-                    <pre class="overflow-x-auto p-3 font-mono text-[11px] border rounded-lg whitespace-pre-wrap tb-line tb-surface" data-tinkerbelle-config>{{ formattedConfig() }}</pre>
+                    <pre class="overflow-x-auto p-3 font-mono text-[11px] whitespace-pre-wrap border rounded-lg tb-line tb-surface" data-tinkerbelle-config>{{ formattedConfig() }}</pre>
                   @else
                     <p class="text-xs tb-fg-2">No config available for this section.</p>
                   @endif
@@ -2466,15 +2466,15 @@ void loadUpdate()
                     <p class="text-xs tb-fg-2">Inspecting queues...</p>
                   @elseif(queueStatus())
                     <div class="space-y-3" data-tinkerbelle-queue>
-                      <div class="grid grid-cols-3 gap-2 text-center">
-                        <div class="p-2 border rounded-lg tb-line tb-surface"><div class="text-[10px] uppercase tb-fg-3">Pending</div><div class="font-mono text-base font-medium">{{ queueStatus().pending }}</div></div>
+                      <div class="grid gap-2 grid-cols-3 text-center">
+                        <div class="p-2 border rounded-lg tb-line tb-surface"><div class="text-[10px] uppercase tb-fg-3">Pending</div><div class="font-medium font-mono text-base">{{ queueStatus().pending }}</div></div>
                         <div class="p-2 border rounded-lg tb-line tb-surface"><div class="text-[10px] uppercase tb-fg-3">Failed</div><div :class="queueStatus().failed > 0 ? 'font-mono text-base font-medium tb-danger-fg' : 'font-mono text-base font-medium'">{{ queueStatus().failed }}</div></div>
-                        <div class="p-2 border rounded-lg tb-line tb-surface"><div class="text-[10px] uppercase tb-fg-3">DLQ</div><div class="font-mono text-base font-medium">{{ queueStatus().deadLetter ?? 0 }}</div></div>
+                        <div class="p-2 border rounded-lg tb-line tb-surface"><div class="text-[10px] uppercase tb-fg-3">DLQ</div><div class="font-medium font-mono text-base">{{ queueStatus().deadLetter ?? 0 }}</div></div>
                       </div>
                       <p class="text-[11px] tb-fg-3">Driver: <span class="font-mono tb-fg">{{ queueStatus().driver }}</span></p>
                       @if(queueStatus().recentFailed && queueStatus().recentFailed.length)
                         <article class="border rounded-lg tb-line tb-surface">
-                          <h3 class="px-3 py-1.5 text-[11px] font-medium border-b tb-line">Recent Failed Jobs</h3>
+                          <h3 class="px-3 py-1.5 font-medium text-[11px] border-b tb-line">Recent Failed Jobs</h3>
                           <ul class="divide-y tb-divide">
                             @foreach(queueStatus().recentFailed as job)
                               <li class="p-2.5 space-y-1 font-mono text-[11px]">
@@ -2495,7 +2495,7 @@ void loadUpdate()
                   <div class="flex gap-2 items-center">
                     <input type="text" :value="cacheKey()" @input="cacheKey.set($event.target.value)" @keydown.enter="loadCache()" placeholder="Exact key" aria-label="Cache exact key" class="flex-1 px-2.5 h-7 font-mono text-xs border rounded-md tb-focus tb-line tb-surface">
                     <input type="text" :value="cachePrefix()" @input="cachePrefix.set($event.target.value)" @keydown.enter="loadCache()" placeholder="Prefix scan" aria-label="Cache key prefix" class="flex-1 px-2.5 h-7 font-mono text-xs border rounded-md tb-focus tb-line tb-surface">
-                    <button type="button" class="px-2.5 h-7 text-xs border rounded-md tb-line tb-hover" @click="loadCache()">Inspect</button>
+                    <button type="button" class="px-2.5 h-7 text-xs border rounded-md tb-hover tb-line" @click="loadCache()">Inspect</button>
                   </div>
                   @if(cacheNote())
                     <p class="text-xs tb-danger-fg" role="alert">{{ cacheNote() }}</p>
@@ -2537,7 +2537,7 @@ void loadUpdate()
                         <li class="flex gap-2 items-center px-3 py-1.5 font-mono text-xs">
                           <span :class="flag.enabled ? 'h-2 w-2 rounded-full tb-dot-ok' : 'h-2 w-2 rounded-full tb-dot-off'" aria-hidden="true"></span>
                           <span class="min-w-0 truncate tb-fg">{{ flag.name }}</span>
-                          <span class="ml-auto px-1.5 py-0.5 text-[10px] rounded tb-fill tb-fg-3">{{ flag.source }}</span>
+                          <span class="ml-auto px-1.5 py-0.5 text-[10px] rounded tb-fg-3 tb-fill">{{ flag.source }}</span>
                           <span :class="flag.enabled ? 'text-[10px] font-medium tb-fg' : 'text-[10px] tb-fg-3'">{{ flag.enabled ? 'ON' : 'OFF' }}</span>
                         </li>
                       @endforeach
@@ -2593,7 +2593,7 @@ void loadUpdate()
 
           @if(result() || pinnedBaseline())
             <article class="border-b tb-line" data-tinkerbelle-result>
-              <h2 class="flex flex-wrap gap-1 items-center pt-2 px-3 pb-1 text-[11px] tb-fg-2">
+              <h2 class="flex flex-wrap gap-1 items-center pb-1 pt-2 px-3 text-[11px] tb-fg-2">
                 @if(inspectable())
                   <button type="button" :class="resultView() === 'tree' ? VIEW_ON : VIEW_OFF" @click="resultView.set('tree')" data-tinkerbelle-view-tree>Inspect</button>
                 @endif
@@ -2614,17 +2614,17 @@ void loadUpdate()
                   <span class="px-1.5 py-0.5 text-[10px] rounded tb-fill tb-warn-fg">Rolled back</span>
                 @endif
                 @if(lastRunMeta().readOnly)
-                  <span class="px-1.5 py-0.5 text-[10px] rounded tb-fill tb-fg-2">Read-only</span>
+                  <span class="px-1.5 py-0.5 text-[10px] rounded tb-fg-2 tb-fill">Read-only</span>
                 @endif
-                <span class="ml-auto flex gap-1 items-center">
-                  <button type="button" class="px-1.5 h-5 text-[10px] rounded tb-fill tb-fg-2 tb-hover-fg" @click="pinCurrentResult()" title="Pin result as diff baseline" data-tinkerbelle-pin>{{ pinnedBaseline() ? 'Re-pin' : 'Pin' }}</button>
+                <span class="flex gap-1 items-center ml-auto">
+                  <button type="button" class="px-1.5 h-5 text-[10px] rounded tb-fg-2 tb-fill tb-hover-fg" @click="pinCurrentResult()" title="Pin result as diff baseline" data-tinkerbelle-pin>{{ pinnedBaseline() ? 'Re-pin' : 'Pin' }}</button>
                   @if(pinnedBaseline())
-                    <button type="button" class="px-1.5 h-5 text-[10px] rounded tb-fill tb-fg-3 tb-hover-fg" @click="clearPinnedBaseline()" title="Clear diff baseline">Unpin</button>
+                    <button type="button" class="px-1.5 h-5 text-[10px] rounded tb-fg-3 tb-fill tb-hover-fg" @click="clearPinnedBaseline()" title="Clear diff baseline">Unpin</button>
                   @endif
-                  <button type="button" class="px-1.5 h-5 text-[10px] rounded tb-fill tb-fg-2 tb-hover-fg" @click="copyExport('json')" title="Copy as JSON">JSON</button>
-                  <button type="button" class="px-1.5 h-5 text-[10px] rounded tb-fill tb-fg-2 tb-hover-fg" @click="copyExport('markdown')" title="Copy as Markdown table">MD</button>
-                  <button type="button" class="px-1.5 h-5 text-[10px] rounded tb-fill tb-fg-2 tb-hover-fg" @click="copyExport('sql')" title="Copy as SQL INSERT">SQL</button>
-                  <button type="button" class="px-1.5 h-5 text-[10px] rounded tb-fill tb-fg-2 tb-hover-fg" @click="copyExport('report')" title="Copy full Markdown Run Report">Report</button>
+                  <button type="button" class="px-1.5 h-5 text-[10px] rounded tb-fg-2 tb-fill tb-hover-fg" @click="copyExport('json')" title="Copy as JSON">JSON</button>
+                  <button type="button" class="px-1.5 h-5 text-[10px] rounded tb-fg-2 tb-fill tb-hover-fg" @click="copyExport('markdown')" title="Copy as Markdown table">MD</button>
+                  <button type="button" class="px-1.5 h-5 text-[10px] rounded tb-fg-2 tb-fill tb-hover-fg" @click="copyExport('sql')" title="Copy as SQL INSERT">SQL</button>
+                  <button type="button" class="px-1.5 h-5 text-[10px] rounded tb-fg-2 tb-fill tb-hover-fg" @click="copyExport('report')" title="Copy full Markdown Run Report">Report</button>
                 </span>
               </h2>
 
@@ -2634,7 +2634,7 @@ void loadUpdate()
                     <span>Baseline: {{ pinnedBaseline().label }}</span>
                     <span class="ml-auto font-mono">+{{ resultDiff().added }} / -{{ resultDiff().removed }} / {{ resultDiff().unchanged }} same</span>
                   </div>
-                  <div class="overflow-x-auto border rounded-md font-mono text-[11px] tb-line tb-surface">
+                  <div class="overflow-x-auto font-mono text-[11px] border rounded-md tb-line tb-surface">
                     @foreach(resultDiff().lines as line)
                       <div :class="line.kind === 'add' ? 'px-2 py-0.5 tb-fill tb-fg' : line.kind === 'del' ? 'px-2 py-0.5 tb-danger-bg tb-danger-fg' : 'px-2 py-0.5 tb-fg-2'">
                         <span class="inline-block w-4 select-none">{{ line.kind === 'add' ? '+' : line.kind === 'del' ? '-' : ' ' }}</span>{{ line.text }}
@@ -2690,7 +2690,7 @@ void loadUpdate()
 
           @if(queries().length)
             <article class="border-b tb-line" data-tinkerbelle-queries>
-              <h2 class="flex gap-2 items-center pt-2.5 px-3 pb-1.5 text-[10px] tracking-wide uppercase tb-fg-3">
+              <h2 class="flex gap-2 items-center pb-1.5 pt-2.5 px-3 text-[10px] tracking-wide uppercase tb-fg-3">
                 <span>Queries ({{ queryAnalysis().totalCount }}) · {{ queryAnalysis().totalDurationMs }} ms</span>
                 @if(queryAnalysis().nPlusOneGroups > 0)
                   <span class="px-1.5 py-0.5 rounded tb-danger-bg tb-danger-fg">N+1 detected ({{ queryAnalysis().nPlusOneGroups }})</span>
@@ -2707,7 +2707,7 @@ void loadUpdate()
                     <div class="flex gap-2 items-baseline">
                       <span class="shrink-0 tb-fg-3">{{ query.durationMs ?? '?' }} ms</span>
                       @if(query.kind)
-                        <span class="px-1 py-0.5 text-[9px] uppercase rounded tb-fill tb-fg-2">{{ query.kind }}</span>
+                        <span class="px-1 py-0.5 text-[9px] uppercase rounded tb-fg-2 tb-fill">{{ query.kind }}</span>
                       @endif
                       @if(query.rowCount !== undefined)
                         <span class="text-[10px] tb-fg-3">{{ query.rowCount }} rows</span>
@@ -2717,9 +2717,9 @@ void loadUpdate()
                       @elseif(query.isDuplicate)
                         <span class="px-1 text-[9px] rounded tb-fill tb-warn-fg">{{ query.duplicateCount }}x</span>
                       @endif
-                      <span class="ml-auto flex gap-1 shrink-0">
-                        <button type="button" class="px-1.5 h-5 text-[10px] rounded tb-fill tb-fg-2 tb-hover-fg" @click="explainSql(query.sql)">Explain</button>
-                        <button type="button" class="px-1.5 h-5 text-[10px] rounded tb-fill tb-fg-2 tb-hover-fg" @click="openQueryInSql(query.sql)">SQL</button>
+                      <span class="flex gap-1 shrink-0 ml-auto">
+                        <button type="button" class="px-1.5 h-5 text-[10px] rounded tb-fg-2 tb-fill tb-hover-fg" @click="explainSql(query.sql)">Explain</button>
+                        <button type="button" class="px-1.5 h-5 text-[10px] rounded tb-fg-2 tb-fill tb-hover-fg" @click="openQueryInSql(query.sql)">SQL</button>
                       </span>
                     </div>
                     <div class="min-w-0 break-words tb-fg">{{ query.sql }}</div>

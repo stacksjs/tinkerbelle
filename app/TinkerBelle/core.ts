@@ -10,6 +10,7 @@ import process from 'node:process'
 import { renderValue } from '@stacksjs/tinker'
 import { AiNotReady, Assistant, keychain } from './ai'
 import { BoxesUnavailable, listBoxes } from './boxes'
+import { VERSION } from './build'
 import { findLanguageServer, LanguageService, mergeCompletions, offsetAtPosition } from './language'
 import { Licensing, ProRequired } from './license'
 import { followLog, logCommand } from './logs'
@@ -349,14 +350,21 @@ export async function createTinkerBelle(options: TinkerBelleOptions): Promise<Ti
     },
   }
   let mcpToken = store.setting('mcp.enabled', false) ? await secrets.get('mcp.token') : null
-  const { createMCPServer } = await import('@stacksjs/ai')
-  const mcp = createMCPServer({
-    name: 'tinkerbelle',
-    version: '0.0.0',
-    instructions: 'Run TypeScript in the apps TinkerBelle is connected to. Call list_connections first. Never set confirm_production unless the person asked for production in so many words.',
-    authenticate: request => mcpToken && tokenMatches(request.headers.get('authorization'), mcpToken) ? { tinkerbelle: true } : new Response('Unauthorized', { status: 401 }),
-    tools: mcpTools(mcpHost, store, renderValue) as never,
-  })
+  // Lazily construct the MCP server so booting the desktop app doesn't import `@stacksjs/ai` unless MCP is actually used.
+  let mcpServerPromise: Promise<{ handle: (request: Request) => Promise<Response> }> | undefined
+  const getMcpServer = (): Promise<{ handle: (request: Request) => Promise<Response> }> => {
+    mcpServerPromise ??= (async () => {
+      const { createMCPServer } = await import('@stacksjs/ai')
+      return createMCPServer({
+        name: 'tinkerbelle',
+        version: VERSION,
+        instructions: 'Run TypeScript in the apps TinkerBelle is connected to. Call list_connections first. Never set confirm_production unless the person asked for production in so many words.',
+        authenticate: request => mcpToken && tokenMatches(request.headers.get('authorization'), mcpToken) ? { tinkerbelle: true } : new Response('Unauthorized', { status: 401 }),
+        tools: mcpTools(mcpHost, store, renderValue) as never,
+      })
+    })()
+    return mcpServerPromise
+  }
 
   async function api(request: Request, path: string): Promise<Response> {
     const csrfRejected = checkCsrf(request)
@@ -365,6 +373,7 @@ export async function createTinkerBelle(options: TinkerBelleOptions): Promise<Ti
 
     if (path === '/__tinkerbelle/state' && request.method === 'GET') {
       return json({
+        version: VERSION,
         connection: connection ? { ...summarize(connection), environment: environmentOf } : null,
         running: Boolean(runner?.running),
         activeRunId: runner?.activeRunId ?? null,
@@ -375,6 +384,14 @@ export async function createTinkerBelle(options: TinkerBelleOptions): Promise<Ti
         csrfToken,
         pendingTrust,
       }, 200, { [CSRF_HEADER]: csrfToken })
+    }
+
+    if (path === '/__tinkerbelle/recent' && request.method === 'DELETE') {
+      const key = new URL(request.url).searchParams.get('key')
+      if (!key)
+        return json({ error: 'Name the recent connection key to remove.' }, 400)
+      store.forgetConnection(key)
+      return json({ ok: true, recent: store.recentConnections() })
     }
 
     if (path === '/__tinkerbelle/trust') {
@@ -437,6 +454,12 @@ export async function createTinkerBelle(options: TinkerBelleOptions): Promise<Ti
       // One JSON frame per line, flushed as each arrives, so output shows while the code is still running.
       let streamClosed = false
       let finished = false
+      const onRequestAbort = (): void => {
+        streamClosed = true
+        if (!finished)
+          void active.cancel(runId).catch(() => {})
+      }
+      request.signal?.addEventListener?.('abort', onRequestAbort, { once: true })
       const stream = new ReadableStream<Uint8Array>({
         start(controller) {
           let ok = false
@@ -470,6 +493,7 @@ export async function createTinkerBelle(options: TinkerBelleOptions): Promise<Ti
             .catch(error => send({ type: 'agent-error', message: error instanceof Error ? error.message : String(error) }))
             .finally(() => {
               finished = true
+              request.signal?.removeEventListener?.('abort', onRequestAbort)
               if (!streamClosed) {
                 streamClosed = true
                 try {
@@ -483,6 +507,7 @@ export async function createTinkerBelle(options: TinkerBelleOptions): Promise<Ti
         },
         cancel() {
           streamClosed = true
+          request.signal?.removeEventListener?.('abort', onRequestAbort)
           if (!finished)
             void active.cancel(runId).catch(() => {})
         },
@@ -882,6 +907,10 @@ export async function createTinkerBelle(options: TinkerBelleOptions): Promise<Ti
         return json({ error: 'This target has no log to follow.' }, 422)
       const encoder = new TextEncoder()
       let follow: ReturnType<typeof followLog> | undefined
+      const onLogAbort = (): void => {
+        follow?.stop()
+      }
+      request.signal?.addEventListener?.('abort', onLogAbort, { once: true })
       // The response stays open for as long as the window reads it; closing the panel ends the follow.
       const stream = new ReadableStream<Uint8Array>({
         start(controller) {
@@ -895,7 +924,10 @@ export async function createTinkerBelle(options: TinkerBelleOptions): Promise<Ti
           }
           follow = followLog(command, send)
           follows.add(follow)
-          void follow.ended.then(() => follows.delete(follow!))
+          void follow.ended.then(() => {
+            follows.delete(follow!)
+            request.signal?.removeEventListener?.('abort', onLogAbort)
+          })
           void follow.ended.then((ended) => {
             if (ended.error)
               send({ level: 'error', message: ended.error, raw: ended.error, ended: true })
@@ -908,6 +940,7 @@ export async function createTinkerBelle(options: TinkerBelleOptions): Promise<Ti
           })
         },
         cancel() {
+          request.signal?.removeEventListener?.('abort', onLogAbort)
           follow?.stop()
         },
       })
@@ -921,6 +954,16 @@ export async function createTinkerBelle(options: TinkerBelleOptions): Promise<Ti
         return json({ entries: store.history({ connection: everywhere || !connection ? undefined : keyOf(connection), search: url.searchParams.get('search') ?? undefined, limit: 200 }) })
       }
       if (request.method === 'DELETE') {
+        const rawId = url.searchParams.get('id')
+        if (rawId !== null) {
+          const id = Number(rawId)
+          if (!Number.isInteger(id))
+            return json({ error: 'Name the history entry id to delete.' }, 400)
+          const deleted = store.deleteHistoryEntry(id)
+          if (!deleted)
+            return json({ error: 'History entry not found.' }, 404)
+          return json({ ok: true })
+        }
         store.clearHistory(connection ? keyOf(connection) : undefined)
         return json({ ok: true })
       }
@@ -982,7 +1025,7 @@ export async function createTinkerBelle(options: TinkerBelleOptions): Promise<Ti
         const mcpOrigin = request.headers.get('origin')
         if (mcpOrigin && !allowedOrigins().has(mcpOrigin))
           return new Response('Forbidden', { status: 403 })
-        return mcpToken ? mcp.handle(request) : new Response('Not found', { status: 404 })
+        return mcpToken ? (await getMcpServer()).handle(request) : new Response('Not found', { status: 404 })
       }
       if (path.startsWith('/__tinkerbelle/'))
         return api(request, path)

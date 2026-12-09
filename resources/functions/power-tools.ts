@@ -26,12 +26,14 @@ export interface QueryAnalysis {
   queries: AnalyzedQuery[]
 }
 
-/** Normalize SQL literals so repeated queries with different IDs group together as duplicates / N+1. */
+/** Normalize SQL literals and IN-lists so repeated queries with different IDs group together as duplicates / N+1. */
 export function normalizeSqlFingerprint(sql: string): string {
   return String(sql || '')
     .replace(/\s+/g, ' ')
     .replace(/'(?:''|[^'])*'/g, '?')
+    .replace(/\b0x[0-9a-f]+\b/gi, '?')
     .replace(/\b\d+(?:\.\d+)?\b/g, '?')
+    .replace(/\bIN\s*\(\s*\?(?:\s*,\s*\?)+\s*\)/gi, 'IN (...)')
     .trim()
 }
 

@@ -5,6 +5,7 @@
  */
 
 import { productionOrigin } from '../../config/address'
+import project from '../../package.json'
 
 export const site = {
   name: 'TinkerBelle',
@@ -53,7 +54,7 @@ export interface Platform {
  */
 export const release = {
   /** A 0.x version string once a build exists. */
-  version: '0.1.1',
+  version: project.version,
   platforms: [
     { id: 'macos', name: 'macOS', icon: 'i-hugeicons-apple', url: '/api/download/macos', note: 'Apple silicon. Signed and notarized.' },
     { id: 'windows', name: 'Windows', icon: 'i-hugeicons-windows-new', url: '/api/download/windows', note: '64-bit installer. Not code signed yet, so Windows will ask before running it. New and lightly tested.' },

@@ -123,15 +123,24 @@ function platformPackage(): string {
   return `@typescript/typescript-${os}-${process.arch}`
 }
 
-/** The TypeScript 7 binary to use: the project's own if it has one, else the one that ships with TinkerBelle. */
+/** The TypeScript 7 binary to use: the project's own if it has one, else the one that ships with TinkerBelle or is on PATH. */
 export function findLanguageServer(root: string, fallbackRoot: string): string | undefined {
   const binary = process.platform === 'win32' ? 'tsc.exe' : 'tsc'
+  const tsgoBin = process.platform === 'win32' ? 'tsgo.exe' : 'tsgo'
   for (const base of [root, fallbackRoot]) {
     for (const modules of ['node_modules', 'pantry']) {
       const candidate = join(base, modules, platformPackage(), 'lib', binary)
       if (existsSync(candidate))
         return candidate
+      const tsgoCandidate = join(base, modules, '.bin', tsgoBin)
+      if (existsSync(tsgoCandidate))
+        return tsgoCandidate
     }
+  }
+  if (typeof Bun !== 'undefined' && typeof Bun.which === 'function') {
+    const onPath = Bun.which('tsgo')
+    if (onPath)
+      return onPath
   }
   return undefined
 }
@@ -203,45 +212,50 @@ export class LanguageService {
 
   private async read(): Promise<void> {
     let buffer = Buffer.alloc(0)
-    for await (const chunk of this.proc.stdout) {
-      buffer = Buffer.concat([buffer, chunk])
-      for (;;) {
-        const header = buffer.indexOf('\r\n\r\n')
-        if (header < 0)
-          break
-        const length = Number(/Content-Length: (\d+)/i.exec(buffer.subarray(0, header).toString())?.[1] ?? Number.NaN)
-        if (Number.isNaN(length) || length < 0) {
-          buffer = buffer.subarray(header + 4)
-          continue
-        }
-        if (buffer.length < header + 4 + length)
-          break
-        const payload = buffer.subarray(header + 4, header + 4 + length).toString()
-        buffer = buffer.subarray(header + 4 + length)
-        let message: { id?: number, method?: string, result?: unknown, error?: { message: string } }
-        try {
-          message = JSON.parse(payload) as { id?: number, method?: string, result?: unknown, error?: { message: string } }
-        }
-        catch {
-          continue
-        }
-        if (!message || typeof message !== 'object')
-          continue
-        if (message.id !== undefined && !message.method) {
-          const waiting = this.pending.get(message.id)
-          this.pending.delete(message.id)
-          if (waiting)
-            clearTimeout(waiting.timer)
-          if (message.error)
-            waiting?.reject(new Error(message.error.message))
-          else
-            waiting?.resolve(message.result)
-        }
-        else if (message.id !== undefined && message.method) {
-          // A request from the server (configuration, registration). Answer it so it does not wait.
-          this.send({ id: message.id, result: null })
+    try {
+      for await (const chunk of this.proc.stdout) {
+        buffer = Buffer.concat([buffer, chunk])
+        for (;;) {
+          const header = buffer.indexOf('\r\n\r\n')
+          if (header < 0)
+            break
+          const length = Number(/Content-Length: (\d+)/i.exec(buffer.subarray(0, header).toString())?.[1] ?? Number.NaN)
+          if (Number.isNaN(length) || length < 0) {
+            buffer = buffer.subarray(header + 4)
+            continue
+          }
+          if (buffer.length < header + 4 + length)
+            break
+          const payload = buffer.subarray(header + 4, header + 4 + length).toString()
+          buffer = buffer.subarray(header + 4 + length)
+          let message: { id?: number, method?: string, result?: unknown, error?: { message: string } }
+          try {
+            message = JSON.parse(payload) as { id?: number, method?: string, result?: unknown, error?: { message: string } }
+          }
+          catch {
+            continue
+          }
+          if (!message || typeof message !== 'object')
+            continue
+          if (message.id !== undefined && !message.method) {
+            const waiting = this.pending.get(message.id)
+            this.pending.delete(message.id)
+            if (waiting)
+              clearTimeout(waiting.timer)
+            if (message.error)
+              waiting?.reject(new Error(message.error.message))
+            else
+              waiting?.resolve(message.result)
+          }
+          else if (message.id !== undefined && message.method) {
+            // A request from the server (configuration, registration). Answer it so it does not wait.
+            this.send({ id: message.id, result: null })
+          }
         }
       }
+    }
+    catch {
+      // Pipe closed on stop/kill.
     }
   }
 
@@ -249,8 +263,15 @@ export class LanguageService {
     if (this.closed)
       return
     const body = JSON.stringify({ jsonrpc: '2.0', ...message })
-    this.proc.stdin.write(`Content-Length: ${Buffer.byteLength(body)}\r\n\r\n${body}`)
-    this.proc.stdin.flush()
+    try {
+      this.proc.stdin.write(`Content-Length: ${Buffer.byteLength(body)}\r\n\r\n${body}`)
+      const flushed = this.proc.stdin.flush() as unknown
+      if (flushed && typeof (flushed as Promise<unknown>).catch === 'function')
+        void (flushed as Promise<unknown>).catch(() => {})
+    }
+    catch {
+      this.closed = true
+    }
   }
 
   private notify(method: string, params: unknown): void {

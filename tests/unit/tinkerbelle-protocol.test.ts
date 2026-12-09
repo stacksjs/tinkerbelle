@@ -1,13 +1,16 @@
 import { afterEach, describe, expect, test } from 'bun:test'
 import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import process from 'node:process'
 import { mergeCompletions, offsetAtPosition } from '../../app/TinkerBelle/language'
 import { Runner, RunnerExited, RunnerProtocolError, RunnerTimeoutError } from '../../app/TinkerBelle/runner'
 import { commandFor } from '../../app/TinkerBelle/targets'
 
-const STACKS_TINKER_PROTOCOL = '/Users/chris/Code/stacks/storage/framework/core/tinker/src/protocol.ts'
+const STACKS_REPO = process.env.STACKS_REPO || join(homedir(), 'Code', 'stacks')
+const STACKS_TINKER_PROTOCOL = join(STACKS_REPO, 'storage/framework/core/tinker/src/protocol.ts')
+const HAS_STACKS_TINKER_CHECKOUT = existsSync(STACKS_TINKER_PROTOCOL)
+  && existsSync(join(STACKS_REPO, 'node_modules/@babel/parser'))
 
 const runners: Runner[] = []
 function track(runner: Runner): Runner {
@@ -163,7 +166,7 @@ describe('upgraded @stacksjs/tinker protocol ops via bundled runner', () => {
   }, 30_000)
 })
 
-describe.skipIf(!existsSync(STACKS_TINKER_PROTOCOL))('native Stacks serveTinker v2+ wire compatibility', () => {
+describe.skipIf(!HAS_STACKS_TINKER_CHECKOUT)('native Stacks serveTinker v2+ wire compatibility', () => {
   test('speaks all new protocol ops directly against Stacks serveTinker', async () => {
     const script = `
       import { Database } from 'bun:sqlite'

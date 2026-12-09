@@ -14,7 +14,7 @@ export const VERSION: string = project.version
  * unlocks every build released on or before its `updatesUntil`, so this must
  * never be read from the clock: that would make an old build look new.
  */
-export const BUILD_DATE = '2026-11-12'
+export const BUILD_DATE = '2026-12-09'
 
 /** The app's own website, for the links in Settings: its changelog, pricing and legal pages. Worked out at build time, like the license routes. */
 export const SITE: string = productionOrigin()

@@ -1,6 +1,8 @@
 import type { Connection } from './targets'
 import { existsSync } from 'node:fs'
 import { join, resolve } from 'node:path'
+import process from 'node:process'
+import { projectBun } from './targets'
 
 /**
  * Stacks boxes: the servers a project is deployed to, found without typing a
@@ -70,10 +72,21 @@ export async function listBoxes(projectPath: string, environment = 'production',
   if (!/^[\w-]+$/.test(environment))
     throw new BoxesUnavailable('The environment name is not valid.')
 
-  const proc = Bun.spawn([buddy, 'cloud:targets', '--json', '--env', environment], { cwd: root, stdin: 'ignore', stdout: 'pipe', stderr: 'pipe' })
+  const cmd = process.platform === 'win32'
+    ? [projectBun(root), buddy, 'cloud:targets', '--json', '--env', environment]
+    : [buddy, 'cloud:targets', '--json', '--env', environment]
+  const proc = Bun.spawn(cmd, { cwd: root, stdin: 'ignore', stdout: 'pipe', stderr: 'pipe' })
   const timer = setTimeout(() => proc.kill(), timeoutMs)
-  const [out, err, code] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited])
-  clearTimeout(timer)
+  timer.unref?.()
+  let out: string
+  let err: string
+  let code: number
+  try {
+    ;[out, err, code] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited])
+  }
+  finally {
+    clearTimeout(timer)
+  }
 
   // The command prints log lines around the JSON; the inventory is the outermost object.
   const start = out.indexOf('{')

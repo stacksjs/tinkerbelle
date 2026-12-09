@@ -102,7 +102,17 @@ export function viewRows(table: ResultTable, query: string, sort: { column: numb
     rows = rows.sort((left, right) => {
       const a = left[sort.column] ?? ''
       const b = right[sort.column] ?? ''
-      const order = numeric ? Number(a) - Number(b) : a.localeCompare(b)
+      if (numeric) {
+        if (a === '' && b === '')
+          return 0
+        if (a === '')
+          return 1
+        if (b === '')
+          return -1
+        const order = Number(a) - Number(b)
+        return sort.descending ? -order : order
+      }
+      const order = a.localeCompare(b)
       return sort.descending ? -order : order
     })
   }

@@ -1,6 +1,7 @@
 import type { Connection } from './targets'
 import { existsSync, readdirSync, statSync } from 'node:fs'
 import { isAbsolute, join, resolve, sep } from 'node:path'
+import process from 'node:process'
 import { kubectlArguments, sshArguments } from './remote'
 
 /**
@@ -81,10 +82,18 @@ export function newestLogFile(root: string): string | undefined {
   const directory = join(root, LOG_DIRECTORY)
   if (!existsSync(directory))
     return undefined
-  return readdirSync(directory)
-    .filter(name => name.endsWith('.log'))
-    .map(name => ({ name, modified: statSync(join(directory, name)).mtimeMs }))
-    .sort((left, right) => right.modified - left.modified)[0]?.name
+  const entries: Array<{ name: string, modified: number }> = []
+  for (const name of readdirSync(directory)) {
+    if (!name.endsWith('.log'))
+      continue
+    try {
+      entries.push({ name, modified: statSync(join(directory, name)).mtimeMs })
+    }
+    catch {
+      // Skip files rotated or removed during the scan.
+    }
+  }
+  return entries.sort((left, right) => right.modified - left.modified)[0]?.name
 }
 
 export interface LogSource {
@@ -117,6 +126,17 @@ export function logCommand(connection: Connection, source: LogSource): string[] 
     // Enforce canonical containment within the project root (blocks `../` and absolute escapes).
     if (target !== root && !target.startsWith(`${root}${sep}`))
       return undefined
+    if (process.platform === 'win32') {
+      const psPath = target.replaceAll('\'', '\'\'')
+      return [
+        'powershell.exe',
+        '-NoLogo',
+        '-NoProfile',
+        '-NonInteractive',
+        '-Command',
+        `if (Test-Path -LiteralPath '${psPath}') { Get-Content -LiteralPath '${psPath}' -Tail ${lines} -Wait } else { Write-Error 'Log file does not exist yet.'; exit 1 }`,
+      ]
+    }
     return ['tail', '-n', lines, '-F', target]
   }
 
@@ -177,24 +197,29 @@ export function followLog(command: string[], onLine: (line: LogLine) => void): {
   const pump = async (stream: ReadableStream<Uint8Array>, isError: boolean): Promise<void> => {
     const decoder = new TextDecoder()
     let pending = ''
-    for await (const chunk of stream) {
-      pending += decoder.decode(chunk, { stream: true })
-      const lines = pending.split('\n')
-      pending = lines.pop() ?? ''
-      for (const line of lines) {
-        if (!line.trim())
-          continue
-        // `docker logs` and `kubectl logs` relay the app's stderr on theirs: those are log lines too.
-        // `tail` and `ssh` only use stderr to complain.
-        if (isError && (command[0] === 'tail' || command[0] === 'ssh'))
-          errorTail = `${errorTail}${line}\n`.slice(-2000)
-        else
-          onLine(parseLogLine(line))
+    try {
+      for await (const chunk of stream) {
+        pending += decoder.decode(chunk, { stream: true })
+        const lines = pending.split('\n')
+        pending = lines.pop() ?? ''
+        for (const line of lines) {
+          if (!line.trim())
+            continue
+          // `docker logs` and `kubectl logs` relay the app's stderr on theirs: those are log lines too.
+          // `tail`, `powershell.exe` and `ssh` only use stderr to complain.
+          if (isError && (command[0] === 'tail' || command[0] === 'ssh' || command[0] === 'powershell.exe'))
+            errorTail = `${errorTail}${line}\n`.slice(-2000)
+          else
+            onLine(parseLogLine(line))
+        }
       }
+      pending += decoder.decode()
+      if (pending.trim() && !isError)
+        onLine(parseLogLine(pending))
     }
-    pending += decoder.decode()
-    if (pending.trim() && !isError)
-      onLine(parseLogLine(pending))
+    catch {
+      // Pipe closed on stop/kill.
+    }
   }
 
   const done = Promise.all([pump(proc.stdout, false), pump(proc.stderr, true), proc.exited])

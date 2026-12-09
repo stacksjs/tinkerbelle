@@ -2,7 +2,7 @@ import type { KubeLocator } from './remote'
 import type { RunnerCommand } from './runner'
 import { existsSync, mkdirSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { join, resolve } from 'node:path'
+import { basename, join, resolve } from 'node:path'
 import process from 'node:process'
 import { dockerCommand, kubeCommand, localCommand, sshCommand } from './remote'
 
@@ -110,7 +110,7 @@ export function summarize(connection: Connection): ConnectionSummary {
     return { kind: 'sandbox', label: 'Sandbox', key: 'sandbox' }
   if (connection.kind === 'local') {
     const path = resolve(connection.path)
-    return { kind: 'local', label: path.split('/').filter(Boolean).pop() ?? path, path, key: `local:${path}`, driver: existsSync(path) ? projectKind(path) : undefined }
+    return { kind: 'local', label: basename(path) || path, path, key: `local:${path}`, driver: existsSync(path) ? projectKind(path) : undefined }
   }
 
   const label = connection.directory.replace(/\/(current|releases\/[^/]+)\/?$/, '').split('/').filter(Boolean).pop() ?? connection.directory
@@ -142,7 +142,7 @@ export async function commandFor(connection: Connection, options: { allowProject
     return kubeCommand(connection)
   if (connection.kind === 'sandbox') {
     // The same loader a project gets, with no project behind it, so the built app needs no source file to start one.
-    return localCommand({ directory: sandboxDirectory(), boot: false, bun: process.execPath })
+    return localCommand({ directory: sandboxDirectory(), boot: false, bun: resolveBunExecutable() })
   }
 
   const root = resolve(connection.path)
@@ -150,8 +150,57 @@ export async function commandFor(connection: Connection, options: { allowProject
     throw new ConnectionError(`${root} does not exist.`)
   if (!existsSync(join(root, 'package.json')))
     throw new ConnectionError(`${root} is not a project: it has no package.json.`)
-  const bun = options.allowProjectBun === false ? process.execPath : projectBun(root)
+  const bun = options.allowProjectBun === false ? resolveBunExecutable() : projectBun(root)
   return localCommand({ directory: root, boot: projectKind(root) === 'stacks', bun })
+}
+
+/** Whether the current host executable is itself Bun (dev/test) rather than the slim `home-app` desktop binary. */
+export function isBunRuntimeExecutable(execPath: string = process.execPath): boolean {
+  if (typeof Bun !== 'undefined' && typeof Bun.version === 'string' && Bun.version.includes('-home'))
+    return false
+  const name = (execPath.split(/[\\/]/).pop() ?? '').toLowerCase()
+  return name === 'bun' || name === 'bun.exe'
+}
+
+/**
+ * Find the Bun executable on this machine for running local & sandbox sessions.
+ * In development/tests (under Bun) this is `process.execPath`; in the slim
+ * `home-app` packaged app it resolves the installed `bun` binary on PATH or in
+ * standard install directories.
+ */
+export function resolveBunExecutable(): string {
+  if (isBunRuntimeExecutable())
+    return process.execPath
+
+  const fromEnv = process.env.TINKERBELLE_BUN || process.env.BUN_EXECUTABLE
+  if (fromEnv && existsSync(fromEnv))
+    return fromEnv
+
+  if (typeof Bun !== 'undefined' && typeof Bun.which === 'function') {
+    const found = Bun.which('bun')
+    if (found)
+      return found
+  }
+
+  const home = homedir()
+  const candidates = process.platform === 'win32'
+    ? [
+        join(home, '.bun', 'bin', 'bun.exe'),
+        join(process.env.LOCALAPPDATA ?? join(home, 'AppData', 'Local'), 'bun', 'bin', 'bun.exe'),
+        join(home, 'scoop', 'shims', 'bun.exe'),
+      ]
+    : [
+        join(home, '.bun', 'bin', 'bun'),
+        '/opt/homebrew/bin/bun',
+        '/usr/local/bin/bun',
+        '/home/linuxbrew/.linuxbrew/bin/bun',
+        join(home, '.local', 'bin', 'bun'),
+      ]
+  for (const candidate of candidates) {
+    if (existsSync(candidate))
+      return candidate
+  }
+  throw new ConnectionError('Bun is not installed on this machine. Install Bun from https://bun.sh or set TINKERBELLE_BUN to its path.')
 }
 
 /** What kind of project a directory is, which decides how its session starts. */
@@ -164,5 +213,5 @@ export function projectKind(root: string): 'stacks' | 'bun' {
 /** The project's own pinned Bun when it has one, so code runs on the version the project is built for. */
 export function projectBun(root: string): string {
   const pinned = join(root, 'pantry/.bin', process.platform === 'win32' ? 'bun.exe' : 'bun')
-  return existsSync(pinned) ? pinned : process.execPath
+  return existsSync(pinned) ? pinned : resolveBunExecutable()
 }

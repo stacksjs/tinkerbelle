@@ -58,6 +58,8 @@ export class Store {
       mkdirSync(dirname(path), { recursive: true })
     this.db = new Database(path)
     this.db.exec('PRAGMA journal_mode = WAL')
+    this.db.exec('PRAGMA busy_timeout = 5000')
+    this.db.exec('PRAGMA synchronous = NORMAL')
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS history (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -144,6 +146,14 @@ export class Store {
       this.db.query('DELETE FROM history WHERE connection = ?').run(connection)
     else
       this.db.exec('DELETE FROM history')
+  }
+
+  deleteHistoryEntry(id: number): boolean {
+    const existing = this.db.query('SELECT id FROM history WHERE id = ?').get(id)
+    if (!existing)
+      return false
+    this.db.query('DELETE FROM history WHERE id = ?').run(id)
+    return true
   }
 
   saveSnippet(input: { id?: number, title: string, code: string, connection?: string | null, tags?: string[] }): Snippet | undefined {

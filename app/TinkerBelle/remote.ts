@@ -220,7 +220,7 @@ export async function localCommand(target: { directory: string, boot: boolean, b
   return {
     command: [target.bun, '-e', STDIN_LOADER],
     cwd: target.directory,
-    // BUN_BE_BUN makes the built app's own executable act as Bun when a project has none pinned. A real Bun ignores it.
+    // BUN_BE_BUN makes a Bun single-file executable act as Bun when a project has none pinned. A real Bun ignores it.
     env: { TINKERBELLE_BOOT: target.boot ? '1' : '0', BUN_BE_BUN: '1' },
     preamble: await runnerPreamble(),
   }
@@ -234,11 +234,16 @@ export function shellCommand(target: RemoteSession): Promise<RunnerCommand> {
 async function capture(command: string[], timeoutMs = 15_000): Promise<string> {
   const proc = Bun.spawn(command, { stdin: 'ignore', stdout: 'pipe', stderr: 'pipe' })
   const timer = setTimeout(() => proc.kill(), timeoutMs)
-  const [out, err, code] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited])
-  clearTimeout(timer)
-  if (code !== 0)
-    throw new Error(err.trim().split('\n').slice(-2).join(' ') || `${command[0]} exited ${code}`)
-  return out
+  timer.unref?.()
+  try {
+    const [out, err, code] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited])
+    if (code !== 0)
+      throw new Error(err.trim().split('\n').slice(-2).join(' ') || `${command[0]} exited ${code}`)
+    return out
+  }
+  finally {
+    clearTimeout(timer)
+  }
 }
 
 /** Prefix a discovery command so it runs on an SSH host instead of here. */

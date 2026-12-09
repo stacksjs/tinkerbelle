@@ -352,25 +352,35 @@ export class Runner {
         }
       }
     }
-    for await (const chunk of this.proc.stdout)
-      dispatch(reader.push(decoder.decode(chunk, { stream: true })))
-    const tail = decoder.decode()
-    if (tail)
-      dispatch(reader.push(tail))
-    dispatch(reader.flush())
+    try {
+      for await (const chunk of this.proc.stdout)
+        dispatch(reader.push(decoder.decode(chunk, { stream: true })))
+      const tail = decoder.decode()
+      if (tail)
+        dispatch(reader.push(tail))
+      dispatch(reader.flush())
+    }
+    catch {
+      // Pipe closed on stop/kill.
+    }
   }
 
   private async readStderr(): Promise<void> {
     const decoder = new TextDecoder()
-    for await (const chunk of this.proc.stderr) {
-      const text = decoder.decode(chunk, { stream: true })
-      this.stderrTail = (this.stderrTail + text).slice(-4000)
-      this.toCurrent({ type: 'stray', id: this.activeRuns[0] ?? '', stream: 'stderr', text })
+    try {
+      for await (const chunk of this.proc.stderr) {
+        const text = decoder.decode(chunk, { stream: true })
+        this.stderrTail = (this.stderrTail + text).slice(-4000)
+        this.toCurrent({ type: 'stray', id: this.activeRuns[0] ?? '', stream: 'stderr', text })
+      }
+      const tail = decoder.decode()
+      if (tail) {
+        this.stderrTail = (this.stderrTail + tail).slice(-4000)
+        this.toCurrent({ type: 'stray', id: this.activeRuns[0] ?? '', stream: 'stderr', text: tail })
+      }
     }
-    const tail = decoder.decode()
-    if (tail) {
-      this.stderrTail = (this.stderrTail + tail).slice(-4000)
-      this.toCurrent({ type: 'stray', id: this.activeRuns[0] ?? '', stream: 'stderr', text: tail })
+    catch {
+      // Pipe closed on stop/kill.
     }
   }
 
