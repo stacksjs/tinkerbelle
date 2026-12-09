@@ -311,14 +311,14 @@ export async function runHomeWebviewApp(options: RunHomeWebviewOptions): Promise
       if (prefRes.status !== 200 || prefJson.tabSize !== 4)
         throw new Error(`preferences write failed: status=${prefRes.status} body=${JSON.stringify(prefJson)}`)
 
-      // Verify sandbox connection + >100 KB runner preamble pipe write + live chunked NDJSON eval when Bun is installed
+      // Verify sandbox connection + >94 KB gzipped runner preamble pipe write + live chunked NDJSON eval when Bun is installed
+      const csrfHeaders = {
+        cookie,
+        'origin': origin,
+        'content-type': 'application/json',
+        'x-tinkerbelle-csrf': stateJson.csrfToken,
+      }
       if (Bun.which('bun')) {
-        const csrfHeaders = {
-          cookie,
-          'origin': origin,
-          'content-type': 'application/json',
-          'x-tinkerbelle-csrf': stateJson.csrfToken,
-        }
         const connRes = await fetch(`${origin}/__tinkerbelle/connect`, {
           method: 'POST',
           headers: csrfHeaders,
@@ -335,6 +335,35 @@ export async function runHomeWebviewApp(options: RunHomeWebviewOptions): Promise
         const ndjson = await runRes.text()
         if (runRes.status !== 200 || !ndjson.includes('"v":42'))
           throw new Error(`sandbox eval stream failed: status=${runRes.status} ndjson=${ndjson}`)
+      }
+
+      // Verify packaged MCP server JSON-RPC works end-to-end when keychain is available
+      const mcpOn = await fetch(`${origin}/__tinkerbelle/mcp-settings`, {
+        method: 'POST',
+        headers: csrfHeaders,
+        body: JSON.stringify({ enabled: true }),
+      })
+      if (mcpOn.status === 200) {
+        const mcpInfo = await mcpOn.json() as { token?: string }
+        if (mcpInfo.token) {
+          const mcpInit = await fetch(`${origin}/__tinkerbelle/mcp`, {
+            method: 'POST',
+            headers: {
+              'authorization': `Bearer ${mcpInfo.token}`,
+              'accept': 'application/json, text/event-stream',
+              'content-type': 'application/json',
+            },
+            body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }),
+          })
+          const mcpBody = await mcpInit.text()
+          await fetch(`${origin}/__tinkerbelle/mcp-settings`, {
+            method: 'POST',
+            headers: csrfHeaders,
+            body: JSON.stringify({ enabled: false }),
+          }).catch(() => {})
+          if (mcpInit.status !== 200 || !mcpBody.includes('evaluate') || !mcpBody.includes('get_panels'))
+            throw new Error(`packaged MCP check failed: status=${mcpInit.status} body=${mcpBody.slice(0, 300)}`)
+        }
       }
 
       console.log(`TINKERBELLE_HOME_APP_SMOKE_OK version=${manifest.version} port=${port}`)

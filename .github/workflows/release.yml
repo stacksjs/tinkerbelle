@@ -35,6 +35,10 @@ jobs:
         shell: bash
         run: |
           TAG="${{ inputs.tag || github.ref_name }}"
+          PKG_VER="$(node -p "require('./package.json').version")"
+          if [[ "$TAG" != "v${PKG_VER}" ]]; then
+            echo "::warning::Release tag ($TAG) differs from package.json version (v${PKG_VER})"
+          fi
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
 
       - name: Ensure GitHub Release exists
@@ -127,7 +131,10 @@ jobs:
           path: release-assets
           merge-multiple: true
 
-      - name: Verify all 3 OS assets and generate SHA256SUMS.txt
+      - name: Verify all 3 OS assets and generate release.json & SHA256SUMS.txt
+        env:
+          TAG: ${{ needs.release.outputs.tag }}
+          REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
           cd release-assets
@@ -135,6 +142,29 @@ jobs:
           ls *darwin-arm64* >/dev/null
           ls *linux-x64* >/dev/null
           ls *win32-x64* >/dev/null
+          node -e '
+            const fs = require("node:fs");
+            const tag = process.env.TAG;
+            const repo = process.env.REPO;
+            const base = `https://github.com/${repo}/releases/download/${tag}`;
+            const files = fs.readdirSync(".").filter(f => f !== "SHA256SUMS.txt" && f !== "release.json").sort();
+            const byTarget = new Map();
+            for (const name of files) {
+              const m = /-(darwin-arm64|darwin-x64|linux-x64|linux-arm64|win32-x64|win32-arm64)\./i.exec(name);
+              if (!m) continue;
+              const target = m[1].toLowerCase();
+              const entry = byTarget.get(target) || { target, downloads: [] };
+              const item = { name, url: `${base}/${name}` };
+              const lower = name.toLowerCase();
+              if ((target.startsWith("darwin-") && lower.endsWith(".zip")) || (target.startsWith("win32-") && lower.endsWith(".msi")) || (target.startsWith("linux-") && lower.endsWith(".appimage"))) {
+                entry.update = item;
+              }
+              entry.downloads.push(item);
+              byTarget.set(target, entry);
+            }
+            const record = { version: tag.replace(/^v/, ""), targets: [...byTarget.values()] };
+            fs.writeFileSync("release.json", JSON.stringify(record, null, 2) + "\n");
+          '
           sha256sum * > SHA256SUMS.txt
           cat SHA256SUMS.txt
 

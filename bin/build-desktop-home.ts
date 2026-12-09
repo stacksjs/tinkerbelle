@@ -127,8 +127,8 @@ const PRUNE_PACKAGES: readonly string[] = [
   'bun-plugin-stx',
   '@stacksjs/stx',
   '@stacksjs/components',
+  '@stacksjs/config',
   '@stacksjs/server',
-  '@stacksjs/router',
   '@stacksjs/database',
   '@stacksjs/ts-cloud',
   '@stacksjs/ts-svg',
@@ -137,6 +137,9 @@ const PRUNE_PACKAGES: readonly string[] = [
   'typescript',
   'pickier',
 ]
+
+// Keep `@stacksjs/router/body` and `@stacksjs/router/json` (used by `@stacksjs/ai/mcp-server`) while pruning full HTTP router.
+const PRUNE_ROUTER_RE = /^@stacksjs\/router(?!\/(?:body|json)$)(?:\/.*)?$/
 
 const CRC32_TABLE = (() => {
   const table = new Uint32Array(256)
@@ -314,6 +317,10 @@ export async function bundleEntryForHomeApp(entrypoint: string, virtualOutfile: 
           loader: 'js',
         }))
         build.onResolve({ filter: pruneFilter }, args => ({
+          path: args.path,
+          namespace: 'home-app-pruned',
+        }))
+        build.onResolve({ filter: PRUNE_ROUTER_RE }, args => ({
           path: args.path,
           namespace: 'home-app-pruned',
         }))
@@ -623,6 +630,7 @@ function packageLinuxApp(options: {
         'Architecture: amd64',
         `Installed-Size: ${installedKb}`,
         'Depends: libgtk-3-0, libwebkit2gtk-4.1-0 | libwebkit2gtk-4.0-37',
+        'Recommends: libsecret-tools',
         'Maintainer: Stacks <hello@stacksjs.com>',
         `Homepage: ${config.homepage ?? 'https://tinkerbelle.app'}`,
         `Description: ${config.description ?? config.appName}`,
@@ -716,6 +724,10 @@ async function packageWindowsApp(options: {
   const runtimeDest = join(outDir, 'craft-runtime.exe')
   copyFileSync(agentBinary, binary)
   copyFileSync(craftRuntime, runtimeDest)
+  // Patch Craft runtime to WINDOWS_GUI subsystem so spawning the WebView2 host never flashes a console window on Windows.
+  const runtimeBuf = Buffer.from(readFileSync(runtimeDest))
+  if (patchPeSubsystemGui(runtimeBuf))
+    writeFileSync(runtimeDest, runtimeBuf)
 
   const companions = [runtimeDest]
   for (const from of windowsRuntimeCompanions(craftRuntime, config.windows?.additionalFiles)) {
