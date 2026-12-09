@@ -118,23 +118,32 @@ const COMPLETION_KINDS: Record<number, string> = {
   9: 'module', 10: 'property', 12: 'value', 13: 'enum', 14: 'keyword', 20: 'enum-member', 21: 'constant', 22: 'struct', 25: 'type-parameter',
 }
 
-function platformPackage(): string {
+function platformPackages(): string[] {
   const os = process.platform === 'win32' ? 'win32' : process.platform
-  return `@typescript/typescript-${os}-${process.arch}`
+  return [
+    `@typescript/typescript-${os}-${process.arch}`,
+    `@typescript/native-preview-${os}-${process.arch}`,
+  ]
 }
 
 /** The TypeScript 7 binary to use: the project's own if it has one, else the one that ships with TinkerBelle or is on PATH. */
 export function findLanguageServer(root: string, fallbackRoot: string): string | undefined {
-  const binary = process.platform === 'win32' ? 'tsc.exe' : 'tsc'
-  const tsgoBin = process.platform === 'win32' ? 'tsgo.exe' : 'tsgo'
+  const binaries = process.platform === 'win32' ? ['tsc.exe', 'tsgo.exe'] : ['tsc', 'tsgo']
+  const binNames = process.platform === 'win32' ? ['tsgo.exe', 'tsgo.cmd'] : ['tsgo']
   for (const base of [root, fallbackRoot]) {
     for (const modules of ['node_modules', 'pantry']) {
-      const candidate = join(base, modules, platformPackage(), 'lib', binary)
-      if (existsSync(candidate))
-        return candidate
-      const tsgoCandidate = join(base, modules, '.bin', tsgoBin)
-      if (existsSync(tsgoCandidate))
-        return tsgoCandidate
+      for (const pkg of platformPackages()) {
+        for (const binary of binaries) {
+          const candidate = join(base, modules, pkg, 'lib', binary)
+          if (existsSync(candidate))
+            return candidate
+        }
+      }
+      for (const binName of binNames) {
+        const tsgoCandidate = join(base, modules, '.bin', binName)
+        if (existsSync(tsgoCandidate))
+          return tsgoCandidate
+      }
     }
   }
   if (typeof Bun !== 'undefined' && typeof Bun.which === 'function') {
@@ -166,6 +175,8 @@ const SESSION_GLOBALS = [
   '',
 ].join('\n')
 
+const MAX_LSP_MESSAGE_BYTES = 32 * 1024 * 1024
+
 export class LanguageService {
   private proc: Subprocess<'pipe', 'pipe', 'ignore'>
   private nextId = 1
@@ -179,6 +190,10 @@ export class LanguageService {
   private view: TypeView = typeView('')
   private closed = false
   readonly uri: string
+
+  get running(): boolean {
+    return !this.closed
+  }
 
   constructor(readonly root: string, binary: string, document = 'app/__tinkerbelle_scratch__.ts') {
     const rootUri = pathToFileURL(root).href
@@ -211,23 +226,52 @@ export class LanguageService {
   }
 
   private async read(): Promise<void> {
-    let buffer = Buffer.alloc(0)
+    const chunks: Buffer[] = []
+    let bufferedBytes = 0
+    const takeBuffer = (): Buffer => {
+      if (chunks.length === 0)
+        return Buffer.alloc(0)
+      if (chunks.length === 1)
+        return chunks[0]!
+      const merged = Buffer.concat(chunks, bufferedBytes)
+      chunks.length = 0
+      chunks.push(merged)
+      return merged
+    }
+    const consume = (n: number): void => {
+      const merged = takeBuffer()
+      const rest = n >= merged.length ? Buffer.alloc(0) : Buffer.from(merged.subarray(n))
+      chunks.length = 0
+      if (rest.length > 0)
+        chunks.push(rest)
+      bufferedBytes = rest.length
+    }
     try {
       for await (const chunk of this.proc.stdout) {
-        buffer = Buffer.concat([buffer, chunk])
+        const piece = Buffer.from(chunk)
+        chunks.push(piece)
+        bufferedBytes += piece.length
+        if (bufferedBytes > MAX_LSP_MESSAGE_BYTES * 2) {
+          chunks.length = 0
+          bufferedBytes = 0
+          continue
+        }
         for (;;) {
+          if (bufferedBytes < 4)
+            break
+          const buffer = takeBuffer()
           const header = buffer.indexOf('\r\n\r\n')
           if (header < 0)
             break
-          const length = Number(/Content-Length: (\d+)/i.exec(buffer.subarray(0, header).toString())?.[1] ?? Number.NaN)
-          if (Number.isNaN(length) || length < 0) {
-            buffer = buffer.subarray(header + 4)
+          const length = Number(/Content-Length:\s*(\d+)/i.exec(buffer.subarray(0, header).toString())?.[1] ?? Number.NaN)
+          if (Number.isNaN(length) || length < 0 || length > MAX_LSP_MESSAGE_BYTES) {
+            consume(header + 4)
             continue
           }
           if (buffer.length < header + 4 + length)
             break
           const payload = buffer.subarray(header + 4, header + 4 + length).toString()
-          buffer = buffer.subarray(header + 4 + length)
+          consume(header + 4 + length)
           let message: { id?: number, method?: string, result?: unknown, error?: { message: string } }
           try {
             message = JSON.parse(payload) as { id?: number, method?: string, result?: unknown, error?: { message: string } }
@@ -298,7 +342,7 @@ export class LanguageService {
    * it would be checked as a script, where top-level await is an error; the
    * trailing export makes it a module without moving any line.
    */
-  private async sync(text: string, activeLine?: number): Promise<void> {
+  private async sync(text: string, activeLine?: number): Promise<TypeView> {
     await this.ready
     // The checker reads the buffer as the session runs it: a promise at the
     // top level is waited for, so its value is what the next line sees.
@@ -307,7 +351,8 @@ export class LanguageService {
       this.activeLine = activeLine
       this.view = typeView(text, activeLine)
     }
-    const content = `${this.view.text}\nexport {}\n${SESSION_GLOBALS}`
+    const snapshot = this.view
+    const content = `${snapshot.text}\nexport {}\n${SESSION_GLOBALS}`
     if (!this.opened) {
       this.opened = true
       this.text = content
@@ -317,17 +362,18 @@ export class LanguageService {
       this.text = content
       this.notify('textDocument/didChange', { textDocument: { uri: this.uri, version: ++this.version }, contentChanges: [{ text: content }] })
     }
+    return snapshot
   }
 
   /** A position in the buffer, as the language server's copy has it. */
-  private viewPosition(at: Position): { line: number, character: number } {
-    const moved = this.view.toView(at)
+  private viewPosition(view: TypeView, at: Position): { line: number, character: number } {
+    const moved = view.toView(at)
     return { line: moved.line, character: moved.column }
   }
 
   async complete(text: string, at: Position): Promise<CompletionEntry[]> {
-    await this.sync(text, at.line)
-    const result = await this.request('textDocument/completion', { textDocument: { uri: this.uri }, position: this.viewPosition(at) }) as { items?: any[] } | any[] | null
+    const view = await this.sync(text, at.line)
+    const result = await this.request('textDocument/completion', { textDocument: { uri: this.uri }, position: this.viewPosition(view, at) }) as { items?: any[] } | any[] | null
     const items = Array.isArray(result) ? result : result?.items ?? []
     return items.slice(0, 400).map((item: any) => ({
       label: typeof item.label === 'string' ? item.label : String(item.label),
@@ -339,8 +385,8 @@ export class LanguageService {
   }
 
   async hover(text: string, at: Position): Promise<string | null> {
-    await this.sync(text, at.line)
-    const result = await this.request('textDocument/hover', { textDocument: { uri: this.uri }, position: this.viewPosition(at) }) as { contents?: unknown } | null
+    const view = await this.sync(text, at.line)
+    const result = await this.request('textDocument/hover', { textDocument: { uri: this.uri }, position: this.viewPosition(view, at) }) as { contents?: unknown } | null
     const contents = result?.contents
     if (!contents)
       return null
@@ -353,8 +399,8 @@ export class LanguageService {
 
   /** The call the position is inside: its signature, its parameters and which one is being typed. */
   async signature(text: string, at: Position): Promise<SignatureHelp | null> {
-    await this.sync(text, at.line)
-    const result = await this.request('textDocument/signatureHelp', { textDocument: { uri: this.uri }, position: this.viewPosition(at) }) as { signatures?: any[], activeSignature?: number, activeParameter?: number } | null
+    const view = await this.sync(text, at.line)
+    const result = await this.request('textDocument/signatureHelp', { textDocument: { uri: this.uri }, position: this.viewPosition(view, at) }) as { signatures?: any[], activeSignature?: number, activeParameter?: number } | null
     const chosen = result?.signatures?.[result.activeSignature ?? 0]
     if (!chosen || typeof chosen.label !== 'string')
       return null
@@ -373,7 +419,7 @@ export class LanguageService {
   }
 
   async diagnostics(text: string): Promise<Diagnostic[]> {
-    await this.sync(text)
+    const view = await this.sync(text)
     const result = await this.request('textDocument/diagnostic', { textDocument: { uri: this.uri } }) as { items?: any[] } | null
     const lines = text.split('\n').length
     return (result?.items ?? [])
@@ -382,8 +428,8 @@ export class LanguageService {
       // An unused local is the point of a scratch buffer, not a mistake in it.
       .filter((item: any) => item.code !== 6133 && item.code !== 6196)
       .map((item: any) => ({
-        from: this.view.toSource({ line: item.range.start.line, column: item.range.start.character }),
-        to: this.view.toSource({ line: item.range.end.line, column: item.range.end.character }),
+        from: view.toSource({ line: item.range.start.line, column: item.range.start.character }),
+        to: view.toSource({ line: item.range.end.line, column: item.range.end.character }),
         message: String(item.message),
         severity: item.severity === 1 ? 'error' : item.severity === 2 ? 'warning' : 'info',
       }))
@@ -393,6 +439,32 @@ export class LanguageService {
     if (this.closed)
       return
     this.closed = true
-    this.proc.kill()
+    for (const waiting of this.pending.values()) {
+      clearTimeout(waiting.timer)
+      waiting.reject(new Error('The language server stopped.'))
+    }
+    this.pending.clear()
+    try {
+      this.proc.stdin.end()
+    }
+    catch {
+      // Pipe already closed.
+    }
+    try {
+      this.proc.kill()
+    }
+    catch {
+      // Already exited.
+    }
+    const forceKill = setTimeout(() => {
+      try {
+        this.proc.kill('SIGKILL')
+      }
+      catch {
+        // Already exited.
+      }
+    }, 1000)
+    forceKill.unref?.()
+    void this.proc.exited.finally(() => clearTimeout(forceKill))
   }
 }

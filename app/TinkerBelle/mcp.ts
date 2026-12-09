@@ -14,7 +14,8 @@ import type {
 } from './runner'
 import type { Store } from './store'
 import type { Connection } from './targets'
-import { timingSafeEqual } from 'node:crypto'
+import { createHash, timingSafeEqual } from 'node:crypto'
+import { summarize } from './targets'
 
 const MAX_MCP_STREAM_BYTES = 56_000
 
@@ -44,11 +45,12 @@ export interface McpHost {
   cache?: (options?: TinkerCacheOptions) => Promise<TinkerCacheInspection>
   features?: () => Promise<TinkerFeatureFlag[]>
   complete?: (code: string, cursor?: number) => Promise<TinkerCompletionItem[]>
+  panels?: () => Promise<Array<{ title: string, sections: Array<{ title?: string, rows: Array<[string, string]> }> }>>
   reset?: () => Promise<{ ok: boolean, restarted?: boolean }>
   cancel?: (id?: string) => Promise<{ cancelled: boolean, supported: boolean }>
 }
 
-export const PRODUCTION = /prod|live/i
+export const PRODUCTION = /(?:^|[\W_])(prod|production|live)(?:$|[\W_])/i
 
 interface ToolResult {
   content: Array<{ type: 'text', text: string }>
@@ -62,7 +64,8 @@ function text(body: string, structured?: Record<string, unknown>, isError = fals
 
 /** What a run produced, as an assistant can read it: output, probes, then the result or the error. */
 export function summarizeFrames(frames: RunnerFrame[], render: (value: any) => string): { ok: boolean, text: string, sandboxed?: boolean, rolledBack?: boolean, readOnly?: boolean } {
-  const lines: string[] = []
+  const streamLines: string[] = []
+  const terminalLines: string[] = []
   let ok = false
   let sandboxed = false
   let rolledBack = false
@@ -75,42 +78,55 @@ export function summarizeFrames(frames: RunnerFrame[], render: (value: any) => s
     if (frame.readOnly)
       readOnly = true
     if (frame.type === 'stdout' || frame.type === 'stderr' || frame.type === 'stray')
-      lines.push(frame.text.replace(/\n$/, ''))
+      streamLines.push(frame.text.replace(/\n$/, ''))
+    else if (frame.type === 'log')
+      streamLines.push(`[${frame.level ?? 'info'}] ${frame.message ?? ''}`)
     else if (frame.type === 'dump')
-      lines.push(render(frame.value))
+      streamLines.push(render(frame.value))
     else if (frame.type === 'probe')
-      lines.push(`line ${frame.line + 1}: ${frame.kind === 'time' ? `${frame.ms} ms` : render(frame.value)}`)
+      streamLines.push(`line ${frame.line + 1}: ${frame.kind === 'time' ? `${frame.ms} ms` : render(frame.value)}`)
     else if (frame.type === 'query')
-      lines.push(`query (${frame.durationMs ?? '?'} ms): ${frame.sql}`)
+      streamLines.push(`query (${frame.durationMs ?? '?'} ms): ${frame.sql}`)
     else if (frame.type === 'result')
-      lines.push(`result (${frame.durationMs} ms)${frame.sandboxed ? ' [sandbox: rolled back]' : ''}${frame.readOnly ? ' [read-only]' : ''}:\n${render(frame.value)}`)
+      terminalLines.push(`result (${frame.durationMs} ms)${frame.sandboxed ? (frame.rolledBack ? ' [sandbox: rolled back]' : ' [sandbox]') : ''}${frame.readOnly ? ' [read-only]' : ''}:\n${render(frame.value)}`)
     else if (frame.type === 'error')
-      lines.push(`error${frame.sandboxed ? ' [sandbox: rolled back]' : ''}${frame.readOnly ? ' [read-only]' : ''}:\n${render(frame.error)}`)
+      terminalLines.push(`error${frame.sandboxed ? (frame.rolledBack ? ' [sandbox: rolled back]' : ' [sandbox]') : ''}${frame.readOnly ? ' [read-only]' : ''}:\n${render(frame.error)}`)
     else if (frame.type === 'cancelled')
-      lines.push('cancelled')
+      terminalLines.push('cancelled')
     else if (frame.type === 'done')
       ok = frame.ok === true
   }
+  const MAX_SUMMARY = 60_000
+  const terminalBlock = terminalLines.join('\n').slice(0, 20_000)
+  const streamBudget = Math.max(0, MAX_SUMMARY - terminalBlock.length - (terminalBlock ? 1 : 0))
+  const streamBlock = streamLines.join('\n')
+  const clippedStream = streamBlock.length > streamBudget
+    ? `${streamBlock.slice(0, Math.max(0, streamBudget - 22))}\n...[output truncated]`
+    : streamBlock
+  const combined = [clippedStream, terminalBlock].filter(Boolean).join('\n')
   return {
     ok,
-    text: lines.join('\n').slice(0, 60_000),
+    text: combined,
     ...(sandboxed ? { sandboxed: true, rolledBack } : {}),
     ...(readOnly ? { readOnly: true } : {}),
   }
 }
 
 export function tokenMatches(header: string | null, token: string): boolean {
-  const given = Buffer.from((header ?? '').replace(/^Bearer\s+/i, ''))
-  const wanted = Buffer.from(token)
-  return given.length === wanted.length && timingSafeEqual(given, wanted)
+  if (!token || !header)
+    return false
+  const match = /^Bearer\s+(\S+)$/i.exec(header.trim())
+  if (!match)
+    return false
+  const givenDigest = createHash('sha256').update(match[1]!).digest()
+  const wantedDigest = createHash('sha256').update(token).digest()
+  return timingSafeEqual(givenDigest, wantedDigest)
 }
 
 export function mcpTools(host: McpHost, store: Store, render: (value: any) => string) {
   const connectionKey = (): string | undefined => {
     const current = host.current()
-    if (!current)
-      return undefined
-    return store.recentConnections(50).find(item => JSON.stringify(item.spec) === JSON.stringify(current.connection))?.key
+    return current ? summarize(current.connection).key : undefined
   }
 
   return [
@@ -121,8 +137,9 @@ export function mcpTools(host: McpHost, store: Store, render: (value: any) => st
       annotations: { readOnlyHint: true },
       execute: () => {
         const current = host.current()
+        const open = current ? { key: connectionKey() ?? null, environment: current.environment } : null
         const recent = store.recentConnections(30).map(item => ({ key: item.key, kind: item.kind, label: item.label, where: item.where ?? item.path ?? '' }))
-        return text(JSON.stringify({ open: current ? { key: connectionKey() ?? null, environment: current.environment } : null, recent }, null, 2), { recent })
+        return text(JSON.stringify({ open, recent }, null, 2), { open, recent })
       },
     },
     {
@@ -147,10 +164,16 @@ export function mcpTools(host: McpHost, store: Store, render: (value: any) => st
           return text('There is no code to run.', undefined, true)
         try {
           let environment = host.current()?.environment ?? ''
-          if (typeof args.connection === 'string' && args.connection && args.connection !== connectionKey())
+          if (typeof args.connection === 'string' && args.connection && args.connection !== connectionKey()) {
+            // Check cached target metadata before booting a production target without explicit confirmation.
+            const candidate = store.recentConnections(100).find(item => item.key === args.connection)
+            if (candidate && args.confirm_production !== true && PRODUCTION.test(`${candidate.key} ${candidate.label} ${candidate.where ?? ''}`))
+              return text(`Connection "${candidate.label}" looks like a production target. Nothing was opened or run. Ask the person whether they want this run on production, and only then call again with confirm_production set to true.`, { refused: 'production' }, true)
             environment = (await host.open(args.connection)).environment
-          else if (!host.current())
+          }
+          else if (!host.current()) {
             return text('Nothing is connected. Call list_connections and pass a connection key, or "sandbox".', undefined, true)
+          }
 
           if (PRODUCTION.test(environment) && args.confirm_production !== true)
             return text(`This connection is ${environment}. Nothing was run. Ask the person whether they want this run on production, and only then call again with confirm_production set to true.`, { refused: 'production' }, true)
@@ -213,7 +236,31 @@ export function mcpTools(host: McpHost, store: Store, render: (value: any) => st
       description: 'List the models of the connected app with their columns and relations. Names only, no data.',
       inputSchema: { type: 'object', properties: {}, additionalProperties: false },
       annotations: { readOnlyHint: true },
-      execute: () => text(JSON.stringify(host.models(), null, 2)),
+      execute: () => {
+        if (!host.current())
+          return text('Nothing is connected. Open a connection first.', undefined, true)
+        const models = host.models()
+        return text(JSON.stringify(models, null, 2), { models })
+      },
+    },
+    {
+      name: 'get_panels',
+      description: 'Read the overview and custom driver panels (app metadata, services, counts) from the connected app.',
+      inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+      annotations: { readOnlyHint: true },
+      execute: async () => {
+        if (!host.current())
+          return text('Nothing is connected. Open a connection first.', undefined, true)
+        if (!host.panels)
+          return text('Panel inspection is not available on this host.', undefined, true)
+        try {
+          const panels = await host.panels()
+          return text(JSON.stringify(panels, null, 2), { panels })
+        }
+        catch (error) {
+          return text(error instanceof Error ? error.message : String(error), undefined, true)
+        }
+      },
     },
     {
       name: 'list_routes',
@@ -507,24 +554,59 @@ export function mcpTools(host: McpHost, store: Store, render: (value: any) => st
       },
     },
     {
+      name: 'get_history',
+      description: 'Search or list recent code runs stored in TinkerBelle history.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          search: { type: 'string', description: 'Optional substring filter.' },
+          limit: { type: 'number', description: 'Maximum entries to return (default 30, max 100).' },
+          all_connections: { type: 'boolean', description: 'Return history across all connections instead of only the active one.' },
+        },
+        additionalProperties: false,
+      },
+      annotations: { readOnlyHint: true },
+      execute: (args: Record<string, unknown>) => {
+        const limit = typeof args.limit === 'number' && Number.isFinite(args.limit) ? Math.min(Math.max(1, Math.floor(args.limit)), 100) : 30
+        const search = typeof args.search === 'string' && args.search.trim() ? args.search.trim() : undefined
+        const conn = args.all_connections === true ? undefined : connectionKey()
+        const entries = store.history({ connection: conn, search, limit })
+        return text(JSON.stringify(entries, null, 2).slice(0, 60_000), { entries })
+      },
+    },
+    {
       name: 'get_snippets',
       description: 'Read the snippets saved in TinkerBelle.',
       inputSchema: { type: 'object', properties: {}, additionalProperties: false },
       annotations: { readOnlyHint: true },
-      execute: () => text(JSON.stringify(store.snippets(connectionKey()).map(snippet => ({ id: snippet.id, title: snippet.title, code: snippet.code })), null, 2)),
+      execute: () => {
+        const snippets = store.snippets(connectionKey()).map(snippet => ({ id: snippet.id, title: snippet.title, code: snippet.code, ...(snippet.tags?.length ? { tags: snippet.tags } : {}) }))
+        return text(JSON.stringify(snippets, null, 2), { snippets })
+      },
     },
     {
       name: 'add_snippet',
-      description: 'Save code as a snippet in TinkerBelle, for the open project when there is one.',
+      description: 'Save or update a snippet in TinkerBelle, for the open project when there is one.',
       inputSchema: {
         type: 'object',
-        properties: { title: { type: 'string' }, code: { type: 'string' } },
+        properties: {
+          id: { type: 'number', description: 'Optional existing snippet id to update.' },
+          title: { type: 'string' },
+          code: { type: 'string' },
+          tags: { type: 'array', items: { type: 'string' }, description: 'Optional tags for the snippet.' },
+        },
         required: ['title', 'code'],
         additionalProperties: false,
       },
       execute: (args: Record<string, unknown>) => {
         const current = host.current()
-        const snippet = store.saveSnippet({ title: String(args.title ?? ''), code: String(args.code ?? ''), connection: current && current.connection.kind !== 'sandbox' ? connectionKey() ?? null : null })
+        const snippet = store.saveSnippet({
+          ...(typeof args.id === 'number' && Number.isInteger(args.id) ? { id: args.id } : {}),
+          title: String(args.title ?? ''),
+          code: String(args.code ?? ''),
+          connection: current && current.connection.kind !== 'sandbox' ? connectionKey() ?? null : null,
+          ...(Array.isArray(args.tags) ? { tags: args.tags.map(String) } : {}),
+        })
         if (!snippet)
           return text('Could not save snippet.', undefined, true)
         return text(`Saved snippet ${snippet.id}: ${snippet.title}`, { id: snippet.id })

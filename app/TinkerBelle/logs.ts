@@ -1,5 +1,5 @@
 import type { Connection } from './targets'
-import { existsSync, readdirSync, statSync } from 'node:fs'
+import { existsSync, readdirSync, realpathSync, statSync } from 'node:fs'
 import { isAbsolute, join, resolve, sep } from 'node:path'
 import process from 'node:process'
 import { kubectlArguments, sshArguments } from './remote'
@@ -50,8 +50,19 @@ export function parseLogLine(input: string): LogLine {
       const text = message ?? msg
       if (typeof text === 'string' || typeof level === 'string') {
         const stamp = timestamp ?? time
+        let isoTime: string | undefined
+        if (typeof stamp === 'string') {
+          isoTime = stamp
+        }
+        else if (typeof stamp === 'number' && Number.isFinite(stamp)) {
+          // Treat 10-digit Unix seconds (< 1e12) as seconds and 13-digit values as milliseconds.
+          const ms = Math.abs(stamp) < 1e12 ? stamp * 1000 : stamp
+          const d = new Date(ms)
+          if (!Number.isNaN(d.getTime()))
+            isoTime = d.toISOString()
+        }
         return {
-          ...(typeof stamp === 'string' ? { time: stamp } : typeof stamp === 'number' ? { time: new Date(stamp).toISOString() } : {}),
+          ...(isoTime ? { time: isoTime } : {}),
           level: LEVELS[String(level ?? 'info').toLowerCase()] ?? 'info',
           message: typeof text === 'string' ? text : JSON.stringify(text ?? ''),
           ...(Object.keys(context).length ? { context } : {}),
@@ -109,9 +120,46 @@ export interface LogSource {
 const LOG_HAS_CONTROL = /[\x00-\x1F\x7F]/
 const LOG_HAS_TRAVERSAL = /(?:^|\/)\.\.(?:\/|$)/
 
+function kubeSelectionArgs(target: { namespace?: string, context?: string, kubeconfig?: string }): string[] {
+  const args: string[] = []
+  if (target.kubeconfig)
+    args.push('--kubeconfig', target.kubeconfig)
+  if (target.context)
+    args.push('--context', target.context)
+  if (target.namespace)
+    args.push('--namespace', target.namespace)
+  return args
+}
+
+function isContainedInRoot(root: string, target: string): boolean {
+  const lexicalRoot = resolve(root)
+  const lexicalTarget = resolve(target)
+  if (lexicalTarget === lexicalRoot || !lexicalTarget.startsWith(`${lexicalRoot}${sep}`))
+    return false
+  let canonRoot = lexicalRoot
+  try {
+    canonRoot = realpathSync(lexicalRoot)
+  }
+  catch {
+    return true
+  }
+  if (existsSync(lexicalTarget)) {
+    try {
+      const realTarget = realpathSync(lexicalTarget)
+      if (realTarget === canonRoot || !realTarget.startsWith(`${canonRoot}${sep}`))
+        return false
+    }
+    catch {
+      return false
+    }
+  }
+  return true
+}
+
 /** The command that follows a target's log. Undefined when the target has no such log (the sandbox). */
 export function logCommand(connection: Connection, source: LogSource): string[] | undefined {
-  const lines = String(Math.min(Math.max(source.lines ?? 200, 0), 5000))
+  const rawLines = typeof source.lines === 'number' && Number.isFinite(source.lines) ? Math.floor(source.lines) : 200
+  const lines = String(Math.min(Math.max(rawLines, 0), 5000))
   if (source.file !== undefined && (LOG_HAS_CONTROL.test(source.file) || source.file.startsWith('-')))
     return undefined
 
@@ -123,8 +171,8 @@ export function logCommand(connection: Connection, source: LogSource): string[] 
       return undefined
     const file = source.file ?? (newestLogFile(root) ? join(LOG_DIRECTORY, newestLogFile(root)!) : join(LOG_DIRECTORY, 'stacks.log'))
     const target = resolve(root, file)
-    // Enforce canonical containment within the project root (blocks `../` and absolute escapes).
-    if (target !== root && !target.startsWith(`${root}${sep}`))
+    // Enforce canonical containment within the project root (blocks `../`, root itself, and symlink escapes).
+    if (!isContainedInRoot(root, target))
       return undefined
     if (process.platform === 'win32') {
       const psPath = target.replaceAll('\'', '\'\'')
@@ -146,10 +194,10 @@ export function logCommand(connection: Connection, source: LogSource): string[] 
   const directory = connection.directory.replace(/\/$/, '')
   const fallbackLog = `${directory}/${LOG_DIRECTORY}/stacks.log`
   // On a target the newest file is chosen there, by the shell, when the follow starts.
-  // Fall back cleanly to stacks.log when storage/logs is empty so tail never receives "".
+  // Fall back to `-f` when Alpine/BusyBox `tail` does not support `-F`.
   const tail = source.file !== undefined
-    ? `tail -n ${lines} -F ${shellQuote(`${directory}/${source.file}`)}`
-    : `f="$(ls -t ${shellQuote(`${directory}/${LOG_DIRECTORY}`)}/*.log 2>/dev/null | head -n 1)"; [ -n "$f" ] || f=${shellQuote(fallbackLog)}; tail -n ${lines} -F "$f"`
+    ? `f=${shellQuote(`${directory}/${source.file}`)}; tail -n ${lines} -F "$f" 2>/dev/null || tail -n ${lines} -f "$f"`
+    : `f="$(ls -t ${shellQuote(`${directory}/${LOG_DIRECTORY}`)}/*.log 2>/dev/null | head -n 1)"; [ -n "$f" ] || f=${shellQuote(fallbackLog)}; tail -n ${lines} -F "$f" 2>/dev/null || tail -n ${lines} -f "$f"`
 
   if (connection.kind === 'docker') {
     return source.from === 'runtime'
@@ -158,9 +206,7 @@ export function logCommand(connection: Connection, source: LogSource): string[] 
   }
   if (connection.kind === 'kube') {
     if (source.from === 'runtime') {
-      const base = kubectlArguments(connection, '')
-      // Everything before `exec` is the cluster, namespace and config selection.
-      const selection = base.slice(0, base.indexOf('exec'))
+      const selection = kubeSelectionArgs(connection)
       return ['kubectl', ...selection, 'logs', '--follow', `--tail=${lines}`, connection.pod, ...(connection.container ? ['-c', connection.container] : [])]
     }
     return ['kubectl', ...kubectlArguments(connection, tail)]
@@ -174,10 +220,9 @@ export function logCommand(connection: Connection, source: LogSource): string[] 
       : `docker exec ${shellQuote(connection.container)} sh -c ${shellQuote(tail)}`
   }
   else if (connection.pod) {
-    const base = kubectlArguments(connection.pod, '')
-    const selection = base.slice(0, base.indexOf('exec')).map(shellQuote).join(' ')
+    const selection = kubeSelectionArgs(connection.pod).map(shellQuote).join(' ')
     remote = source.from === 'runtime'
-      ? `kubectl ${selection} logs --follow --tail=${lines} ${shellQuote(connection.pod.pod)}${connection.pod.container ? ` -c ${shellQuote(connection.pod.container)}` : ''}`
+      ? `kubectl${selection ? ` ${selection}` : ''} logs --follow --tail=${lines} ${shellQuote(connection.pod.pod)}${connection.pod.container ? ` -c ${shellQuote(connection.pod.container)}` : ''}`
       : `kubectl ${kubectlArguments(connection.pod, tail).map(shellQuote).join(' ')}`
   }
   else {
@@ -186,6 +231,8 @@ export function logCommand(connection: Connection, source: LogSource): string[] 
   return ['ssh', ...sshArguments(connection), '--', remote]
 }
 
+const MAX_PENDING_LOG_CHARS = 256 * 1024
+
 /**
  * Follow a log. Calls `onLine` for each line until `stop` is called or the
  * command ends, then resolves with how it ended.
@@ -193,6 +240,18 @@ export function logCommand(connection: Connection, source: LogSource): string[] 
 export function followLog(command: string[], onLine: (line: LogLine) => void): { stop: () => void, ended: Promise<{ code: number | null, error: string }> } {
   const proc = Bun.spawn(command, { stdin: 'ignore', stdout: 'pipe', stderr: 'pipe' })
   let errorTail = ''
+  const isRuntimeLogs = (command[0] === 'docker' && command[1] === 'logs')
+    || (command[0] === 'kubectl' && command.includes('logs') && !command.includes('exec'))
+
+  const handleLine = (line: string, isError: boolean): void => {
+    if (!line.trim())
+      return
+    // `docker logs` and `kubectl logs` relay the app's stderr as log lines; all other stderr is diagnostic.
+    if (isError && !isRuntimeLogs)
+      errorTail = `${errorTail}${line}\n`.slice(-2000)
+    else
+      onLine(parseLogLine(line))
+  }
 
   const pump = async (stream: ReadableStream<Uint8Array>, isError: boolean): Promise<void> => {
     const decoder = new TextDecoder()
@@ -200,22 +259,19 @@ export function followLog(command: string[], onLine: (line: LogLine) => void): {
     try {
       for await (const chunk of stream) {
         pending += decoder.decode(chunk, { stream: true })
+        if (pending.length > MAX_PENDING_LOG_CHARS) {
+          handleLine(pending.slice(0, MAX_PENDING_LOG_CHARS), isError)
+          pending = ''
+          continue
+        }
         const lines = pending.split('\n')
         pending = lines.pop() ?? ''
-        for (const line of lines) {
-          if (!line.trim())
-            continue
-          // `docker logs` and `kubectl logs` relay the app's stderr on theirs: those are log lines too.
-          // `tail`, `powershell.exe` and `ssh` only use stderr to complain.
-          if (isError && (command[0] === 'tail' || command[0] === 'ssh' || command[0] === 'powershell.exe'))
-            errorTail = `${errorTail}${line}\n`.slice(-2000)
-          else
-            onLine(parseLogLine(line))
-        }
+        for (const line of lines)
+          handleLine(line, isError)
       }
       pending += decoder.decode()
-      if (pending.trim() && !isError)
-        onLine(parseLogLine(pending))
+      if (pending.trim())
+        handleLine(pending, isError)
     }
     catch {
       // Pipe closed on stop/kill.
@@ -224,7 +280,14 @@ export function followLog(command: string[], onLine: (line: LogLine) => void): {
 
   const done = Promise.all([pump(proc.stdout, false), pump(proc.stderr, true), proc.exited])
   return {
-    stop: () => proc.kill(),
+    stop: () => {
+      try {
+        proc.kill()
+      }
+      catch {
+        // Already exited.
+      }
+    },
     ended: done.then(([, , code]) => ({ code, error: errorTail.trim() })),
   }
 }

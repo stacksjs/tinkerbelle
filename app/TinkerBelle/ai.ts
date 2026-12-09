@@ -82,12 +82,44 @@ const ASSISTANT_SYSTEM = [
 
 /** The first fenced block of an answer, which is the code to put in the editor. */
 export function extractCode(answer: string): string | null {
-  const fenced = /```(?:ts|typescript|js|javascript)?\n([\s\S]*?)```/.exec(answer)
-  return fenced ? fenced[1]!.replace(/\n$/, '') : null
+  const fenced = /```(?:ts|tsx|mts|typescript|js|jsx|javascript)?[ \t]*\r?\n([\s\S]*?)```/i.exec(answer)
+  return fenced ? fenced[1]!.replace(/\r?\n$/, '') : null
+}
+
+function normalizeOllamaHost(raw: string): string | null {
+  const trimmed = raw.trim()
+  if (!trimmed)
+    return null
+  try {
+    const parsed = new URL(trimmed)
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:')
+      return null
+    if (parsed.username || parsed.password || parsed.search || parsed.hash)
+      return null
+    if (parsed.pathname && parsed.pathname !== '/')
+      return null
+    if (!parsed.hostname)
+      return null
+    return `${parsed.protocol}//${parsed.host}`
+  }
+  catch {
+    return null
+  }
+}
+
+async function loadAiSubpaths(): Promise<AiModule> {
+  const [{ complete }, { createAIClient }] = await Promise.all([
+    import('@stacksjs/ai/complete'),
+    import('@stacksjs/ai/client'),
+  ])
+  return {
+    complete: complete as unknown as AiModule['complete'],
+    createAIClient: createAIClient as unknown as AiModule['createAIClient'],
+  }
 }
 
 export class Assistant {
-  constructor(private store: Store, private secrets: SecretStore = keychain, private load: () => Promise<AiModule> = () => import('@stacksjs/ai') as unknown as Promise<AiModule>) {}
+  constructor(private store: Store, private secrets: SecretStore = keychain, private load: () => Promise<AiModule> = loadAiSubpaths) {}
 
   settings(): AiSettings {
     return { ...defaultAiSettings, ...this.store.setting<Partial<AiSettings>>('ai', {}) }
@@ -96,7 +128,15 @@ export class Assistant {
   /** What the window may know: the settings and whether a key exists, never the key. */
   async status(): Promise<AiSettings & { hasKey: boolean }> {
     const settings = this.settings()
-    const hasKey = settings.provider === 'ollama' ? true : Boolean(await this.secrets.get(`ai.${settings.provider}`))
+    let hasKey = settings.provider === 'ollama'
+    if (!hasKey) {
+      try {
+        hasKey = Boolean(await this.secrets.get(`ai.${settings.provider}`))
+      }
+      catch {
+        hasKey = false
+      }
+    }
     return { ...settings, hasKey }
   }
 
@@ -110,14 +150,19 @@ export class Assistant {
       next.automatic = input.automatic
     if (typeof input.model === 'string')
       next.model = input.model.trim().slice(0, 120)
-    if (typeof input.host === 'string' && /^https?:\/\/[\w.:-]+\/?$/.test(input.host.trim()))
-      next.host = input.host.trim()
-    this.store.setSetting('ai', next)
+    if (typeof input.host === 'string') {
+      const normalized = normalizeOllamaHost(input.host)
+      if (normalized)
+        next.host = normalized
+    }
 
+    // Write/delete keychain secret before persisting settings so keychain failure never leaves partial state.
     if (input.key === null)
       await this.secrets.delete(`ai.${next.provider}`)
     else if (typeof input.key === 'string' && input.key.trim())
       await this.secrets.set(`ai.${next.provider}`, input.key.trim())
+
+    this.store.setSetting('ai', next)
     return this.status()
   }
 
@@ -147,12 +192,14 @@ export class Assistant {
     const config = await this.config()
     const { complete } = await this.load()
     const context = describeModels(input.models ?? [], 12)
-    const result = await complete({ before: input.before, after: input.after ?? '', kind: 'code', ...(context ? { context } : {}), ...(input.signal ? { signal: input.signal } : {}) }, { config })
+    const before = input.before.slice(-8000)
+    const after = (input.after ?? '').slice(0, 2000)
+    const result = await complete({ before, after, kind: 'code', ...(context ? { context } : {}), ...(input.signal ? { signal: input.signal } : {}) }, { config })
     return result.completion
   }
 
   /** An answer to a question about the buffer, as text and the code in it. */
-  async ask(input: { messages: ChatMessage[], code?: string, models?: ModelSummary[] }): Promise<{ answer: string, code: string | null }> {
+  async ask(input: { messages: ChatMessage[], code?: string, models?: ModelSummary[], signal?: AbortSignal }): Promise<{ answer: string, code: string | null }> {
     const config = await this.config()
     const { createAIClient } = await this.load()
     const shape = describeModels(input.models ?? [])
@@ -161,8 +208,13 @@ export class Assistant {
       shape ? `The app's models, as Name(columns); relations:\n${shape}` : 'No models are listed for this connection.',
       input.code?.trim() ? `The buffer now holds:\n\`\`\`ts\n${input.code.slice(0, 6000)}\n\`\`\`` : 'The buffer is empty.',
     ].join('\n\n')
-    const messages = input.messages.slice(-12).map(message => ({ role: message.role, content: String(message.content).slice(0, 8000) }))
-    const result = await createAIClient(config).generate(messages, { system, maxTokens: 1200 })
+    const messages: ChatMessage[] = input.messages
+      .slice(-12)
+      .filter(message => message && (message.role === 'user' || message.role === 'assistant'))
+      .map(message => ({ role: message.role, content: String(message.content ?? '').slice(0, 8000) }))
+    if (!messages.length)
+      throw new AiNotReady('Ask a question first.')
+    const result = await createAIClient(config).generate(messages, { system, maxTokens: 1200, ...(input.signal ? { signal: input.signal } : {}) })
     return { answer: result.content, code: extractCode(result.content) }
   }
 }

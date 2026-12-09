@@ -198,15 +198,18 @@ export function isSecretKey(key: string): boolean {
   const lower = key.toLowerCase()
   if (NON_SECRET_KEY_NAMES.has(lower.replace(/[_-]/g, '')))
     return false
-  if (lower === 'key' || lower === 'auth' || lower === 'secret' || lower === 'password' || lower === 'passwd' || lower === 'pwd' || lower === 'token' || lower === 'dsn')
+  if (lower === 'key' || lower === 'auth' || lower === 'secret' || lower === 'password' || lower === 'passwd' || lower === 'pwd' || lower === 'token' || lower === 'dsn' || lower === 'cookie' || lower === 'cookies' || lower === 'authorization' || lower === 'salt' || lower === 'otp' || lower === 'totp' || lower === 'mfa' || lower === 'pem' || lower === 'keystore')
     return true
-  return /(?:secret|password|passwd|pwd|token|apikey|api_key|access_key|accesskey|private_key|privatekey|private|credential|signing_key|signingkey|encryption_key|encryptionkey|dsn|connection_string|connectionstring|bearer|jwt|cert|webhook_secret|passphrase)/i.test(key)
+  return /(?:secret|password|passwd|pwd|token|apikey|api_key|access_key|accesskey|private_key|privatekey|private|credential|signing_key|signingkey|encryption_key|encryptionkey|dsn|connection_string|connectionstring|bearer|jwt|cert|webhook_secret|passphrase|session_id|sessionid|authorization|cookie|keystore|totp|mfa)/i.test(key)
     || /(?:^|[_-])key$/i.test(key)
     || /[a-z]Key$/.test(key)
 }
 
-function redactUrlCredentials(value: string): string {
-  return value.replace(/([a-z][a-z0-9+.-]*:\/\/[^:\s/@]+:)([^@\s/]+)(@)/gi, `$1${CONFIG_REDACTED}$3`)
+export function redactUrlCredentials(value: string): string {
+  return value
+    .replace(/([a-z][a-z0-9+.-]*:\/\/[^:\s/@]*:)([^@\s/]+)(@)/gi, `$1${CONFIG_REDACTED}$3`)
+    .replace(/(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}/gi, `$1${CONFIG_REDACTED}`)
+    .replace(/([?&](?:token|api_?key|access_?token|password|passwd|secret|auth)=)([^&\s#]+)/gi, `$1${CONFIG_REDACTED}`)
 }
 
 export function redactConfigValue(value: unknown, seen: WeakSet<object> = new WeakSet<object>(), depth = 0): unknown {
@@ -231,11 +234,31 @@ export function redactConfigValue(value: unknown, seen: WeakSet<object> = new We
     return Number.isNaN(value.getTime()) ? null : value.toISOString()
   if (value instanceof RegExp)
     return value.toString()
+  if (value instanceof URL)
+    return redactUrlCredentials(value.toString())
+  if (ArrayBuffer.isView(value))
+    return `[Bytes(${value.byteLength})]`
+  if (value instanceof Error) {
+    return {
+      name: value.name,
+      message: redactUrlCredentials(value.message),
+    }
+  }
 
   seen.add(value)
   try {
     if (Array.isArray(value))
       return value.map(item => redactConfigValue(item, seen, depth + 1))
+    if (value instanceof Set)
+      return [...value].map(item => redactConfigValue(item, seen, depth + 1))
+    if (value instanceof Map) {
+      const mapped: Record<string, unknown> = {}
+      for (const [k, v] of value.entries()) {
+        const key = String(k)
+        mapped[key] = isSecretKey(key) ? CONFIG_REDACTED : redactConfigValue(v, seen, depth + 1)
+      }
+      return mapped
+    }
 
     const out: Record<string, unknown> = {}
     for (const key of Object.keys(value as Record<string, unknown>)) {
@@ -265,7 +288,7 @@ export function lookupConfigPath(root: Record<string, unknown>, section: string)
   for (const segment of segments) {
     if (FORBIDDEN_PATH_KEYS.has(segment))
       return { found: false, value: undefined, segments }
-    if (!current || typeof current !== 'object' || !(segment in (current as Record<string, unknown>)))
+    if (!current || typeof current !== 'object' || !Object.hasOwn(current, segment))
       return { found: false, value: undefined, segments }
     current = (current as Record<string, unknown>)[segment]
   }
@@ -314,19 +337,41 @@ const SQL_WRITE_VERBS = new Set([
   'RELEASE',
 ])
 
-const MUTATING_PRAGMAS = new Set([
-  'WRITABLE_SCHEMA',
-  'INCREMENTAL_VACUUM',
-  'OPTIMIZE',
-  'SHRINK_MEMORY',
-  'WAL_CHECKPOINT',
+const READ_ONLY_PRAGMAS = new Set([
+  'TABLE_INFO',
+  'TABLE_XINFO',
+  'TABLE_LIST',
+  'INDEX_LIST',
+  'INDEX_INFO',
+  'INDEX_XINFO',
+  'FOREIGN_KEY_LIST',
+  'DATABASE_LIST',
+  'COMPILE_OPTIONS',
+  'COLLATION_LIST',
+  'FUNCTION_LIST',
+  'MODULE_LIST',
+  'PRAGMA_LIST',
+  'INTEGRITY_CHECK',
+  'QUICK_CHECK',
+  'FOREIGN_KEY_CHECK',
   'QUERY_ONLY',
 ])
 
-function tokenizeSqlForGuard(sql: string): { tokens: string[], hasMultipleStatements: boolean, hasAssignment: boolean } {
+const PRAGMAS_ALLOWING_TARGET_ARG = new Set([
+  'TABLE_INFO',
+  'TABLE_XINFO',
+  'INDEX_LIST',
+  'INDEX_INFO',
+  'INDEX_XINFO',
+  'FOREIGN_KEY_LIST',
+  'FOREIGN_KEY_CHECK',
+])
+
+function tokenizeSqlForGuard(sql: string): { tokens: string[], hasMultipleStatements: boolean, hasAssignment: boolean, hasExecutableComment: boolean } {
   const tokens: string[] = []
   let hasMultipleStatements = false
   let hasAssignment = false
+  let hasExecutableComment = false
   let seenSemicolon = false
   let i = 0
   const len = sql.length
@@ -338,12 +383,14 @@ function tokenizeSqlForGuard(sql: string): { tokens: string[], hasMultipleStatem
       i++
       continue
     }
-    if (ch === '-' && next === '-') {
-      i += 2
+    if ((ch === '-' && next === '-') || ch === '#') {
+      i += ch === '#' ? 1 : 2
       while (i < len && sql[i] !== '\n') i++
       continue
     }
     if (ch === '/' && next === '*') {
+      if (sql[i + 2] === '!')
+        hasExecutableComment = true
       i += 2
       while (i < len && !(sql[i] === '*' && sql[i + 1] === '/')) i++
       i += 2
@@ -356,6 +403,16 @@ function tokenizeSqlForGuard(sql: string): { tokens: string[], hasMultipleStatem
     }
     if (seenSemicolon)
       hasMultipleStatements = true
+    if (ch === '$') {
+      const dollarMatch = /^\$(?:[A-Za-z_]\w*)?\$/.exec(sql.slice(i))
+      if (dollarMatch) {
+        const tag = dollarMatch[0]!
+        const endIdx = sql.indexOf(tag, i + tag.length)
+        i = endIdx === -1 ? len : endIdx + tag.length
+        tokens.push('__STR__')
+        continue
+      }
+    }
     if (ch === '\'') {
       i++
       while (i < len) {
@@ -404,11 +461,13 @@ function tokenizeSqlForGuard(sql: string): { tokens: string[], hasMultipleStatem
     tokens.push(ch)
     i++
   }
-  return { tokens, hasMultipleStatements, hasAssignment }
+  return { tokens, hasMultipleStatements, hasAssignment, hasExecutableComment }
 }
 
 export function assertReadOnlySql(query: string): void {
-  const { tokens, hasMultipleStatements, hasAssignment } = tokenizeSqlForGuard(query)
+  const { tokens, hasMultipleStatements, hasAssignment, hasExecutableComment } = tokenizeSqlForGuard(query)
+  if (hasExecutableComment)
+    throw new Error('Read-only mode rejects executable SQL comments (/*! ... */).')
   if (!tokens.length)
     throw new Error('Read-only mode requires a non-empty SQL query.')
   if (hasMultipleStatements)
@@ -419,9 +478,15 @@ export function assertReadOnlySql(query: string): void {
   if (!leading || !READ_ONLY_LEADING_VERBS.has(leading))
     throw new Error(`Read-only mode rejects non-read SQL statement: ${leading ?? 'UNKNOWN'}`)
   if (leading === 'PRAGMA') {
-    const pragmaName = tokens[firstIdx + 1]
-    if (hasAssignment || (pragmaName && MUTATING_PRAGMAS.has(pragmaName)))
-      throw new Error(`Read-only mode rejects mutating PRAGMA statement: ${pragmaName ?? ''}`.trim())
+    let nameIdx = firstIdx + 1
+    if (tokens[nameIdx + 1] === '.')
+      nameIdx += 2
+    const pragmaName = tokens[nameIdx]
+    const hasParenArg = tokens[nameIdx + 1] === '('
+    if (!pragmaName || !READ_ONLY_PRAGMAS.has(pragmaName))
+      throw new Error(`Read-only mode rejects mutating or non-introspection PRAGMA: ${pragmaName ?? ''}`.trim())
+    if (hasAssignment || (hasParenArg && !PRAGMAS_ALLOWING_TARGET_ARG.has(pragmaName)))
+      throw new Error(`Read-only mode rejects mutating PRAGMA statement: ${pragmaName}`)
     return
   }
   for (let i = firstIdx; i < tokens.length; i++) {
@@ -432,6 +497,10 @@ export function assertReadOnlySql(query: string): void {
       throw new Error('Read-only mode rejects EXPLAIN ANALYZE because it executes the statement.')
     if (tok === 'INTO' && i > firstIdx && tokens[i - 1] !== 'INSERT')
       throw new Error('Read-only mode rejects SELECT ... INTO statements.')
+    if (tok === 'FOR' && (tokens[i + 1] === 'UPDATE' || tokens[i + 1] === 'SHARE' || tokens[i + 1] === 'NO'))
+      throw new Error(`Read-only mode rejects locking SELECT ... FOR ${tokens[i + 1]} statements.`)
+    if (tok === 'LOCK' && tokens[i + 1] === 'IN' && tokens[i + 2] === 'SHARE')
+      throw new Error('Read-only mode rejects locking LOCK IN SHARE MODE statements.')
   }
 }
 

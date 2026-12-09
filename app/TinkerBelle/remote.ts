@@ -1,6 +1,7 @@
 import type { RunnerCommand } from './runner'
+import { Buffer } from 'node:buffer'
 import { join } from 'node:path'
-import { RUNNER_BUNDLE } from './runner-bundle'
+import { RUNNER_BUNDLE_GZ_BASE64 } from './runner-bundle'
 
 /**
  * Running a session somewhere this machine can only reach through a pipe: a
@@ -15,24 +16,26 @@ import { RUNNER_BUNDLE } from './runner-bundle'
  */
 
 /**
- * Reads `<length>\n<bundle>` from stdin, runs the bundle, serves the session.
+ * Reads `<length>\n<bundle>` (plain UTF-8 JS or gzip-compressed bytes) from stdin,
+ * runs the bundle, and hands the rest of stdin to the session.
  * Written without single quotes so it can be single-quoted in a shell script.
  */
-export const STDIN_LOADER = '(async()=>{const r=Bun.stdin.stream().getReader();const cs=[];let tot=0,hi=-1;const flat=(a,n)=>{const o=new Uint8Array(n);let p=0;for(const c of a){o.set(c,p);p+=c.length}return o};while(hi<0){const{value:v,done:d}=await r.read();if(d)process.exit(64);const idx=v.indexOf(10);if(idx>=0)hi=tot+idx;cs.push(v);tot+=v.length;if(tot>64&&hi<0)process.exit(66)}const pre=flat(cs,tot);const len=Number(new TextDecoder().decode(pre.subarray(0,hi)).trim());if(!Number.isInteger(len)||len<=0||len>50000000)process.exit(66);const tail=pre.subarray(hi+1);const bc=[tail];let bt=tail.length;while(bt<len){const{value:v,done:d}=await r.read();if(d)process.exit(65);bc.push(v);bt+=v.length}const full=bc.length===1?bc[0]:flat(bc,bt);const code=new TextDecoder().decode(full.subarray(0,len));const rest=full.subarray(len);const f=(0,eval)(code);if(typeof f==="function")f({},require,{exports:{}},"","");const input=(async function*(){if(rest.length)yield rest;for(;;){const{value:v,done:d}=await r.read();if(d)return;yield v}})();const{ok}=await globalThis.__tinkerbelleServe({input,boot:process.env.TINKERBELLE_BOOT!=="0"});process.exit(ok?0:1)})()'
+export const STDIN_LOADER = '(async()=>{const r=Bun.stdin.stream().getReader();const cs=[];let tot=0,hi=-1;const flat=(a,n)=>{const o=new Uint8Array(n);let p=0;for(const c of a){o.set(c,p);p+=c.length}return o};while(hi<0){const{value:v,done:d}=await r.read();if(d)process.exit(64);const idx=v.indexOf(10);if(idx>=0)hi=tot+idx;cs.push(v);tot+=v.length;if(tot>64&&hi<0)process.exit(66)}const pre=flat(cs,tot);const len=Number(new TextDecoder().decode(pre.subarray(0,hi)).trim());if(!Number.isInteger(len)||len<=0||len>50000000)process.exit(66);const tail=pre.subarray(hi+1);const bc=[tail];let bt=tail.length;while(bt<len){const{value:v,done:d}=await r.read();if(d)process.exit(65);bc.push(v);bt+=v.length}const full=bc.length===1?bc[0]:flat(bc,bt);const raw=full.subarray(0,len);const bytes=raw.length>=2&&raw[0]===31&&raw[1]===139?Bun.gunzipSync(raw):raw;const code=new TextDecoder().decode(bytes);const rest=full.subarray(len);const f=(0,eval)(code);if(typeof f==="function")f({},require,{exports:{}},"","");const input=(async function*(){if(rest.length)yield rest;for(;;){const{value:v,done:d}=await r.read();if(d)return;yield v}})();const{ok}=await globalThis.__tinkerbelleServe({input,boot:process.env.TINKERBELLE_BOOT!=="0"});process.exit(ok?0:1)})()'
 
 /** The packages a runner leaves to the target project's own install; only the session engine travels. */
 const RUNNER_EXTERNALS = ['@stacksjs/config', '@stacksjs/server', '@stacksjs/logging', '@stacksjs/query-builder', '@stacksjs/email', '@stacksjs/database', '@stacksjs/router']
 
 /**
- * What the committed runner was built from: the entry file and the installed
- * session engine's version. A test compares this with the stamp in
- * `runner-bundle.ts`, so an upgrade that forgets to rebuild the runner fails
- * there instead of shipping an old engine.
+ * What the committed runner was built from: the entry file, shared protocol
+ * module, and the installed session engine's version. A test compares this
+ * with the stamp in `runner-bundle.ts`, so an upgrade that forgets to rebuild
+ * the runner fails there instead of shipping an old engine.
  */
 export async function runnerInputs(): Promise<string> {
   const entry = await Bun.file(join(import.meta.dir, 'remote-runner-entry.ts')).text()
+  const protocol = await Bun.file(join(import.meta.dir, 'protocol.ts')).text()
   const engine = await Bun.file(Bun.resolveSync('@stacksjs/tinker/package.json', import.meta.dir)).json() as { version: string }
-  return `tinker@${engine.version} entry:${Bun.hash(entry).toString(16)}`
+  return `tinker@${engine.version} entry:${Bun.hash(entry).toString(16)} proto:${Bun.hash(protocol).toString(16)}`
 }
 
 /**
@@ -55,10 +58,10 @@ export async function buildRunnerBundle(): Promise<string> {
 
 let preamble: Uint8Array | undefined
 
-/** The runner as one CommonJS file, length-prefixed, ready to be the first bytes on a target's stdin. */
+/** The runner as a gzip-compressed CommonJS payload, length-prefixed, ready for a target's stdin. */
 export function runnerPreamble(): Promise<Uint8Array> {
   if (!preamble) {
-    const code = new TextEncoder().encode(RUNNER_BUNDLE)
+    const code = Buffer.from(RUNNER_BUNDLE_GZ_BASE64, 'base64')
     const header = new TextEncoder().encode(`${code.length}\n`)
     preamble = new Uint8Array(header.length + code.length)
     preamble.set(header)
@@ -92,14 +95,16 @@ export function sessionScript(session: RemoteSession): string {
     lines.push(
       `if [ -f ${envPath} ]; then`,
       `  _tb_cr=$(printf '\\r')`,
+      `  _tb_sq="'"`,
       `  while IFS= read -r _tb_l || [ -n "$_tb_l" ]; do`,
       `    _tb_l="\${_tb_l%$_tb_cr}"`,
+      `    _tb_l="\${_tb_l#"\${_tb_l%%[! 	]*}"}"`,
       `    case "$_tb_l" in ''|\\#*) continue ;; export\\ *) _tb_l="\${_tb_l#export }" ;; esac`,
       `    case "$_tb_l" in *=*)`,
       `      _tb_k="\${_tb_l%%=*}"`,
       `      _tb_v="\${_tb_l#*=}"`,
       `      case "$_tb_k" in ''|[!A-Za-z_]*|*[!A-Za-z0-9_]*) continue ;; esac`,
-      `      case "$_tb_v" in '"'*'"') _tb_v="\${_tb_v#\\"}"; _tb_v="\${_tb_v%\\"}" ;; "'"*"'") _tb_v="\${_tb_v#\\'}"; _tb_v="\${_tb_v%\\'}" ;; esac`,
+      `      case "$_tb_v" in '"'*'"') _tb_v="\${_tb_v#\\"}"; _tb_v="\${_tb_v%\\"}" ;; "\$_tb_sq"*"\$_tb_sq") _tb_v="\${_tb_v#"\$_tb_sq"}"; _tb_v="\${_tb_v%"\$_tb_sq"}" ;; esac`,
       `      export "\${_tb_k}=\${_tb_v}"`,
       `    ;; esac`,
       `  done < ${envPath}`,
@@ -109,8 +114,8 @@ export function sessionScript(session: RemoteSession): string {
   if (session.boot === false)
     lines.push('export TINKERBELLE_BOOT=0')
   lines.push(
-    `for candidate in ./pantry/.bin/bun "$HOME/.bun/bin/bun" /root/.bun/bin/bun /usr/local/bin/bun bun; do`,
-    `  if command -v "$candidate" >/dev/null 2>&1; then exec "$candidate" -e '${STDIN_LOADER}'; fi`,
+    `for candidate in ./pantry/.bin/bun "$HOME/.bun/bin/bun" "$HOME/.local/bin/bun" /root/.bun/bin/bun /opt/homebrew/bin/bun /home/linuxbrew/.linuxbrew/bin/bun /usr/local/bin/bun /usr/bin/bun bun; do`,
+    `  if [ -x "$candidate" ] || command -v "$candidate" >/dev/null 2>&1; then exec "$candidate" -e '${STDIN_LOADER}'; fi`,
     'done',
     'echo "tinkerbelle: bun was not found on this target" >&2',
     'exit 96',

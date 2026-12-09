@@ -66,8 +66,16 @@ export type {
   TinkerTableSummary,
 }
 
-// What this app loaded for itself from its own env files, read once. None of it belongs in a project's session.
-const OWN_ENV_KEYS = declaredEnvKeys(join(import.meta.dir, '../..'))
+// What this app loaded for itself from its own env files, read lazily once. None of it belongs in a project's session.
+let ownEnvKeysCache: Set<string> | undefined
+function ownEnvKeys(): Set<string> {
+  if (!ownEnvKeysCache)
+    ownEnvKeysCache = declaredEnvKeys(join(import.meta.dir, '../..'))
+  return ownEnvKeysCache
+}
+
+const MAX_STDOUT_LINE_BYTES = 32 * 1024 * 1024
+const DEFAULT_READY_TIMEOUT_MS = 30_000
 
 /**
  * One running tinker session on a target, driven over its stdio.
@@ -86,6 +94,8 @@ export interface RunnerCommand {
   env?: Record<string, string | undefined>
   /** Bytes to write to stdin before any request: the runner itself, for a target that has none. */
   preamble?: Uint8Array
+  /** Maximum time to wait for the session's initial `ready` frame before failing and stopping. */
+  readyTimeoutMs?: number
 }
 
 export type RunnerFrame = TinkerExtendedFrame | { type: 'stray', id: string, stream: 'stdout' | 'stderr', text: string }
@@ -150,7 +160,7 @@ export class Runner {
   constructor(readonly target: RunnerCommand) {
     this.proc = Bun.spawn(target.command, {
       cwd: target.cwd,
-      env: sessionEnvironment(OWN_ENV_KEYS, target.env),
+      env: sessionEnvironment(ownEnvKeys(), target.env),
       stdin: 'pipe',
       stdout: 'pipe',
       stderr: 'pipe',
@@ -159,14 +169,41 @@ export class Runner {
     if (target.preamble)
       this.send(target.preamble)
 
+    let settledReady = false
+    let readyTimer: ReturnType<typeof setTimeout> | undefined
     let resolveReady!: (info: TinkerSessionInfo) => void
     let rejectReady!: (error: Error) => void
     this.ready = new Promise((resolve, reject) => {
-      resolveReady = resolve
-      rejectReady = reject
+      resolveReady = (info) => {
+        if (settledReady)
+          return
+        settledReady = true
+        if (readyTimer)
+          clearTimeout(readyTimer)
+        resolve(info)
+      }
+      rejectReady = (error) => {
+        if (settledReady)
+          return
+        settledReady = true
+        if (readyTimer)
+          clearTimeout(readyTimer)
+        reject(error)
+      }
     })
     // A caller that never awaits `ready` must not turn a failed start into an unhandled rejection.
     this.ready.catch(() => {})
+
+    const readyTimeoutMs = target.readyTimeoutMs ?? DEFAULT_READY_TIMEOUT_MS
+    if (readyTimeoutMs > 0) {
+      readyTimer = setTimeout(() => {
+        if (settledReady)
+          return
+        rejectReady(new RunnerTimeoutError('ready', readyTimeoutMs))
+        void this.stop().catch(() => {})
+      }, readyTimeoutMs)
+      readyTimer.unref?.()
+    }
 
     void this.readStdout(resolveReady)
     const stderrDone = this.readStderr().catch(() => {})
@@ -264,15 +301,24 @@ export class Runner {
   private handleProtocolError(frame: { type: 'protocol-error', id?: string, message: string }): void {
     const unknownMatch = /^unknown request:\s*(\S+)/i.exec(frame.message.trim())
     const unknownOp = unknownMatch?.[1]
-    if (unknownOp)
-      this.unsupportedOps.add(unknownOp)
 
     if (frame.id) {
       const exact = this.pendingRequests.get(frame.id) ?? this.pendingRequests.get(`cancel:${frame.id}`)
       if (exact) {
+        if (unknownOp && exact.op === unknownOp)
+          this.unsupportedOps.add(unknownOp)
         clearTimeout(exact.timer)
         this.pendingRequests.delete(exact.key)
-        exact.reject(unknownOp ? new RunnerUnsupportedOpError(unknownOp, frame.message) : new RunnerProtocolError(frame.message, frame.id))
+        exact.reject(unknownOp && exact.op === unknownOp ? new RunnerUnsupportedOpError(unknownOp, frame.message) : new RunnerProtocolError(frame.message, frame.id))
+        return
+      }
+      const handler = this.handlers.get(frame.id)
+      if (handler) {
+        this.handlers.delete(frame.id)
+        const runIdx = this.activeRuns.indexOf(frame.id)
+        if (runIdx !== -1)
+          this.activeRuns.splice(runIdx, 1)
+        handler.done(new RunnerProtocolError(frame.message, frame.id))
         return
       }
     }
@@ -281,6 +327,7 @@ export class Runner {
     if (unknownOp) {
       for (const [key, pending] of this.pendingRequests) {
         if (pending.op === unknownOp) {
+          this.unsupportedOps.add(unknownOp)
           clearTimeout(pending.timer)
           this.pendingRequests.delete(key)
           pending.reject(new RunnerUnsupportedOpError(unknownOp, frame.message))
@@ -299,12 +346,21 @@ export class Runner {
   }
 
   private async readStdout(resolveReady: (info: TinkerSessionInfo) => void): Promise<void> {
-    const reader = createFrameReader()
+    let reader = createFrameReader()
     const decoder = new TextDecoder()
+    let pendingLineBytes = 0
+    const safeDeliver = (fn: () => void): void => {
+      try {
+        fn()
+      }
+      catch {
+        // Isolate subscriber errors so one bad callback cannot terminate stdout reading.
+      }
+    }
     const dispatch = (items: Array<{ frame: unknown } | { stray: string }>): void => {
       for (const item of items) {
         if ('stray' in item) {
-          this.toCurrent({ type: 'stray', id: this.activeRuns[0] ?? '', stream: 'stdout', text: `${item.stray}\n` })
+          safeDeliver(() => this.toCurrent({ type: 'stray', id: this.activeRuns[0] ?? '', stream: 'stdout', text: `${item.stray}\n` }))
           continue
         }
         const frame = item.frame as TinkerExtendedWireFrame
@@ -318,8 +374,11 @@ export class Runner {
         }
         if (frame.type === 'cancelled') {
           // Deliver to both the in-flight eval handler (if any) and the pending cancel() caller.
-          if (frame.id)
-            this.handlers.get(frame.id)?.onFrame({ type: 'cancelled', id: frame.id })
+          if (frame.id) {
+            const target = this.handlers.get(frame.id)
+            if (target)
+              safeDeliver(() => target.onFrame({ type: 'cancelled', id: frame.id! }))
+          }
           this.resolvePending(frame)
           continue
         }
@@ -345,19 +404,37 @@ export class Runner {
         const handler = this.handlers.get(frame.id)
         if (!handler)
           continue
-        handler.onFrame(frame)
         if (frame.type === 'done') {
           this.handlers.delete(frame.id)
           const runIdx = this.activeRuns.indexOf(frame.id)
           if (runIdx !== -1)
             this.activeRuns.splice(runIdx, 1)
+          safeDeliver(() => handler.onFrame(frame))
           handler.done()
+        }
+        else {
+          safeDeliver(() => handler.onFrame(frame))
         }
       }
     }
     try {
-      for await (const chunk of this.proc.stdout)
-        dispatch(reader.push(decoder.decode(chunk, { stream: true })))
+      for await (const chunk of this.proc.stdout) {
+        const text = decoder.decode(chunk, { stream: true })
+        const lastNl = text.lastIndexOf('\n')
+        if (lastNl === -1) {
+          pendingLineBytes += chunk.byteLength
+          if (pendingLineBytes > MAX_STDOUT_LINE_BYTES) {
+            reader = createFrameReader()
+            pendingLineBytes = 0
+            safeDeliver(() => this.toCurrent({ type: 'stray', id: this.activeRuns[0] ?? '', stream: 'stderr', text: '[stdout line exceeded 32 MiB limit and was dropped]\n' }))
+            continue
+          }
+        }
+        else {
+          pendingLineBytes = text.length - lastNl - 1
+        }
+        dispatch(reader.push(text))
+      }
       const tail = decoder.decode()
       if (tail)
         dispatch(reader.push(tail))
@@ -459,6 +536,8 @@ export class Runner {
     if (this.exited)
       return Promise.reject(new RunnerExited(this.proc.exitCode, this.stderrTail))
     const id = options.id ?? `r${++this.counter}`
+    if (this.handlers.has(id))
+      return Promise.reject(new RunnerProtocolError(`Evaluation "${id}" is already in progress.`, id))
     return new Promise((resolve, reject) => {
       this.handlers.set(id, { onFrame, done: error => error ? reject(error) : resolve() })
       this.activeRuns.push(id)
@@ -469,8 +548,13 @@ export class Runner {
         request.sandbox = true
       if (options.readOnly === true)
         request.readOnly = true
-      // A session that has just ended rejects this run from its exit, with what it said.
-      this.send(`${JSON.stringify(request)}\n`)
+      if (!this.send(`${JSON.stringify(request)}\n`)) {
+        this.handlers.delete(id)
+        const runIdx = this.activeRuns.indexOf(id)
+        if (runIdx !== -1)
+          this.activeRuns.splice(runIdx, 1)
+        reject(new RunnerExited(this.proc.exitCode, this.stderrTail))
+      }
     })
   }
 

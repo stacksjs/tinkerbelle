@@ -2,7 +2,7 @@ import type { KubeLocator } from './remote'
 import type { RunnerCommand } from './runner'
 import { existsSync, mkdirSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { basename, join, resolve } from 'node:path'
+import { basename, isAbsolute, join, resolve } from 'node:path'
 import process from 'node:process'
 import { dockerCommand, kubeCommand, localCommand, sshCommand } from './remote'
 
@@ -50,7 +50,21 @@ const JUMP = /^[\w.@:,-]+$/
 // eslint-disable-next-line no-control-regex
 const HAS_CONTROL = /[\x00-\x1F\x7F]/
 const UNSAFE_SHELL_CHARS = /[`$;|&<>\\]/
+const UNSAFE_LOCAL_FILE_CHARS = /[`$;|&<>]/
 const HAS_TRAVERSAL = /(?:^|\/)\.\.(?:\/|$)/
+
+function isSafeLocalFilePath(value: string): boolean {
+  if (!value || HAS_CONTROL.test(value) || value.startsWith('-'))
+    return false
+  if (process.platform === 'win32') {
+    if (UNSAFE_LOCAL_FILE_CHARS.test(value))
+      return false
+    return isAbsolute(value) || /^[A-Za-z]:[\\/]/.test(value) || value.startsWith('~/') || value.startsWith('~\\')
+  }
+  if (UNSAFE_SHELL_CHARS.test(value))
+    return false
+  return value.startsWith('/') || value.startsWith('~/')
+}
 
 /**
  * Refuse a remote target whose fields could be read as something else. A host
@@ -61,47 +75,63 @@ export function validate(connection: Connection): void {
   const fail = (message: string): never => {
     throw new ConnectionError(message)
   }
-  const name = (value: string | undefined, what: string): void => {
-    if (value !== undefined && (!SIMPLE_NAME.test(value) || value.startsWith('-')))
+  if (!connection || typeof connection !== 'object' || typeof connection.kind !== 'string')
+    fail('The connection target is not valid.')
+
+  const name = (value: unknown, what: string): void => {
+    if (value === undefined)
+      return
+    if (typeof value !== 'string' || !SIMPLE_NAME.test(value) || value.startsWith('-'))
       fail(`${what} may only contain letters, digits, dots, dashes and underscores.`)
+  }
+  const requiredName = (value: unknown, what: string): void => {
+    if (typeof value !== 'string' || !value || !SIMPLE_NAME.test(value) || value.startsWith('-'))
+      fail(`${what} is required and may only contain letters, digits, dots, dashes and underscores.`)
   }
   if (connection.kind === 'sandbox')
     return
   if (connection.kind === 'local') {
-    if (!connection.path || HAS_CONTROL.test(connection.path))
+    if (typeof connection.path !== 'string' || !connection.path || HAS_CONTROL.test(connection.path))
       fail('The project path is not valid.')
     return
   }
 
-  if (!connection.directory?.startsWith('/') || HAS_CONTROL.test(connection.directory) || UNSAFE_SHELL_CHARS.test(connection.directory))
+  if (typeof connection.directory !== 'string' || !connection.directory.startsWith('/') || HAS_CONTROL.test(connection.directory) || UNSAFE_SHELL_CHARS.test(connection.directory))
     fail('Give the project directory on the target as a safe absolute path.')
-  if (connection.envFile !== undefined && (HAS_CONTROL.test(connection.envFile) || UNSAFE_SHELL_CHARS.test(connection.envFile) || HAS_TRAVERSAL.test(connection.envFile) || connection.envFile.startsWith('-')))
+  if (connection.envFile !== undefined && (typeof connection.envFile !== 'string' || HAS_CONTROL.test(connection.envFile) || UNSAFE_SHELL_CHARS.test(connection.envFile) || HAS_TRAVERSAL.test(connection.envFile) || connection.envFile.startsWith('-')))
     fail('The env file name is not valid.')
 
   if (connection.kind === 'ssh') {
-    if (!HOSTNAME.test(connection.host) || connection.host.startsWith('-'))
+    if (typeof connection.host !== 'string' || !HOSTNAME.test(connection.host) || connection.host.startsWith('-'))
       fail('The host may only contain letters, digits, dots, dashes and underscores.')
     name(connection.user, 'The user')
     if (connection.port !== undefined && (!Number.isInteger(connection.port) || connection.port < 1 || connection.port > 65535))
       fail('The port must be between 1 and 65535.')
-    if (connection.jump !== undefined && (!JUMP.test(connection.jump) || connection.jump.startsWith('-')))
+    if (connection.jump !== undefined && (typeof connection.jump !== 'string' || !JUMP.test(connection.jump) || connection.jump.startsWith('-')))
       fail('The jump host is not valid.')
-    if (connection.identityFile !== undefined && (!connection.identityFile.startsWith('/') || HAS_CONTROL.test(connection.identityFile) || UNSAFE_SHELL_CHARS.test(connection.identityFile)))
+    if (connection.identityFile !== undefined && (typeof connection.identityFile !== 'string' || !isSafeLocalFilePath(connection.identityFile)))
       fail('Give the identity file as a safe absolute path.')
     name(connection.container, 'The container')
   }
   if (connection.kind === 'docker')
-    name(connection.container, 'The container')
+    requiredName(connection.container, 'The container')
 
   const locator = connection.kind === 'kube' ? connection : connection.kind === 'ssh' ? connection.pod : undefined
   if (locator) {
-    name(locator.pod, 'The pod')
+    if (typeof locator !== 'object')
+      fail('The pod target is not valid.')
+    requiredName(locator.pod, 'The pod')
     name(locator.namespace, 'The namespace')
     name(locator.container, 'The container')
-    if (locator.context !== undefined && (locator.context.startsWith('-') || /\s/.test(locator.context) || HAS_CONTROL.test(locator.context)))
+    if (locator.context !== undefined && (typeof locator.context !== 'string' || locator.context.startsWith('-') || /\s/.test(locator.context) || HAS_CONTROL.test(locator.context)))
       fail('The context is not valid.')
-    if (locator.kubeconfig !== undefined && (!locator.kubeconfig.startsWith('/') || HAS_CONTROL.test(locator.kubeconfig) || UNSAFE_SHELL_CHARS.test(locator.kubeconfig)))
-      fail('Give the kubeconfig as a safe absolute path.')
+    if (locator.kubeconfig !== undefined) {
+      const validKubeconfig = connection.kind === 'kube'
+        ? (typeof locator.kubeconfig === 'string' && isSafeLocalFilePath(locator.kubeconfig))
+        : (typeof locator.kubeconfig === 'string' && locator.kubeconfig.startsWith('/') && !HAS_CONTROL.test(locator.kubeconfig) && !UNSAFE_SHELL_CHARS.test(locator.kubeconfig))
+      if (!validKubeconfig)
+        fail('Give the kubeconfig as a safe absolute path.')
+    }
   }
 }
 

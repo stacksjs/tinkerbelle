@@ -114,8 +114,9 @@ export async function startAgent(options: {
   }
 
   const { serve } = await import('bun-plugin-stx/serve')
+  let serveError: unknown
   // serve() keeps the process alive and does not resolve; it is not awaited.
-  void serve({
+  void Promise.resolve(serve({
     patterns: [join(root, 'resources/desktop')],
     port,
     hostname: '127.0.0.1',
@@ -135,7 +136,7 @@ export async function startAgent(options: {
         return new Response('Forbidden', { status: 403 })
 
       const url = new URL(request.url)
-      if (!hosts.has(request.headers.get('host') ?? ''))
+      if (!hosts.has((request.headers.get('host') ?? '').toLowerCase()))
         return new Response('Forbidden', { status: 403 })
 
       // The window's first request: trade the single-use, short-TTL launch token for the session cookie.
@@ -145,10 +146,11 @@ export async function startAgent(options: {
           // Delete immediately so the launch URL can never be replayed.
           launchToken = null
           url.searchParams.delete('session')
+          const safePath = url.pathname.startsWith('//') ? '/' : url.pathname
           return new Response(null, {
             status: 302,
             headers: {
-              'location': `${url.pathname}${url.search}`,
+              'location': `${safePath}${url.search}`,
               'set-cookie': `${COOKIE}=${sessionSecret}; Path=/; HttpOnly; SameSite=Strict`,
               'cache-control': 'no-store',
             },
@@ -174,17 +176,27 @@ export async function startAgent(options: {
 
       return undefined
     },
-  } as Parameters<typeof serve>[0])
+  } as Parameters<typeof serve>[0])).catch((error) => {
+    serveError = error
+  })
 
   // serve() binds asynchronously. Wait until it answers before handing out the URL.
+  let ready = false
   for (let attempt = 0; attempt < 100; attempt++) {
+    if (serveError)
+      break
     try {
       await fetch(`http://127.0.0.1:${port}/__tinkerbelle/state`)
+      ready = true
       break
     }
     catch {
       await Bun.sleep(50)
     }
+  }
+  if (!ready) {
+    await tinkerbelle.stop().catch(() => {})
+    throw serveError instanceof Error ? serveError : new Error(`TinkerBelle agent failed to bind 127.0.0.1:${port}.`)
   }
 
   // Started with a project to open (`tinkerbelle ./my-app`): connect before the window asks.
@@ -209,7 +221,9 @@ export async function startAgent(options: {
 }
 
 if (import.meta.main) {
-  const agent = await startAgent({ port: process.env.TINKERBELLE_PORT ? Number(process.env.TINKERBELLE_PORT) : undefined })
+  const parsedPort = process.env.TINKERBELLE_PORT ? Number(process.env.TINKERBELLE_PORT) : undefined
+  const port = parsedPort !== undefined && Number.isInteger(parsedPort) && parsedPort > 0 && parsedPort <= 65535 ? parsedPort : undefined
+  const agent = await startAgent({ port })
   // Printed for the launcher, and for opening the window by hand in development.
   process.stdout.write(`${agent.url}\n`)
 }

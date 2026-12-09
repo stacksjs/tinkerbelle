@@ -90,8 +90,7 @@ function flag(value: unknown, fallback: boolean): boolean {
 export function mergePreferences(current: Partial<Preferences> | null | undefined, changes: unknown = {}): Preferences {
   const base = { ...DEFAULT_PREFERENCES, ...(current ?? {}) }
   const next = (changes && typeof changes === 'object' ? changes : {}) as Record<string, unknown>
-  const sent = Number(next.fontSize)
-  const size = next.fontSize !== undefined && Number.isFinite(sent) ? sent : Number(base.fontSize)
+  const size = typeof next.fontSize === 'number' && Number.isFinite(next.fontSize) ? next.fontSize : Number(base.fontSize)
   return {
     theme: oneOf(['system', 'light', 'dark'] as const, next.theme, base.theme, DEFAULT_PREFERENCES.theme),
     startup: oneOf(['sandbox', 'last', 'nothing'] as const, next.startup, base.startup, DEFAULT_PREFERENCES.startup),

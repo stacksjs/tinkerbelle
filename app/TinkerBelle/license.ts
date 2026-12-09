@@ -70,6 +70,7 @@ export class ProRequired extends Error {
 export class Licensing {
   private client: Promise<LicenseClient | null> | undefined
   private cached: { at: number, value: Entitlements } | undefined
+  private inflightEntitlements: Promise<Entitlements> | undefined
 
   constructor(private store: Store, private secrets: SecretStore, private options: LicensingOptions = {}) {}
 
@@ -88,23 +89,30 @@ export class Licensing {
   }
 
   private load(): Promise<LicenseClient | null> {
-    this.client ??= (async () => {
-      // With no public key nothing can be verified, so there is no client to ask.
-      if (Object.keys(this.keys()).length === 0)
-        return null
-      const create = this.options.createClient
-        ?? ((await import('@stacksjs/commerce/licensing/client')) as unknown as { createLicenseClient: ClientFactory }).createLicenseClient
-      return create({
-        endpoint: this.options.endpoint ?? LICENSE_ENDPOINT,
-        publicKeys: this.keys(),
-        buildDate: this.options.buildDate ?? BUILD_DATE,
-        storage: {
-          get: name => this.secrets.get(`license.${name}`),
-          set: (name, value) => this.secrets.set(`license.${name}`, value),
-          delete: name => this.secrets.delete(`license.${name}`),
-        },
+    if (!this.client) {
+      const pending = (async () => {
+        // With no public key nothing can be verified, so there is no client to ask.
+        if (Object.keys(this.keys()).length === 0)
+          return null
+        const create = this.options.createClient
+          ?? ((await import('@stacksjs/commerce/licensing/client')) as unknown as { createLicenseClient: ClientFactory }).createLicenseClient
+        return create({
+          endpoint: this.options.endpoint ?? LICENSE_ENDPOINT,
+          publicKeys: this.keys(),
+          buildDate: this.options.buildDate ?? BUILD_DATE,
+          storage: {
+            get: name => this.secrets.get(`license.${name}`),
+            set: (name, value) => this.secrets.set(`license.${name}`, value),
+            delete: name => this.secrets.delete(`license.${name}`),
+          },
+        })
+      })()
+      pending.catch(() => {
+        if (this.client === pending)
+          this.client = undefined
       })
-    })()
+      this.client = pending
+    }
     return this.client
   }
 
@@ -112,25 +120,36 @@ export class Licensing {
   async entitlements(fresh = false): Promise<Entitlements> {
     if (!fresh && this.cached && Date.now() - this.cached.at < 60_000)
       return this.cached.value
-    const base = { version: VERSION, buildDate: this.options.buildDate ?? BUILD_DATE, site: SITE }
-    const client = await this.load()
-    let standing: Standing | null = null
-    if (client) {
+    if (!fresh && this.inflightEntitlements)
+      return this.inflightEntitlements
+    const work = (async () => {
+      const base = { version: VERSION, buildDate: this.options.buildDate ?? BUILD_DATE, site: SITE }
+      let standing: Standing | null = null
       try {
-        standing = await client.standing()
+        const client = await this.load()
+        if (client)
+          standing = await client.standing()
       }
       catch {
         standing = null
       }
+      const openBeta = this.options.openBeta ?? PRO_OPEN_BETA
+      const value: Entitlements = standing?.pro
+        ? { ...base, pro: true, source: 'license', standing }
+        : openBeta
+          ? { ...base, pro: true, source: 'beta', standing }
+          : { ...base, pro: false, source: 'none', standing }
+      this.cached = { at: Date.now(), value }
+      return value
+    })()
+    this.inflightEntitlements = work
+    try {
+      return await work
     }
-    const openBeta = this.options.openBeta ?? PRO_OPEN_BETA
-    const value: Entitlements = standing?.pro
-      ? { ...base, pro: true, source: 'license', standing }
-      : openBeta
-        ? { ...base, pro: true, source: 'beta', standing }
-        : { ...base, pro: false, source: 'none', standing }
-    this.cached = { at: Date.now(), value }
-    return value
+    finally {
+      if (this.inflightEntitlements === work)
+        this.inflightEntitlements = undefined
+    }
   }
 
   /** Throws `ProRequired` unless Pro is unlocked. The one check every paid feature makes. */
@@ -140,23 +159,39 @@ export class Licensing {
   }
 
   async activate(key: string): Promise<{ ok: true, entitlements: Entitlements } | { ok: false, reason: string, message: string, devices?: unknown[] }> {
-    const client = await this.load()
+    let client: LicenseClient | null
+    try {
+      client = await this.load()
+    }
+    catch (error) {
+      return { ok: false, reason: 'network', message: error instanceof Error ? error.message : 'Could not initialize the license client.' }
+    }
     if (!client)
       return { ok: false, reason: 'not-open', message: 'Licenses are not on sale yet. Every feature is open during the beta.' }
     const trimmed = key.trim()
     if (!trimmed)
       return { ok: false, reason: 'empty', message: 'Enter your license key.' }
-    const result = await client.activate(trimmed, { id: this.deviceId(), name: hostname(), platform: process.platform, appVersion: VERSION })
-    this.cached = undefined
-    if (!result.ok)
-      return result
-    return { ok: true, entitlements: await this.entitlements(true) }
+    try {
+      const result = await client.activate(trimmed, { id: this.deviceId(), name: hostname(), platform: process.platform, appVersion: VERSION })
+      this.cached = undefined
+      if (!result.ok)
+        return result
+      return { ok: true, entitlements: await this.entitlements(true) }
+    }
+    catch (error) {
+      return { ok: false, reason: 'network', message: error instanceof Error ? error.message : 'Could not reach the license server.' }
+    }
   }
 
   /** Give this device's slot back, so the license can be used on another one. */
   async release(): Promise<Entitlements> {
-    const client = await this.load()
-    await client?.release().catch(() => {})
+    try {
+      const client = await this.load()
+      await client?.release().catch(() => {})
+    }
+    catch {
+      // Ignore client load errors when releasing.
+    }
     this.cached = undefined
     return this.entitlements(true)
   }

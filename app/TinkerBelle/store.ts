@@ -1,7 +1,8 @@
 import { Database } from 'bun:sqlite'
-import { mkdirSync } from 'node:fs'
+import { chmodSync, mkdirSync, realpathSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
+import process from 'node:process'
 
 /**
  * What TinkerBelle remembers on this machine: what was run, saved snippets, and
@@ -45,6 +46,19 @@ export interface RecentConnection {
 }
 
 const HISTORY_LIMIT = 2000
+const MAX_CODE_CHARS = 200_000
+const MAX_TITLE_CHARS = 200
+
+function canonicalProjectPath(root: string): string {
+  let canonical = resolve(root)
+  try {
+    canonical = realpathSync.native ? realpathSync.native(canonical) : realpathSync(canonical)
+  }
+  catch {
+    // Directory may not exist yet or be unreadable; fall back to lexical resolve.
+  }
+  return process.platform === 'win32' ? canonical.toLowerCase() : canonical
+}
 
 export function defaultStorePath(): string {
   return join(homedir(), '.tinkerbelle', 'tinkerbelle.sqlite')
@@ -54,9 +68,26 @@ export class Store {
   private db: Database
 
   constructor(path: string = defaultStorePath()) {
-    if (path !== ':memory:')
-      mkdirSync(dirname(path), { recursive: true })
+    if (path !== ':memory:') {
+      mkdirSync(dirname(path), { recursive: true, mode: 0o700 })
+      if (process.platform !== 'win32') {
+        try {
+          chmodSync(dirname(path), 0o700)
+        }
+        catch {
+          // Ignore chmod errors on non-standard filesystems.
+        }
+      }
+    }
     this.db = new Database(path)
+    if (path !== ':memory:' && process.platform !== 'win32') {
+      try {
+        chmodSync(path, 0o600)
+      }
+      catch {
+        // Ignore if file hasn't flushed to disk yet.
+      }
+    }
     this.db.exec('PRAGMA journal_mode = WAL')
     this.db.exec('PRAGMA busy_timeout = 5000')
     this.db.exec('PRAGMA synchronous = NORMAL')
@@ -109,12 +140,13 @@ export class Store {
     const trimmed = code.trim()
     if (!trimmed)
       return
+    const boundedCode = code.slice(0, MAX_CODE_CHARS)
     const now = new Date().toISOString()
-    const last = this.db.query('SELECT id, code FROM history WHERE connection = ? ORDER BY id DESC LIMIT 1').get(connection) as { id: number, code: string } | null
-    if (last && last.code === code)
+    const last = this.db.query('SELECT id, code FROM history WHERE connection = ? ORDER BY created_at DESC, id DESC LIMIT 1').get(connection) as { id: number, code: string } | null
+    if (last && last.code === boundedCode)
       this.db.query('UPDATE history SET ok = ?, duration_ms = ?, created_at = ? WHERE id = ?').run(ok ? 1 : 0, durationMs, now, last.id)
     else
-      this.db.query('INSERT INTO history (connection, code, ok, duration_ms, created_at) VALUES (?, ?, ?, ?, ?)').run(connection, code, ok ? 1 : 0, durationMs, now)
+      this.db.query('INSERT INTO history (connection, code, ok, duration_ms, created_at) VALUES (?, ?, ?, ?, ?)').run(connection, boundedCode, ok ? 1 : 0, durationMs, now)
     this.db.query('DELETE FROM history WHERE id <= (SELECT id FROM history ORDER BY id DESC LIMIT 1 OFFSET ?)').run(HISTORY_LIMIT)
   }
 
@@ -130,7 +162,7 @@ export class Store {
       params.push(`%${options.search.replace(/[\\%_]/g, match => `\\${match}`)}%`)
     }
     params.push(Math.min(Math.max(options.limit ?? 100, 1), 500))
-    const rows = this.db.query(`SELECT id, connection, code, ok, duration_ms, created_at FROM history ${where.length ? `WHERE ${where.join(' AND ')}` : ''} ORDER BY id DESC LIMIT ?`).all(...params) as Array<Record<string, unknown>>
+    const rows = this.db.query(`SELECT id, connection, code, ok, duration_ms, created_at FROM history ${where.length ? `WHERE ${where.join(' AND ')}` : ''} ORDER BY created_at DESC, id DESC LIMIT ?`).all(...params) as Array<Record<string, unknown>>
     return rows.map(row => ({
       id: row.id as number,
       connection: row.connection as string,
@@ -158,7 +190,8 @@ export class Store {
 
   saveSnippet(input: { id?: number, title: string, code: string, connection?: string | null, tags?: string[] }): Snippet | undefined {
     const now = new Date().toISOString()
-    const title = input.title.trim() || 'Untitled'
+    const title = (input.title.trim() || 'Untitled').slice(0, MAX_TITLE_CHARS)
+    const code = input.code.slice(0, MAX_CODE_CHARS)
     const normalizedTags = Array.isArray(input.tags)
       ? [...new Set(input.tags.map(t => String(t).trim()).filter(Boolean))].slice(0, 20)
       : undefined
@@ -168,10 +201,11 @@ export class Store {
       if (!existing)
         return undefined
       const nextTags = normalizedTags !== undefined ? tagsJson : (existing.tags?.length ? JSON.stringify(existing.tags) : null)
-      this.db.query('UPDATE snippets SET title = ?, code = ?, connection = ?, tags = ?, updated_at = ? WHERE id = ?').run(title, input.code, input.connection ?? null, nextTags, now, input.id)
+      const nextConnection = input.connection === undefined ? existing.connection : input.connection
+      this.db.query('UPDATE snippets SET title = ?, code = ?, connection = ?, tags = ?, updated_at = ? WHERE id = ?').run(title, code, nextConnection, nextTags, now, input.id)
       return this.snippet(input.id)
     }
-    const created = this.db.query('INSERT INTO snippets (title, code, connection, tags, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?) RETURNING id').get(title, input.code, input.connection ?? null, tagsJson, now, now) as { id: number }
+    const created = this.db.query('INSERT INTO snippets (title, code, connection, tags, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?) RETURNING id').get(title, code, input.connection ?? null, tagsJson, now, now) as { id: number }
     return this.snippet(created.id)!
   }
 
@@ -270,20 +304,23 @@ export class Store {
   }
 
   isProjectTrusted(root: string): boolean {
-    const canonical = resolve(root)
-    return this.trustedProjects().includes(canonical)
+    const canonical = canonicalProjectPath(root)
+    const lexical = resolve(root)
+    const list = this.trustedProjects()
+    return list.includes(canonical) || list.includes(lexical)
   }
 
   trustProject(root: string): string[] {
-    const canonical = resolve(root)
+    const canonical = canonicalProjectPath(root)
     const next = [...new Set([...this.trustedProjects(), canonical])]
     this.setSetting('trusted.projects', next)
     return next
   }
 
   untrustProject(root: string): string[] {
-    const canonical = resolve(root)
-    const next = this.trustedProjects().filter(item => item !== canonical)
+    const canonical = canonicalProjectPath(root)
+    const lexical = resolve(root)
+    const next = this.trustedProjects().filter(item => item !== canonical && item !== lexical)
     this.setSetting('trusted.projects', next)
     return next
   }

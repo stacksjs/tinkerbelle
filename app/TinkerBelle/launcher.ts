@@ -25,19 +25,27 @@ function craftBinary(): string {
 }
 
 // `tinkerbelle` opens the last state; `tinkerbelle <path>` opens that project.
+const bin = craftBinary()
 const argument = process.argv.slice(2).find(value => !value.startsWith('-'))
 const agent = await startAgent(argument ? { open: { kind: 'local', path: resolve(process.cwd(), argument) } } : {})
-const craft = Bun.spawn([
-  craftBinary(),
-  '--url',
-  agent.url,
-  '--title',
-  'TinkerBelle',
-  '--width',
-  '1280',
-  '--height',
-  '800',
-], { stdout: 'ignore', stderr: 'inherit' })
+let craft: ReturnType<typeof Bun.spawn>
+try {
+  craft = Bun.spawn([
+    bin,
+    '--url',
+    agent.url,
+    '--title',
+    'TinkerBelle',
+    '--width',
+    '1280',
+    '--height',
+    '800',
+  ], { stdout: 'ignore', stderr: 'inherit' })
+}
+catch (error) {
+  await agent.stop().catch(() => {})
+  throw error
+}
 
 void agent.windowReady.then(() => process.stderr.write('[tinkerbelle] window connected\n'))
 
@@ -57,6 +65,8 @@ const shutdown = async (): Promise<void> => {
 }
 process.on('SIGINT', () => { void shutdown() })
 process.on('SIGTERM', () => { void shutdown() })
+if (process.platform !== 'win32')
+  process.on('SIGHUP', () => { void shutdown() })
 
 const code = await craft.exited
 await agent.stop().catch(() => {})

@@ -30,7 +30,7 @@ import { join } from 'node:path'
 import process from 'node:process'
 import { pathToFileURL } from 'node:url'
 import { createTinkerSession, encodeFrame, listModels, PROTOCOL_VERSION, serveTinker } from '@stacksjs/tinker'
-import { assertReadOnlySql, CONFIG_REDACTED, isSecretCacheKey, isSecretKey, lookupConfigPath, redactConfigValue } from './protocol'
+import { assertReadOnlySql, CONFIG_REDACTED, isSecretCacheKey, isSecretKey, lookupConfigPath, redactConfigValue, redactUrlCredentials } from './protocol'
 
 interface ExtendedTinkerSession extends TinkerSession {
   loadDriver?: (options?: { reload?: boolean }) => Promise<TinkerDriverInfo | null>
@@ -200,11 +200,9 @@ async function enterDbGuards(handle: unknown, opts: { sandbox?: boolean, readOnl
   const state: DbGuardHandle = { sandboxed: sandbox, rolledBack: false, readOnly, cleanup: async () => {} }
   if (!sandbox && !readOnly)
     return state
-  if (!handle) {
-    if (sandbox)
-      state.rolledBack = true
+  if (!handle)
     return state
-  }
+
   let usedSavepoint = false
   let txStarted = false
   let sqliteQueryOnlyPrev: number | null = null
@@ -221,7 +219,29 @@ async function enterDbGuards(handle: unknown, opts: { sandbox?: boolean, readOnl
       // Non-SQLite handle.
     }
   }
-  if (sandbox || (readOnly && !setSqliteQueryOnly)) {
+  if (readOnly && !setSqliteQueryOnly) {
+    // PostgreSQL supports `BEGIN TRANSACTION READ ONLY`; MySQL requires `SET TRANSACTION READ ONLY` BEFORE `START TRANSACTION`.
+    let readOnlyTxStarted = false
+    try {
+      await execControlSql(handle, 'BEGIN TRANSACTION READ ONLY')
+      readOnlyTxStarted = true
+      txStarted = true
+    }
+    catch {
+      try {
+        await execControlSql(handle, 'SET TRANSACTION READ ONLY')
+        await execControlSql(handle, 'START TRANSACTION')
+        readOnlyTxStarted = true
+        txStarted = true
+      }
+      catch {
+        // Fail closed below.
+      }
+    }
+    if (!readOnlyTxStarted)
+      throw new Error('Read-only mode could not start a read-only database transaction on this connection.')
+  }
+  else if (sandbox) {
     try {
       await execControlSql(handle, 'BEGIN')
       txStarted = true
@@ -235,19 +255,14 @@ async function enterDbGuards(handle: unknown, opts: { sandbox?: boolean, readOnl
           txStarted = true
         }
         catch {
-          // Handle does not support transactions.
+          // Fail closed below.
         }
       }
     }
-    if (readOnly && !setSqliteQueryOnly && txStarted) {
-      try {
-        await execControlSql(handle, 'SET TRANSACTION READ ONLY')
-      }
-      catch {
-        // Ignore unsupported syntax.
-      }
-    }
+    if (!txStarted)
+      throw new Error('Sandbox mode could not start a rollback transaction on this connection.')
   }
+
   state.cleanup = async () => {
     if (txStarted) {
       try {
@@ -258,15 +273,12 @@ async function enterDbGuards(handle: unknown, opts: { sandbox?: boolean, readOnl
         else {
           await execControlSql(handle, 'ROLLBACK')
         }
+        if (sandbox)
+          state.rolledBack = true
       }
       catch {
-        // Already rolled back.
+        // Do not claim rollback succeeded if ROLLBACK threw (e.g. user committed manually).
       }
-      if (sandbox)
-        state.rolledBack = true
-    }
-    else if (sandbox) {
-      state.rolledBack = true
     }
     if (setSqliteQueryOnly) {
       try {
@@ -367,10 +379,14 @@ async function serveTinkerCompat(options: ServeOptions = {}): Promise<{ ok: bool
   const cancelledIds = new Set<string>()
   const outputCaps = new Map<string, { bytes: number, truncated: boolean }>()
   const evalMetaById = new Map<string, { sandboxed?: boolean, rolledBack?: boolean, readOnly?: boolean }>()
+  const deferredTerminalFrames = new Map<string, TinkerFrame[]>()
   const onFrame = (frame: TinkerFrame): void => {
     const id = 'id' in frame ? frame.id : undefined
-    if (id && cancelledIds.has(id))
+    if (id && cancelledIds.has(id)) {
+      if (frame.type === 'done')
+        cancelledIds.delete(id)
       return
+    }
     if (id && (frame.type === 'stdout' || frame.type === 'stderr')) {
       let state = outputCaps.get(id)
       if (!state) {
@@ -394,12 +410,12 @@ async function serveTinkerCompat(options: ServeOptions = {}): Promise<{ ok: bool
     }
     if (id && (frame.type === 'result' || frame.type === 'error' || frame.type === 'done')) {
       const meta = evalMetaById.get(id)
-      if (frame.type === 'done') {
+      if (frame.type === 'done')
         outputCaps.delete(id)
-        evalMetaById.delete(id)
-      }
       if (meta) {
-        send({ ...frame, ...meta } as TinkerExtendedWireFrame)
+        const queued = deferredTerminalFrames.get(id) ?? []
+        queued.push(frame)
+        deferredTerminalFrames.set(id, queued)
         return
       }
     }
@@ -430,10 +446,12 @@ async function serveTinkerCompat(options: ServeOptions = {}): Promise<{ ok: bool
   const decoder = new TextDecoder()
   let buffered = ''
   const source = input ?? (Bun.stdin.stream() as unknown as AsyncIterable<Uint8Array>)
+  interface EvalEntry { id: string, controller: AbortController, promise: Promise<void>, cancelled: boolean }
   const pendingEvals = new Set<Promise<void>>()
-  let activeEval: { id: string, controller: AbortController, promise: Promise<void>, cancelled: boolean } | null = null
+  const activeEvals = new Map<string, EvalEntry>()
   let needsFreshSession = false
   let evalCounter = 0
+  let driverReloadSeq = 0
 
   const drainPending = async (): Promise<void> => {
     while (pendingEvals.size > 0)
@@ -465,6 +483,11 @@ async function serveTinkerCompat(options: ServeOptions = {}): Promise<{ ok: bool
     }
 
     if (reload) {
+      for (const oldKey of driverGlobals) {
+        delete globals[oldKey]
+        baselineGlobals.delete(oldKey)
+      }
+      driverGlobals.clear()
       try {
         const req = createRequire(filePath)
         delete req.cache[filePath]
@@ -473,7 +496,7 @@ async function serveTinkerCompat(options: ServeOptions = {}): Promise<{ ok: bool
         // Ignore if module cache cannot be cleared.
       }
     }
-    const specifier = reload ? `${pathToFileURL(filePath).href}?t=${Date.now()}` : pathToFileURL(filePath).href
+    const specifier = reload ? `${pathToFileURL(filePath).href}?t=${Date.now()}_${++driverReloadSeq}` : pathToFileURL(filePath).href
     const loaded = await import(specifier) as { default?: TinkerDriver } & TinkerDriver
     const driver = (loaded.default ?? loaded) as TinkerDriver
     if (typeof driver.boot === 'function')
@@ -627,38 +650,54 @@ async function serveTinkerCompat(options: ServeOptions = {}): Promise<{ ok: bool
           ...(col.dflt_value !== undefined && col.dflt_value !== null ? { defaultValue: col.dflt_value } : {}),
         }))
         let rowCount: number | undefined
-        try {
-          const countRows = await runRawSql(handle, `SELECT COUNT(*) AS count FROM ${quoted}`)
-          const rawCount = countRows[0]?.count ?? Object.values(countRows[0] ?? {})[0]
-          if (rawCount !== undefined)
-            rowCount = Number(rawCount)
-        }
-        catch {
-          // Ignore restricted tables.
+        if (tableFilter || tableNames.length <= 25) {
+          try {
+            const countRows = await runRawSql(handle, `SELECT COUNT(*) AS count FROM ${quoted}`)
+            const rawCount = countRows[0]?.count ?? Object.values(countRows[0] ?? {})[0]
+            if (rawCount !== undefined)
+              rowCount = Number(rawCount)
+          }
+          catch {
+            // Ignore restricted tables.
+          }
         }
         tables.push({ name, columns, ...(rowCount !== undefined && Number.isFinite(rowCount) ? { rowCount } : {}) })
       }
       return tables
     }
     catch {
-      try {
-        const tableRows = await runRawSql(handle, `SELECT table_name AS name FROM information_schema.tables WHERE table_schema NOT IN ('information_schema', 'pg_catalog') ORDER BY table_name`)
-        const tableNames = tableRows.map(row => String(row.name ?? row.TABLE_NAME ?? '')).filter(name => Boolean(name) && (!tableFilter || name === tableFilter))
-        for (const name of tableNames) {
-          const colRows = await runRawSql(handle, `SELECT column_name AS name, data_type AS type, is_nullable AS nullable, column_default AS dflt FROM information_schema.columns WHERE table_name = ? ORDER BY ordinal_position`, [name])
-          const columns: TinkerTableColumn[] = colRows.map(col => ({
-            name: String(col.name ?? col.COLUMN_NAME ?? ''),
-            type: String(col.type ?? col.DATA_TYPE ?? ''),
-            nullable: String(col.nullable ?? col.IS_NULLABLE ?? 'YES').toUpperCase() === 'YES',
-            ...(col.dflt !== undefined && col.dflt !== null ? { defaultValue: col.dflt } : {}),
-          }))
-          tables.push({ name, columns })
+      for (const schemaExpr of ['current_schema()', 'DATABASE()']) {
+        try {
+          const colRows = await runRawSql(
+            handle,
+            `SELECT table_name AS tbl, column_name AS name, data_type AS type, is_nullable AS nullable, column_default AS dflt FROM information_schema.columns WHERE table_schema = ${schemaExpr} ORDER BY table_name, ordinal_position`,
+          )
+          const grouped = new Map<string, TinkerTableColumn[]>()
+          for (const col of colRows) {
+            const tbl = String(col.tbl ?? col.TBL ?? col.table_name ?? col.TABLE_NAME ?? '')
+            if (!tbl || (tableFilter && tbl !== tableFilter))
+              continue
+            let list = grouped.get(tbl)
+            if (!list) {
+              list = []
+              grouped.set(tbl, list)
+            }
+            list.push({
+              name: String(col.name ?? col.COLUMN_NAME ?? ''),
+              type: String(col.type ?? col.DATA_TYPE ?? ''),
+              nullable: String(col.nullable ?? col.IS_NULLABLE ?? 'YES').toUpperCase() === 'YES',
+              ...(col.dflt !== undefined && col.dflt !== null ? { defaultValue: col.dflt } : {}),
+            })
+          }
+          for (const [name, columns] of grouped)
+            tables.push({ name, columns })
+          return tables
         }
-        return tables
+        catch {
+          // Try next dialect.
+        }
       }
-      catch {
-        return []
-      }
+      return []
     }
   }
 
@@ -894,7 +933,7 @@ async function serveTinkerCompat(options: ServeOptions = {}): Promise<{ ok: bool
           ...(row.queue !== undefined ? { queue: String(row.queue) } : {}),
           ...(row.name !== undefined ? { name: String(row.name) } : {}),
           ...(payload !== undefined ? { payload: redactConfigValue(payload) } : {}),
-          ...(row.exception !== undefined ? { error: String(row.exception).slice(0, 1000) } : row.error !== undefined ? { error: String(row.error).slice(0, 1000) } : {}),
+          ...(row.exception !== undefined ? { error: redactUrlCredentials(String(row.exception)).slice(0, 1000) } : row.error !== undefined ? { error: redactUrlCredentials(String(row.error)).slice(0, 1000) } : {}),
           ...(row.failed_at !== undefined ? { failedAt: String(row.failed_at) } : {}),
         })
       }
@@ -939,7 +978,7 @@ async function serveTinkerCompat(options: ServeOptions = {}): Promise<{ ok: bool
           val = await (storeObj.get as (k: string) => unknown)(exactKey)
           found = val !== undefined && val !== null
         }
-        else if (exactKey in storeObj) {
+        else if (exactKey !== '__proto__' && exactKey !== 'prototype' && exactKey !== 'constructor' && Object.hasOwn(storeObj, exactKey)) {
           found = true
           val = storeObj[exactKey]
         }
@@ -975,7 +1014,13 @@ async function serveTinkerCompat(options: ServeOptions = {}): Promise<{ ok: bool
     if (handle) {
       try {
         if (exactKey) {
-          const rows = await runRawSql(handle, 'SELECT key, value, expiration FROM cache WHERE key = ? LIMIT 1', [exactKey])
+          let rows: Array<Record<string, unknown>>
+          try {
+            rows = await runRawSql(handle, 'SELECT key, value, expiration FROM cache WHERE key = ? LIMIT 1', [exactKey])
+          }
+          catch {
+            rows = await runRawSql(handle, 'SELECT key, value, expiration FROM cache WHERE key = $1 LIMIT 1', [exactKey])
+          }
           if (!rows.length)
             return { driver: 'database', key: exactKey, found: false, entries: [] }
           const row = rows[0]!
@@ -987,9 +1032,18 @@ async function serveTinkerCompat(options: ServeOptions = {}): Promise<{ ok: bool
           return { driver: 'database', key: exactKey, found: true, entries: [redactEntry(String(row.key), val, ttl)] }
         }
         const escapedPrefix = prefix.replace(/[\\%_]/g, ch => `\\${ch}`)
-        const rows = prefix
-          ? await runRawSql(handle, `SELECT key, value, expiration FROM cache WHERE key LIKE ? ESCAPE '\\' ORDER BY key LIMIT ${safeLimit + 1}`, [`${escapedPrefix}%`])
-          : await runRawSql(handle, `SELECT key, value, expiration FROM cache ORDER BY key LIMIT ${safeLimit + 1}`)
+        let rows: Array<Record<string, unknown>>
+        if (prefix) {
+          try {
+            rows = await runRawSql(handle, `SELECT key, value, expiration FROM cache WHERE key LIKE ? ESCAPE '\\' ORDER BY key LIMIT ${safeLimit + 1}`, [`${escapedPrefix}%`])
+          }
+          catch {
+            rows = await runRawSql(handle, `SELECT key, value, expiration FROM cache WHERE key LIKE $1 ESCAPE '\\' ORDER BY key LIMIT ${safeLimit + 1}`, [`${escapedPrefix}%`])
+          }
+        }
+        else {
+          rows = await runRawSql(handle, `SELECT key, value, expiration FROM cache ORDER BY key LIMIT ${safeLimit + 1}`)
+        }
         const truncated = rows.length > safeLimit
         const entries = rows.slice(0, safeLimit).map((row) => {
           let val: unknown = row.value
@@ -1015,7 +1069,8 @@ async function serveTinkerCompat(options: ServeOptions = {}): Promise<{ ok: bool
         continue
       const name = envKey.replace(/^(?:FEATURE|FLAG)_/, '').toLowerCase().replace(/_/g, '-')
       const normalized = rawVal.trim().toLowerCase()
-      flags.set(name, { name, enabled: normalized === '1' || normalized === 'true' || normalized === 'yes' || normalized === 'on', source: 'env', value: rawVal })
+      const safeVal = isSecretKey(envKey) ? CONFIG_REDACTED : redactUrlCredentials(rawVal)
+      flags.set(name, { name, enabled: normalized === '1' || normalized === 'true' || normalized === 'yes' || normalized === 'on', source: 'env', value: safeVal })
     }
     const cfg = await resolveConfigObject()
     const cfgFeatures = (cfg?.features ?? (cfg?.app as Record<string, unknown> | undefined)?.features) as Record<string, unknown> | undefined
@@ -1033,7 +1088,7 @@ async function serveTinkerCompat(options: ServeOptions = {}): Promise<{ ok: bool
     if (handle) {
       for (const table of ['feature_flags', 'features']) {
         try {
-          const rows = await runRawSql(handle, `SELECT * FROM ${table} ORDER BY name`)
+          const rows = await runRawSql(handle, `SELECT * FROM ${table}`)
           for (const row of rows) {
             const name = String(row.name ?? row.key ?? '').trim()
             if (!name) continue
@@ -1072,20 +1127,30 @@ async function serveTinkerCompat(options: ServeOptions = {}): Promise<{ ok: bool
   const cancelEval = (id?: string): boolean => {
     if (hasNativeCancel)
       return session.cancel!(id)
-    if (!activeEval)
+    const targets = id !== undefined
+      ? (activeEvals.has(id) ? [activeEvals.get(id)!] : [])
+      : [...activeEvals.values()]
+    if (!targets.length)
       return false
-    if (id !== undefined && activeEval.id !== id)
-      return false
-    const target = activeEval
-    target.cancelled = true
-    cancelledIds.add(target.id)
-    target.controller.abort(new Error('Evaluation cancelled'))
-    pendingEvals.delete(target.promise)
-    activeEval = null
-    delete globals.__tinkerAbortSignal
+    for (const target of targets) {
+      target.cancelled = true
+      cancelledIds.add(target.id)
+      if (cancelledIds.size > 200) {
+        const oldest = cancelledIds.values().next().value as string | undefined
+        if (oldest)
+          cancelledIds.delete(oldest)
+      }
+      target.controller.abort(new Error('Evaluation cancelled'))
+      pendingEvals.delete(target.promise)
+      activeEvals.delete(target.id)
+      deferredTerminalFrames.delete(target.id)
+      evalMetaById.delete(target.id)
+      send({ type: 'cancelled', id: target.id })
+      send({ type: 'done', id: target.id, ok: false })
+    }
+    if (activeEvals.size === 0)
+      delete globals.__tinkerAbortSignal
     needsFreshSession = true
-    send({ type: 'cancelled', id: target.id })
-    send({ type: 'done', id: target.id, ok: false })
     return true
   }
 
@@ -1118,8 +1183,9 @@ async function serveTinkerCompat(options: ServeOptions = {}): Promise<{ ok: bool
         ])
         if (timer)
           clearTimeout(timer)
-        while (pendingEvals.size > 0) {
-          cancelEval()
+        const deadline = Date.now() + 250
+        while (pendingEvals.size > 0 && Date.now() < deadline) {
+          const cancelledAny = cancelEval()
           await Promise.race([
             drainPending(),
             new Promise<void>((resolve) => {
@@ -1127,6 +1193,8 @@ async function serveTinkerCompat(options: ServeOptions = {}): Promise<{ ok: bool
               t.unref?.()
             }),
           ])
+          if (!cancelledAny)
+            break
         }
       }
       return false
@@ -1153,13 +1221,13 @@ async function serveTinkerCompat(options: ServeOptions = {}): Promise<{ ok: bool
       if (!hasNativeCancel)
         globals.__tinkerAbortSignal = controller.signal
 
-      const entry: { id: string, controller: AbortController, promise: Promise<void>, cancelled: boolean } = {
+      const entry: EvalEntry = {
         id: evalId,
         controller,
         promise: Promise.resolve(),
         cancelled: false,
       }
-      activeEval = entry
+      activeEvals.set(evalId, entry)
 
       const sandbox = request.sandbox === true
       const readOnly = request.readOnly === true
@@ -1186,7 +1254,7 @@ async function serveTinkerCompat(options: ServeOptions = {}): Promise<{ ok: bool
           globals.__tinkerReadOnly = true
         if (sandbox || readOnly) {
           evalMetaById.set(evalId, {
-            ...(sandbox ? { sandboxed: true, rolledBack: true } : {}),
+            ...(sandbox ? { sandboxed: true, rolledBack: false } : {}),
             ...(readOnly ? { readOnly: true } : {}),
           })
         }
@@ -1203,17 +1271,48 @@ async function serveTinkerCompat(options: ServeOptions = {}): Promise<{ ok: bool
           await dbGuard.cleanup()
           delete globals.__tinkerSandbox
           delete globals.__tinkerReadOnly
+          const deferred = deferredTerminalFrames.get(evalId)
+          deferredTerminalFrames.delete(evalId)
           evalMetaById.delete(evalId)
+          if (deferred && !entry.cancelled) {
+            for (const frame of deferred) {
+              send({
+                ...frame,
+                ...(sandbox ? { sandboxed: true, rolledBack: dbGuard.rolledBack } : {}),
+                ...(readOnly ? { readOnly: true } : {}),
+              } as TinkerExtendedWireFrame)
+            }
+          }
         }
       }
 
-      const evalPromise = runEval().finally(() => {
-        pendingEvals.delete(evalPromise)
-        if (activeEval === entry) {
-          activeEval = null
-          if (!hasNativeCancel)
-            delete globals.__tinkerAbortSignal
+      const evalPromise = runEval().catch((error) => {
+        if (!entry.cancelled) {
+          ok = false
+          const message = error instanceof Error ? error.message : String(error)
+          const name = error instanceof Error ? error.name : 'Error'
+          send({
+            type: 'error',
+            id: evalId,
+            error: { name, message },
+            ...(sandbox ? { sandboxed: true, rolledBack: false } : {}),
+            ...(readOnly ? { readOnly: true } : {}),
+          } as TinkerExtendedWireFrame)
+          send({
+            type: 'done',
+            id: evalId,
+            ok: false,
+            ...(sandbox ? { sandboxed: true, rolledBack: false } : {}),
+            ...(readOnly ? { readOnly: true } : {}),
+          } as TinkerExtendedWireFrame)
         }
+      }).finally(() => {
+        pendingEvals.delete(evalPromise)
+        activeEvals.delete(evalId)
+        deferredTerminalFrames.delete(evalId)
+        evalMetaById.delete(evalId)
+        if (activeEvals.size === 0 && !hasNativeCancel)
+          delete globals.__tinkerAbortSignal
       })
       entry.promise = evalPromise
       pendingEvals.add(evalPromise)
@@ -1349,17 +1448,25 @@ async function serveTinkerCompat(options: ServeOptions = {}): Promise<{ ok: bool
     return true
   }
 
+  const MAX_STDIN_LINE_CHARS = 16 * 1024 * 1024
   outer: for await (const chunk of source) {
     buffered += typeof chunk === 'string' ? chunk : decoder.decode(chunk, { stream: true })
-    let newline = buffered.indexOf('\n')
+    let offset = 0
+    let newline = buffered.indexOf('\n', offset)
     while (newline !== -1) {
-      const line = buffered.slice(0, newline)
-      buffered = buffered.slice(newline + 1)
+      const line = buffered.slice(offset, newline)
+      offset = newline + 1
       if (!(await handle(line))) {
         stopped = true
         break outer
       }
-      newline = buffered.indexOf('\n')
+      newline = buffered.indexOf('\n', offset)
+    }
+    if (offset > 0)
+      buffered = buffered.slice(offset)
+    if (buffered.length > MAX_STDIN_LINE_CHARS) {
+      send({ type: 'protocol-error', message: 'request line exceeds 16 MiB limit' })
+      buffered = ''
     }
   }
   buffered += decoder.decode()

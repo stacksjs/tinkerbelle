@@ -14,6 +14,8 @@ import process from 'node:process'
 
 const ENV_FILES = ['.env', '.env.local', '.env.development', '.env.development.local', '.env.production', '.env.test']
 
+const INTERNAL_SECRET_ENV = /^(?:DOTENV_PRIVATE_KEY|DESKTOP_SIGNING_|DESKTOP_UPDATE_PRIVATE_KEY|TINKERBELLE_)/
+
 /** The variable names declared in an app's env files. Names only: values are never read into anything. */
 export function declaredEnvKeys(root: string): Set<string> {
   const keys = new Set<string>()
@@ -21,7 +23,14 @@ export function declaredEnvKeys(root: string): Set<string> {
     const file = join(root, name)
     if (!existsSync(file))
       continue
-    for (const line of readFileSync(file, 'utf8').split('\n')) {
+    let raw = ''
+    try {
+      raw = readFileSync(file, 'utf8')
+    }
+    catch {
+      continue
+    }
+    for (const line of raw.split('\n')) {
       const match = /^\s*(?:export\s+)?([A-Z_]\w*)\s*=/i.exec(line)
       if (match)
         keys.add(match[1]!)
@@ -34,7 +43,7 @@ export function declaredEnvKeys(root: string): Set<string> {
 export function sessionEnvironment(ownKeys: Set<string>, extra: Record<string, string | undefined> = {}, base: Record<string, string | undefined> = process.env): Record<string, string | undefined> {
   const environment: Record<string, string | undefined> = {}
   for (const [key, value] of Object.entries(base)) {
-    if (!ownKeys.has(key))
+    if (!ownKeys.has(key) && !INTERNAL_SECRET_ENV.test(key))
       environment[key] = value
   }
   return { ...environment, ...extra }

@@ -32,9 +32,10 @@ export const DRIVER_BOOTSTRAP = `
 await (async () => {
   const { existsSync } = await import('node:fs')
   const { join } = await import('node:path')
+  const { pathToFileURL } = await import('node:url')
   const file = ['.tinkerbelle/driver.ts', '.tinkerbelle/driver.js'].map(name => join(process.cwd(), name)).find(existsSync)
   if (!file) return null
-  const loaded = await import(file)
+  const loaded = await import(pathToFileURL(file).href)
   const driver = loaded.default ?? loaded
   if (typeof driver.boot === 'function') await driver.boot()
   if (typeof driver.globals === 'function') Object.assign(globalThis, await driver.globals() ?? {})
@@ -52,7 +53,11 @@ await (async () => {
 export const PANELS_SNIPPET = `
 await (async () => {
   const panels = []
-  const text = value => value === undefined || value === null || value === '' ? 'not set' : typeof value === 'object' ? JSON.stringify(value) : String(value)
+  const text = value => {
+    if (value === undefined || value === null || value === '') return 'not set'
+    if (typeof value !== 'object') return String(value)
+    try { return JSON.stringify(value) } catch { return String(value) }
+  }
   const app = globalThis.config?.app
   if (app) {
     const c = globalThis.config
@@ -128,7 +133,7 @@ await (async () => {
   const redact = (v, seen = new WeakSet(), d = 0) => {
     if (d > 12) return '[MaxDepth]'
     if (v === null || v === undefined || typeof v === 'number' || typeof v === 'boolean') return v
-    if (typeof v === 'string') return v.replace(/([a-z][a-z0-9+.-]*:\\/\\/[^:\\s\\/@]+:)([^@\\s\\/]+)(@)/gi, '$1[REDACTED]$3')
+    if (typeof v === 'string') return v.replace(/([a-z][a-z0-9+.-]*:\\/\\/[^:\\s\\/@]*:)([^@\\s\\/]+)(@)/gi, '$1[REDACTED]$3')
     if (typeof v === 'bigint') return v.toString()
     if (typeof v === 'function') return '[Function]'
     if (typeof v !== 'object') return String(v)
@@ -147,7 +152,7 @@ await (async () => {
   let cur = cfg
   for (const s of segs) {
     if (s === '__proto__' || s === 'prototype' || s === 'constructor') return undefined
-    if (!cur || typeof cur !== 'object' || !(s in cur)) return undefined
+    if (!cur || typeof cur !== 'object' || !Object.hasOwn(cur, s)) return undefined
     cur = cur[s]
   }
   if (segs.some(redactKey)) return '[REDACTED]'
@@ -250,6 +255,10 @@ export function plain(value: Described): unknown {
   switch (value.t) {
     case 'string':
     case 'boolean':
+    case 'bigint':
+    case 'date':
+    case 'regexp':
+    case 'url':
       return value.v
     case 'number':
       return typeof value.v === 'number' ? value.v : Number(value.v)
@@ -258,9 +267,11 @@ export function plain(value: Described): unknown {
     case 'undefined':
       return undefined
     case 'array':
-      return (value.items as Described[]).map(plain)
+      return Array.isArray(value.items) ? (value.items as Described[]).map(plain) : []
     case 'object':
-      return Object.fromEntries((value.entries as Array<[string, Described]>).map(([key, item]) => [key, plain(item)]))
+      return Array.isArray(value.entries)
+        ? Object.fromEntries((value.entries as Array<[string, Described]>).map(([key, item]) => [key, plain(item)]))
+        : {}
     default:
       return undefined
   }
