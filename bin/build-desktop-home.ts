@@ -582,7 +582,7 @@ function packageLinuxApp(options: {
       writeFileSync(join(appDir, `${slug}.desktop`), desktopEntry)
       if (iconSrc && existsSync(iconSrc))
         copyFileSync(iconSrc, join(appDir, `${slug}.png`))
-      runCommand(['appimagetool', '--comp', 'xz', appDir, appImagePath], 'Creating AppImage', undefined, {
+      runCommand(['appimagetool', '--comp', 'zstd', appDir, appImagePath], 'Creating AppImage', undefined, {
         ARCH: 'x86_64',
         APPIMAGE_EXTRACT_AND_RUN: '1',
       })
@@ -774,6 +774,10 @@ async function packageWindowsApp(options: {
         }
         artifacts.push(normalized)
       }
+    }
+    for (const file of readdirSync(packagesDir)) {
+      if (file.endsWith('.wixpdb'))
+        rmSync(join(packagesDir, file), { force: true })
     }
     if (!existsSync(zipPath)) {
       runCommand(['tar', '-a', '-c', '-f', zipPath, ...filesToZip], 'Creating Windows portable ZIP', outDir)
