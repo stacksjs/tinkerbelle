@@ -11,14 +11,14 @@ export default {
   name: 'tinkerbelle',
   // The npm scope your packages publish under, e.g. 'your-org'. Set it before
   // `buddy libs:publish`; the @ prefix is added automatically.
-  owner: null,
+  owner: 'stacksjs',
   // `owner/name` on GitHub; fills in each package's repository, homepage and bugs links.
-  repository: '',
+  repository: 'stacksjs/tinkerbelle',
   license: 'MIT',
-  author: '',
+  author: 'Chris Breuer',
   contributors: [],
   defaultLanguage: 'en',
-  releaseable: true,
+  releaseable: false,
 
   /**
    * One `resources/` tree, any number of npm packages.
