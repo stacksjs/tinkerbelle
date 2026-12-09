@@ -140,7 +140,7 @@ export function dragWindowFrom(selector: string): void {
     if (!(target instanceof Element))
       return false
     // Anything that can be pressed is not a handle, or a click released a pixel off would move the window.
-    if (target.closest('button, a, input, select, textarea, [role="button"], [role="tab"]'))
+    if (target.closest('button, a, input, select, textarea, [role="button"], [role="tab"], .stx-settings-search'))
       return false
     return Boolean(target.closest(selector))
   }

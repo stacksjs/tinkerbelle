@@ -33,7 +33,7 @@ export function normalizeSqlFingerprint(sql: string): string {
     .replace(/'(?:''|[^'])*'/g, '?')
     .replace(/\b0x[0-9a-f]+\b/gi, '?')
     .replace(/\b\d+(?:\.\d+)?\b/g, '?')
-    .replace(/\bIN\s*\(\s*\?(?:\s*,\s*\?)+\s*\)/gi, 'IN (...)')
+    .replace(/\bIN\s*\(\s*\?(?:\s*,\s*\?)*\s*\)/gi, 'IN (...)')
     .trim()
 }
 
@@ -256,6 +256,13 @@ export interface ExportContext {
   readOnly?: boolean
 }
 
+function markdownFence(content: string, lang = ''): string {
+  const matches = content.match(/`{3,}/g)
+  const maxRun = matches ? Math.max(...matches.map(m => m.length)) : 2
+  const fence = '`'.repeat(maxRun + 1)
+  return `${fence}${lang}\n${content.trimEnd()}\n${fence}`
+}
+
 function extractRowsAndColumns(ctx: ExportContext): { columns: string[], rows: Record<string, unknown>[], tableName: string } | null {
   if (Array.isArray(ctx.rows) && ctx.rows.length > 0) {
     const columns = Array.isArray(ctx.columns) && ctx.columns.length > 0
@@ -264,6 +271,16 @@ function extractRowsAndColumns(ctx: ExportContext): { columns: string[], rows: R
     return { columns, rows: ctx.rows, tableName: ctx.tableName || 'records' }
   }
   if (ctx.value) {
+    const plainVal = tinkerValueToPlain(ctx.value)
+    if (Array.isArray(plainVal) && plainVal.length > 0 && plainVal.every(item => item && typeof item === 'object' && !Array.isArray(item))) {
+      const rows = plainVal as Record<string, unknown>[]
+      const columns = [...new Set(rows.flatMap(r => Object.keys(r)))]
+      let inferred = ctx.tableName || 'records'
+      if (!ctx.tableName && ctx.value.t === 'array' && ctx.value.items?.[0]?.t === 'model' && ctx.value.items[0].model)
+        inferred = `${String(ctx.value.items[0].model).toLowerCase()}s`
+      if (columns.length > 0)
+        return { columns, rows, tableName: inferred }
+    }
     const grid = gridOf(ctx.value)
     if (grid && grid.rows.length > 0) {
       const columns = grid.columns.map(c => c.key)
@@ -274,7 +291,6 @@ function extractRowsAndColumns(ctx: ExportContext): { columns: string[], rows: R
         inferred = `${String(ctx.value.model).toLowerCase()}s`
       return { columns, rows: grid.rows as Record<string, unknown>[], tableName: inferred }
     }
-    const plainVal = tinkerValueToPlain(ctx.value)
     if (plainVal && typeof plainVal === 'object' && !Array.isArray(plainVal)) {
       const rec = plainVal as Record<string, unknown>
       return { columns: Object.keys(rec), rows: [rec], tableName: ctx.tableName || 'records' }
@@ -327,13 +343,13 @@ export function exportResultAs(format: 'json' | 'markdown' | 'sql' | 'report', c
   if (meta.length)
     sections.push(meta.join(' · '))
   if (ctx.code)
-    sections.push(`## Code\n\`\`\`ts\n${ctx.code.trimEnd()}\n\`\`\``)
+    sections.push(`## Code\n${markdownFence(ctx.code, 'ts')}`)
   if (ctx.output)
-    sections.push(`## Stdout\n\`\`\`\n${ctx.output.trimEnd()}\n\`\`\``)
+    sections.push(`## Stdout\n${markdownFence(ctx.output)}`)
   if (ctx.failure)
-    sections.push(`## Error\n\`\`\`\n${ctx.failure.trimEnd()}\n\`\`\``)
+    sections.push(`## Error\n${markdownFence(ctx.failure)}`)
   else if (ctx.resultText)
-    sections.push(`## Result\n\`\`\`\n${ctx.resultText.trimEnd()}\n\`\`\``)
+    sections.push(`## Result\n${markdownFence(ctx.resultText)}`)
   if (ctx.queries && ctx.queries.length) {
     const analysis = analyzeQueries(ctx.queries)
     const header = `## SQL Summary (${analysis.totalCount} queries · ${analysis.totalDurationMs} ms${analysis.nPlusOneGroups ? ` · ${analysis.nPlusOneGroups} N+1 warning${analysis.nPlusOneGroups === 1 ? '' : 's'}` : ''})`

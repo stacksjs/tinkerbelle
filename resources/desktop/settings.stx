@@ -1,7 +1,7 @@
 <script client>
 import { componentApi } from '@stacksjs/components/component-api'
 import { CODE_FONTS, DEFAULT_PREFERENCES, editorStyle } from '../../app/TinkerBelle/preferences'
-import { announceChange, announcePreferences, onPreferences, openExternal, restartToFinishUpdate, shortcutKeys } from '../functions/desktop-bridge'
+import { announceChange, announcePreferences, dragWindowFrom, onPreferences, openExternal, restartToFinishUpdate, shortcutKeys } from '../functions/desktop-bridge'
 
 // The Settings window. It is a window of its own, opened by Cmd+, from the
 // editor: what is changed here is kept by the agent and told to the editor as
@@ -9,7 +9,11 @@ import { announceChange, announcePreferences, onPreferences, openExternal, resta
 
 const pane = state('general')
 const prefs = state({ ...DEFAULT_PREFERENCES })
-const note = state('')
+const stateVersion = state('')
+const trustedProjects = state([])
+const aiNote = state('')
+const mcpNote = state('')
+let prefDebounceTimer = null
 
 const systemDark = useMediaQuery('(prefers-color-scheme: dark)')
 const themeClass = derived(() => prefs().theme === 'dark' || (prefs().theme !== 'light' && systemDark()) ? 'dark' : 'light')
@@ -23,10 +27,9 @@ async function ensureCsrf() {
   const response = await fetch('/__tinkerbelle/state').catch(() => null)
   if (response && response.ok) {
     csrfToken = response.headers.get('x-tinkerbelle-csrf') || ''
-    if (!csrfToken) {
-      const body = await response.json().catch(() => ({}))
-      csrfToken = body.csrfToken || ''
-    }
+    const body = await response.json().catch(() => ({}))
+    if (!csrfToken) csrfToken = body.csrfToken || ''
+    if (body.version) stateVersion.set(body.version)
   }
   return csrfToken
 }
@@ -35,22 +38,55 @@ async function send(path, body, method) {
   const token = await ensureCsrf()
   const headers = { 'content-type': 'application/json', ...(token ? { 'x-tinkerbelle-csrf': token } : {}) }
   const response = await fetch(path, { method: method || 'POST', headers, body: body === undefined ? undefined : JSON.stringify(body) })
-  return { ok: response.ok, body: await response.json().catch(() => ({})) }
+  return { ok: response.ok, status: response.status, body: await response.json().catch(() => ({})) }
 }
 
 async function loadPreferences() {
-  const response = await fetch('/__tinkerbelle/preferences')
+  const response = await fetch('/__tinkerbelle/preferences').catch(() => null)
+  if (!response) return
   const headerToken = response.headers.get('x-tinkerbelle-csrf')
   if (headerToken) csrfToken = headerToken
   if (response.ok) prefs.set(await response.json())
 }
 
-async function setPref(name, value) {
-  prefs.set({ ...prefs(), [name]: value })
+async function loadTrustedProjects() {
+  const response = await fetch('/__tinkerbelle/trust').catch(() => null)
+  if (response && response.ok) {
+    const body = await response.json().catch(() => ({}))
+    trustedProjects.set(Array.isArray(body.trusted) ? body.trusted : [])
+  }
+}
+
+async function revokeTrustedProject(projectPath) {
+  const answer = await send('/__tinkerbelle/trust', { path: projectPath, trusted: false })
+  if (answer.ok && Array.isArray(answer.body.trustedProjects)) {
+    trustedProjects.set(answer.body.trustedProjects)
+    announceChange()
+  }
+}
+
+async function commitPref(name, value, previous) {
   const answer = await send('/__tinkerbelle/preferences', { [name]: value })
-  if (!answer.ok) return
+  if (!answer.ok) {
+    prefs.set(previous)
+    return
+  }
   prefs.set(answer.body)
   announcePreferences(answer.body)
+}
+
+async function setPref(name, value, debounceMs = 0) {
+  const previous = prefs()
+  prefs.set({ ...previous, [name]: value })
+  if (debounceMs > 0) {
+    if (prefDebounceTimer) clearTimeout(prefDebounceTimer)
+    prefDebounceTimer = setTimeout(() => {
+      prefDebounceTimer = null
+      void commitPref(name, value, previous)
+    }, debounceMs)
+    return
+  }
+  await commitPref(name, value, previous)
 }
 
 const STARTUP = [{ value: 'sandbox', label: 'The sandbox' }, { value: 'last', label: 'The last project' }, { value: 'nothing', label: 'Nothing' }]
@@ -87,23 +123,52 @@ async function loadAi() {
 
 // One AI setting changed. The key is sent only when one was typed, and is never read back.
 async function setAi(name, value) {
-  ai.set({ ...ai(), [name]: value })
+  aiNote.set('')
+  if (name === 'host') {
+    const trimmed = String(value || '').trim()
+    try {
+      const parsed = new URL(trimmed)
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:')
+        throw new Error('Ollama address must start with http:// or https://.')
+    }
+    catch {
+      aiNote.set('Enter a valid http:// or https:// Ollama address.')
+      return
+    }
+  }
+  const previous = ai()
+  ai.set({ ...previous, [name]: value })
   const { hasKey: _hasKey, ...settings } = ai()
   const answer = await send('/__tinkerbelle/ai', settings)
-  if (answer.ok) ai.set(answer.body)
-  announceChange()
+  if (answer.ok) {
+    ai.set(answer.body)
+    announceChange()
+  }
+  else {
+    ai.set(previous)
+    aiNote.set(answer.body.error || 'Could not update AI settings.')
+  }
 }
 
 async function saveKey() {
   const key = aiKey().trim()
   if (!key) return
   aiBusy.set(true)
+  aiNote.set('')
   try {
     const { hasKey: _hasKey, ...settings } = ai()
     const answer = await send('/__tinkerbelle/ai', { ...settings, key })
-    if (answer.ok) ai.set(answer.body)
-    aiKey.set('')
-    announceChange()
+    if (answer.ok) {
+      ai.set(answer.body)
+      aiKey.set('')
+      announceChange()
+    }
+    else {
+      aiNote.set(answer.body.error || 'Could not save the API key.')
+    }
+  }
+  catch (cause) {
+    aiNote.set(cause instanceof Error ? cause.message : 'Could not save the API key.')
   }
   finally {
     aiBusy.set(false)
@@ -111,23 +176,36 @@ async function saveKey() {
 }
 
 async function forgetKey() {
+  aiNote.set('')
   const answer = await send('/__tinkerbelle/ai', { key: null })
-  if (answer.ok) ai.set(answer.body)
-  announceChange()
+  if (answer.ok) {
+    ai.set(answer.body)
+    announceChange()
+  }
+  else {
+    aiNote.set(answer.body.error || 'Could not remove the API key.')
+  }
 }
 
 // ---------- AI tools (MCP) ----------
 const mcp = state({ enabled: false, address: '', token: '' })
 
 async function loadMcp() {
-  const response = await fetch('/__tinkerbelle/mcp-settings')
-  if (response.ok) mcp.set({ token: '', ...(await response.json()) })
+  const response = await fetch('/__tinkerbelle/mcp-settings').catch(() => null)
+  if (response && response.ok) mcp.set({ token: '', ...(await response.json()) })
 }
 
 async function setMcp(enabled) {
+  mcpNote.set('')
   const answer = await send('/__tinkerbelle/mcp-settings', { enabled })
-  if (answer.ok) mcp.set({ token: '', ...answer.body })
-  announceChange()
+  if (answer.ok) {
+    mcp.set({ token: '', ...answer.body })
+    announceChange()
+  }
+  else {
+    mcp.set({ ...mcp(), enabled: !enabled })
+    mcpNote.set(answer.body.error || 'Could not update MCP settings.')
+  }
 }
 
 const mcpConfig = derived(() => JSON.stringify({ mcpServers: { tinkerbelle: { type: 'http', url: mcp().address, headers: { Authorization: `Bearer ${mcp().token || 'the token shown when this was turned on'}` } } } }, null, 2))
@@ -169,8 +247,15 @@ const licenseSummary = derived(() => {
 const licensed = derived(() => Boolean(license().standing && license().standing.licensed))
 
 async function loadLicense() {
-  const response = await fetch('/__tinkerbelle/license')
-  if (response.ok) license.set(await response.json())
+  const response = await fetch('/__tinkerbelle/license?consume=1').catch(() => null)
+  if (response && response.ok) {
+    const body = await response.json()
+    license.set(body)
+    if (body.pendingActivationKey && !licenseKey().trim()) {
+      licenseKey.set(body.pendingActivationKey)
+      componentApi('settings')?.showPane?.('license')
+    }
+  }
 }
 
 async function activateLicense() {
@@ -200,10 +285,21 @@ async function activateLicense() {
 }
 
 async function releaseLicense() {
-  const answer = await send('/__tinkerbelle/license', undefined, 'DELETE')
-  if (answer.ok) license.set(answer.body)
-  licenseNote.set('This device no longer uses the license.')
-  announceChange()
+  licenseNote.set('')
+  try {
+    const answer = await send('/__tinkerbelle/license', undefined, 'DELETE')
+    if (answer.ok) {
+      license.set(answer.body)
+      licenseNote.set('This device no longer uses the license.')
+      announceChange()
+    }
+    else {
+      licenseNote.set(answer.body.error || 'Could not remove the license from this device.')
+    }
+  }
+  catch (cause) {
+    licenseNote.set(cause instanceof Error ? cause.message : 'Could not remove the license from this device.')
+  }
 }
 
 // ---------- Updates ----------
@@ -214,7 +310,7 @@ const updateReady = derived(() => update().state === 'available' && Boolean(upda
 const updateInstalled = derived(() => update().state === 'installed')
 const updateWork = state('Checking')
 const updateChecked = state('')
-const appVersion = derived(() => update().currentVersion || license().version || '')
+const appVersion = derived(() => update().currentVersion || license().version || stateVersion() || '')
 const updateStatus = derived(() => {
   const now = update()
   if (updateBusy()) return updateWork()
@@ -236,10 +332,13 @@ async function checkForUpdate() {
   updateBusy.set(true)
   updateNote.set('')
   try {
-    const response = await fetch('/__desktop/update', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ action: 'check' }) }).catch(() => null)
-    if (response && response.ok) {
-      update.set(await response.json())
+    const answer = await send('/__desktop/update', { action: 'check' }).catch(() => null)
+    if (answer && answer.ok) {
+      update.set(answer.body)
       updateChecked.set(new Date().toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }))
+    }
+    else {
+      updateNote.set((answer && answer.body && (answer.body.message || answer.body.error)) || 'Could not check for updates right now.')
     }
   }
   finally {
@@ -279,18 +378,21 @@ async function restartForUpdate() {
 
 // A link to a pane (`/settings#ai`) opens that pane: how the editor sends someone to one setting.
 onMount(() => {
+  dragWindowFrom('[data-window-drag]')
   const wanted = decodeURIComponent((globalThis.location.hash || '').slice(1))
-  if (wanted) componentApi('settings').showPane(wanted)
+  if (wanted) componentApi('settings')?.showPane?.(wanted)
 })
 
-useEventListener('focus', () => { void loadPreferences(); void loadUpdate(); void loadLicense() })
+useEventListener('focus', () => { void loadPreferences(); void loadUpdate(); void loadLicense(); void loadTrustedProjects() })
 useEventListener('hashchange', () => {
   const wanted = decodeURIComponent((globalThis.location.hash || '').slice(1))
-  if (wanted) componentApi('settings').showPane(wanted)
+  if (wanted) componentApi('settings')?.showPane?.(wanted)
 })
 onPreferences((changed) => { if (changed && typeof changed === 'object' && !changed.changed) prefs.set({ ...prefs(), ...changed }) })
 
+void ensureCsrf()
 void loadPreferences()
+void loadTrustedProjects()
 void loadAi()
 void loadMcp()
 void loadLicense()
@@ -375,6 +477,17 @@ void loadUpdate()
               <Switch variant="mac" :checked="prefs().openPaneOnRun" @change="setPref('openPaneOnRun', $event)" />
             </SettingsRow>
           </SettingsGroup>
+          <SettingsGroup header="Trusted Projects" footer="Projects allowed to run their own pinned Bun runtime, .tinkerbelle/driver, or deploy discovery.">
+            @if(trustedProjects().length === 0)
+              <SettingsRow label="No trusted projects yet" description="TinkerBelle asks before running project hooks on local folders." keywords="trust security driver hooks"></SettingsRow>
+            @else
+              @foreach(trustedProjects() as projectPath)
+                <SettingsRow :label="projectPath" keywords="trust security project" multiline>
+                  <Button appearance="mac" variant="danger" @click="revokeTrustedProject(projectPath)">Revoke</Button>
+                </SettingsRow>
+              @endforeach
+            @endif
+          </SettingsGroup>
         </SettingsPane>
 
         <SettingsPane id="editor" title="Editor">
@@ -384,7 +497,7 @@ void loadUpdate()
             </SettingsRow>
             <SettingsRow label="Size" setting="font-size" keywords="font text larger smaller zoom code size">
               <span class="tb-figure tb-quiet">{{ prefs().fontSize }} px</span>
-              <Slider :value="prefs().fontSize" min="10" max="22" step="1" label="Code size" minIcon="i-f7-textformat-size-smaller" maxIcon="i-f7-textformat-size-larger" @change="setPref('fontSize', Number($event))" />
+              <Slider :value="prefs().fontSize" min="10" max="22" step="1" label="Code size" minIcon="i-f7-textformat-size-smaller" maxIcon="i-f7-textformat-size-larger" @change="setPref('fontSize', Number($event), 150)" />
             </SettingsRow>
             <SettingsRow label="Line spacing" setting="line-height" keywords="line height leading compact relaxed">
               <SegmentedControl variant="mac" :value="prefs().lineHeight" label="Line spacing" :options="LINE_HEIGHT" @change="setPref('lineHeight', $event)" />
@@ -427,11 +540,16 @@ void loadUpdate()
             <SettingsRow label="Run the code" keywords="shortcut key keyboard"><span class="tb-keys"><kbd class="tb-key">{{ MOD }}</kbd><kbd class="tb-key">{{ ENTER }}</kbd></span></SettingsRow>
             <SettingsRow label="Run the selection" keywords="shortcut key keyboard"><span class="tb-keys"><kbd class="tb-key">{{ MOD }}</kbd><kbd class="tb-key">{{ SHIFT }}</kbd><kbd class="tb-key">{{ ENTER }}</kbd></span></SettingsRow>
             <SettingsRow label="Stop running code" keywords="shortcut key keyboard cancel abort stop"><span class="tb-keys"><kbd class="tb-key">{{ 'Esc' }}</kbd></span></SettingsRow>
+            <SettingsRow label="Toggle Dry Run (rollback)" keywords="shortcut key keyboard dry run sandbox rollback"><span class="tb-keys"><kbd class="tb-key">{{ MOD }}</kbd><kbd class="tb-key">{{ SHIFT }}</kbd><kbd class="tb-key">{{ 'D' }}</kbd></span></SettingsRow>
+            <SettingsRow label="Reset session variables" keywords="shortcut key keyboard reset clear"><span class="tb-keys"><kbd class="tb-key">{{ MOD }}</kbd><kbd class="tb-key">{{ SHIFT }}</kbd><kbd class="tb-key">{{ '⌫' }}</kbd></span></SettingsRow>
           </SettingsGroup>
           <SettingsGroup header="Window">
             <SettingsRow label="Commands, projects, snippets and history" keywords="shortcut key keyboard"><span class="tb-keys"><kbd class="tb-key">{{ MOD }}</kbd><kbd class="tb-key">{{ 'K' }}</kbd></span></SettingsRow>
             <SettingsRow label="Open a project" keywords="shortcut key keyboard"><span class="tb-keys"><kbd class="tb-key">{{ MOD }}</kbd><kbd class="tb-key">{{ 'O' }}</kbd></span></SettingsRow>
             <SettingsRow label="New buffer" keywords="shortcut key keyboard"><span class="tb-keys"><kbd class="tb-key">{{ MOD }}</kbd><kbd class="tb-key">{{ 'T' }}</kbd></span></SettingsRow>
+            <SettingsRow label="Close active buffer" keywords="shortcut key keyboard tab close"><span class="tb-keys"><kbd class="tb-key">{{ MOD }}</kbd><kbd class="tb-key">{{ 'W' }}</kbd></span></SettingsRow>
+            <SettingsRow label="Save current buffer as snippet" keywords="shortcut key keyboard save snippet"><span class="tb-keys"><kbd class="tb-key">{{ MOD }}</kbd><kbd class="tb-key">{{ 'S' }}</kbd></span></SettingsRow>
+            <SettingsRow label="Switch buffer (1-9)" keywords="shortcut key keyboard tab switch"><span class="tb-keys"><kbd class="tb-key">{{ MOD }}</kbd><kbd class="tb-key">{{ '1-9' }}</kbd></span></SettingsRow>
             <SettingsRow label="Show or hide the side pane" keywords="shortcut key keyboard"><span class="tb-keys"><kbd class="tb-key">{{ MOD }}</kbd><kbd class="tb-key">{{ 'J' }}</kbd></span></SettingsRow>
             <SettingsRow label="Settings" keywords="shortcut key keyboard"><span class="tb-keys"><kbd class="tb-key">{{ MOD }}</kbd><kbd class="tb-key">{{ ',' }}</kbd></span></SettingsRow>
           </SettingsGroup>
@@ -456,12 +574,15 @@ void loadUpdate()
               <Select variant="mac" :value="ai().provider" placeholder="" :options="PROVIDERS" :disabled="!ai().enabled" @change="setAi('provider', $event)" />
             </SettingsRow>
             <SettingsRow label="Model" description="Leave empty for the provider's fast model." setting="ai-model" :disabled="!ai().enabled">
-              <TextInput variant="mac" :value="ai().model" placeholder="Default" :disabled="!ai().enabled" @blur="setAi('model', $event.target.value)" />
+              <TextInput variant="mac" :value="ai().model" placeholder="Default" :disabled="!ai().enabled" @blur="setAi('model', $event.target.value)" @keydown.enter="setAi('model', $event.target.value)" />
             </SettingsRow>
             @if(ai().provider === 'ollama')
               <SettingsRow label="Ollama address" setting="ai-host" :disabled="!ai().enabled">
-                <TextInput variant="mac" :value="ai().host" placeholder="http://127.0.0.1:11434" :disabled="!ai().enabled" @blur="setAi('host', $event.target.value)" />
+                <TextInput variant="mac" :value="ai().host" placeholder="http://127.0.0.1:11434" :disabled="!ai().enabled" @blur="setAi('host', $event.target.value)" @keydown.enter="setAi('host', $event.target.value)" />
               </SettingsRow>
+            @endif
+            @if(aiNote())
+              <SettingsRow :label="aiNote()" multiline></SettingsRow>
             @endif
             <SettingsRow label="Suggest after a pause" :description="SUGGEST_HINT" setting="ai-automatic" keywords="ghost inline" :disabled="!ai().enabled">
               <Switch variant="mac" :checked="ai().automatic" :disabled="!ai().enabled" @change="setAi('automatic', $event)" />
@@ -490,6 +611,9 @@ void loadUpdate()
             <SettingsRow label="Let AI tools run code through TinkerBelle" setting="mcp" keywords="mcp claude cursor model context protocol">
               <Switch variant="mac" :checked="mcp().enabled" @change="setMcp($event)" />
             </SettingsRow>
+            @if(mcpNote())
+              <SettingsRow :label="mcpNote()" multiline></SettingsRow>
+            @endif
           </SettingsGroup>
           @if(mcp().enabled)
             <SettingsGroup header="Give this to the tool" :footer="mcp().token ? 'The token is shown once. Copy it now.' : 'The token was shown when this was turned on. Turn it off and on again for a new one.'">

@@ -10,13 +10,6 @@ Object.assign(globalThis, autoImports)
 
 // TypeScript declarations
 declare global {
-  const increment: typeof autoImports.increment
-  const decrement: typeof autoImports.decrement
-  const reset: typeof autoImports.reset
-  const count: typeof autoImports.count
-  const isDark: typeof autoImports.isDark
-  const preferredDark: typeof autoImports.preferredDark
-  const toggleDark: typeof autoImports.toggleDark
   const openSettingsWindow: typeof autoImports.openSettingsWindow
   const restartToFinishUpdate: typeof autoImports.restartToFinishUpdate
   const openExternal: typeof autoImports.openExternal
@@ -31,6 +24,13 @@ declare global {
   const fuzzyScore: typeof autoImports.fuzzyScore
   const fuzzyFilter: typeof autoImports.fuzzyFilter
   const trimHover: typeof autoImports.trimHover
+  const normalizeSqlFingerprint: typeof autoImports.normalizeSqlFingerprint
+  const analyzeQueries: typeof autoImports.analyzeQueries
+  const computeLineDiff: typeof autoImports.computeLineDiff
+  const tinkerValueToPlain: typeof autoImports.tinkerValueToPlain
+  const exportResultAs: typeof autoImports.exportResultAs
+  const extractTemplateVars: typeof autoImports.extractTemplateVars
+  const substituteTemplateVars: typeof autoImports.substituteTemplateVars
   const modelsIn: typeof autoImports.modelsIn
   const neighbourhood: typeof autoImports.neighbourhood
   const cellText: typeof autoImports.cellText
