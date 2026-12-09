@@ -59,6 +59,20 @@ export function saleOf(plan: Plan | undefined): { tier: 'standard' | 'lifetime',
   return { tier: plan.id, name: `${PRODUCT_NAME} ${plan.name}`, unitAmount: plan.priceCents }
 }
 
+function isSafeCheckoutUrl(raw: string): boolean {
+  try {
+    const parsed = new URL(raw)
+    if (parsed.protocol === 'https:')
+      return true
+    if (parsed.protocol === 'http:' && (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1'))
+      return true
+    return false
+  }
+  catch {
+    return false
+  }
+}
+
 export async function startCheckout(planId: unknown, deps?: CheckoutDeps): Promise<CheckoutOutcome> {
   const sale = saleOf(planById(planId))
   if (!sale)
@@ -85,7 +99,11 @@ export async function startCheckout(planId: unknown, deps?: CheckoutDeps): Promi
       reference,
       metadata: { product: 'tinkerbelle', tier: sale.tier },
     })
-    return session.url ? { kind: 'redirect', url: session.url } : { kind: 'unavailable', reason: 'The payment provider returned no page to send the buyer to.' }
+    if (!session.url)
+      return { kind: 'unavailable', reason: 'The payment provider returned no page to send the buyer to.' }
+    if (!isSafeCheckoutUrl(session.url))
+      return { kind: 'unavailable', reason: 'The payment provider returned an unsafe redirect URL.' }
+    return { kind: 'redirect', url: session.url }
   }
   catch (error) {
     return { kind: 'unavailable', reason: error instanceof Error ? error.message : String(error) }

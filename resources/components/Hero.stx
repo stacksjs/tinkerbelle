@@ -86,7 +86,7 @@ function runSnippet() {
           </div>
         </div>
       </div>
-      <figcaption class="mt-3 text-muted text-sm">Drawn from example data, not a screenshot. The app is still being built.</figcaption>
+      <figcaption class="mt-3 text-muted text-sm">Drawn from example data, matching the desktop app's result view.</figcaption>
     </figure>
   </div>
 </section>

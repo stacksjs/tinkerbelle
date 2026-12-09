@@ -11,7 +11,7 @@ export interface FaqItem {
 export const homeFaqs: FaqItem[] = [
   {
     q: 'Can I download TinkerBelle today?',
-    a: 'No. TinkerBelle is in development and there is no build to download. The first public release will be a 0.x beta for macOS, Windows and Linux, and the changelog is where it will be announced.',
+    a: 'Yes. The 0.x beta is available now for macOS, Windows and Linux on the download page.',
   },
   {
     q: 'What does it run my code against?',
@@ -27,14 +27,14 @@ export const homeFaqs: FaqItem[] = [
   },
   {
     q: 'Is it free?',
-    a: 'Local projects and the sandbox are free. Pro adds remote targets, AI and team sharing, for $39 with a year of updates or $149 for a lifetime license.',
+    a: 'Local projects and the sandbox are free. Pro adds remote targets, AI and the built-in MCP server, for $39 with a year of updates or $149 for a lifetime license. Every feature is open while TinkerBelle is in beta.',
   },
 ]
 
 export const pricingFaqs: FaqItem[] = [
   {
     q: 'Can I buy Pro now?',
-    a: 'Not yet. Checkout opens when there is a beta build to run. The prices on this page are the prices it will open with.',
+    a: 'Not yet. Every feature is open while TinkerBelle is in beta; checkout opens with the first stable release at the prices on this page.',
   },
   {
     q: 'What happens when my year of updates ends?',
@@ -60,15 +60,15 @@ export const pricingFaqs: FaqItem[] = [
 
 export const downloadFaqs: FaqItem[] = [
   {
-    q: 'When is the beta?',
-    a: 'There is no date. This page and the changelog will change the day a build exists.',
+    q: 'What is in the beta?',
+    a: 'Local projects, the sandbox, SSH, buddy deploy, Docker, Kubernetes, typed result views, the SQL panel, log tailing, AI assistance and the built-in MCP server.',
   },
   {
-    q: 'Which platforms will the first beta support?',
-    a: 'macOS, Windows and Linux, together.',
+    q: 'Which platforms are supported?',
+    a: 'macOS (Apple silicon .dmg and .zip), Windows (64-bit .msi and .zip) and Linux (x86-64 AppImage, .deb, .rpm and .tar.gz).',
   },
   {
-    q: 'What will I need?',
+    q: 'What do I need?',
     a: 'A Stacks app to point it at, or the built-in sandbox if you just want to try it.',
   },
 ]

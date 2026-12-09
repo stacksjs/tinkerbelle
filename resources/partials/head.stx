@@ -13,14 +13,17 @@ const headTitle = typeof pageTitle !== 'undefined' && pageTitle ? pageTitle : si
 const headDescription = typeof pageDescription !== 'undefined' && pageDescription ? pageDescription : site.description
 const headPath = typeof canonicalPath !== 'undefined' && canonicalPath ? canonicalPath : '/'
 const headUrl = `${site.url}${headPath}`
-const headRobots = typeof noindex !== 'undefined' && noindex ? 'noindex' : 'index, follow'
+const isNoindex = typeof noindex !== 'undefined' && Boolean(noindex)
+const headRobots = isNoindex ? 'noindex' : 'index, follow'
 </script>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{{ headTitle }}</title>
 <meta name="description" content="{{ headDescription }}">
 <meta name="robots" content="{{ headRobots }}">
+@if(!isNoindex)
 <link rel="canonical" href="{{ headUrl }}">
+@endif
 <link rel="icon" href="/favicon.svg" type="image/svg+xml">
 <link rel="apple-touch-icon" href="/apple-touch-icon.png">
 <meta name="color-scheme" content="light dark">

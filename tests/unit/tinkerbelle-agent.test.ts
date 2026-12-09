@@ -111,6 +111,7 @@ describe('the agent', () => {
       'list_connections',
       'evaluate',
       'list_models',
+      'get_panels',
       'list_routes',
       'get_schema',
       'get_config',
@@ -122,6 +123,7 @@ describe('the agent', () => {
       'complete',
       'reset_session',
       'cancel_evaluation',
+      'get_history',
       'get_snippets',
       'add_snippet',
     ])

@@ -6,15 +6,25 @@ import { release, released } from '~/resources/data/site'
 
 const canonicalPath = '/download'
 const pageTitle = 'Download - TinkerBelle'
-const pageDescription = 'TinkerBelle is in development. There is no download yet; the first beta will be for macOS, Windows and Linux.'
+const pageDescription = released
+  ? `Download the TinkerBelle ${release.version} beta for macOS, Windows and Linux. Free for local projects and the sandbox.`
+  : 'TinkerBelle is in development. There is no download yet; the first beta will be for macOS, Windows and Linux.'
 
-const platforms = release.platforms.map(platform => ({ ...platform, ready: platform.url !== '' }))
+const platforms = release.platforms.map(platform => ({
+  ...platform,
+  ready: platform.url !== '',
+  alternates: platform.alternates?.map((alternate, index, list) => ({
+    ...alternate,
+    sep: index < list.length - 1,
+  })),
+}))
 const isReleased = released
+const releaseVersion = release.version
 </script>
 <section class="mx-auto pb-10 pt-12 px-4 md:pt-20 md:px-8 max-w-6xl">
   @if(isReleased)
     <h1 class="max-w-[16ch] font-semibold leading-[1.05] text-4xl text-ink tracking-tighter md:text-5xl rise" style="--i: 0">Download the TinkerBelle beta.</h1>
-    <p class="mt-5 max-w-[58ch] leading-relaxed text-lg text-muted rise" style="--i: 1">A 0.x beta. Free for local projects and the sandbox.</p>
+    <p class="mt-5 max-w-[58ch] leading-relaxed text-lg text-muted rise" style="--i: 1">Version {{ releaseVersion }} beta for macOS, Windows and Linux. Free for local projects and the sandbox.</p>
   @else
     <h1 class="max-w-[16ch] font-semibold leading-[1.05] text-4xl text-ink tracking-tighter md:text-5xl rise" style="--i: 0">There is nothing to download yet.</h1>
     <p class="mt-5 max-w-[58ch] leading-relaxed text-lg text-muted rise" style="--i: 1">TinkerBelle is in development. The first public build will be a 0.x beta for all three platforms, and this page will carry it.</p>
@@ -24,7 +34,7 @@ const isReleased = released
   </div>
 </section>
 
-<section class="mx-auto px-4 md:px-8 max-w-6xl" aria-label="Platforms">
+<section id="platforms" class="mx-auto px-4 md:px-8 max-w-6xl" aria-label="Platforms">
   <ul class="grid overflow-hidden gap-px grid-cols-1 md:grid-cols-3 bg-line border border-line rounded-xl reveal">
     @foreach(platforms as platform)
       <li class="flex flex-col p-6 md:p-8 bg-surface">
@@ -38,7 +48,7 @@ const isReleased = released
           @if(platform.alternates)
             <p class="mt-2 text-muted text-sm">Also as
               @foreach(platform.alternates as alternate)
-                <a href="{{ alternate.url }}" class="link">{{ alternate.label }}</a>
+                <a href="{{ alternate.url }}" class="link">{{ alternate.label }}</a>@if(alternate.sep), @endif
               @endforeach
             </p>
           @endif

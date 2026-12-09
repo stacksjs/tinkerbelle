@@ -34,8 +34,17 @@ export interface ChangelogEntry {
 
 const directory = join(process.cwd(), 'content', 'changelog')
 
+function sanitizeChangelogHtml(html: string): string {
+  return html
+    .replace(/<(script|iframe|object|embed|style)\b[\s\S]*?<\/\1>/gi, '')
+    .replace(/<(script|iframe|object|embed|link|meta)\b[^>]*\/?>/gi, '')
+    .replace(/\son[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '')
+    .replace(/(href|src)\s*=\s*(["'])\s*(?:javascript|vbscript|data):[^"']*\2/gi, '$1=$2#$2')
+}
+
 function parse(slug: string, source: string): ChangelogEntry {
-  const match = source.match(/^---\n([\s\S]*?)\n---\n?([\s\S]*)$/)
+  const normalized = source.replace(/\r\n?/g, '\n')
+  const match = normalized.match(/^---\n([\s\S]*?)\n---\n?([\s\S]*)$/)
   if (!match)
     throw new Error(`content/changelog/${slug}.md has no front matter block`)
 
@@ -61,7 +70,7 @@ function parse(slug: string, source: string): ChangelogEntry {
     dateLabel: new Intl.DateTimeFormat('en-US', { dateStyle: 'long', timeZone: 'UTC' }).format(day),
     version: meta.version ?? '',
     status: meta.status ?? '',
-    html: Bun.markdown.html(match[2]!),
+    html: sanitizeChangelogHtml(Bun.markdown.html(match[2]!)),
   }
 }
 

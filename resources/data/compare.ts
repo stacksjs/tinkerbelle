@@ -7,8 +7,8 @@
  * ahead instead of leaving the reader to work it out.
  */
 
-export const checked = '2026-11-11'
-export const checkedLabel = 'November 11, 2026'
+export const checked = '2026-12-09'
+export const checkedLabel = 'December 9, 2026'
 
 export type Edge = 'tinkerbelle' | 'tinkerwell' | 'even' | 'different'
 
@@ -40,21 +40,21 @@ export const groups: CompareGroup[] = [
       },
       {
         topic: 'Availability',
-        tinkerbelle: 'Early beta for macOS, Windows and Linux.',
+        tinkerbelle: '0.x public beta for macOS, Windows and Linux.',
         tinkerwell: 'Shipping today, at version 5.',
         edge: 'tinkerwell',
         source: `${T}/whats-new-in-tinkerwell-5`,
       },
       {
         topic: 'Platforms',
-        tinkerbelle: 'macOS, Windows and Linux, all three planned for the first public beta.',
+        tinkerbelle: 'macOS, Windows and Linux.',
         tinkerwell: 'macOS, Windows and Linux.',
-        edge: 'tinkerwell',
+        edge: 'even',
         source: `${T}/`,
       },
       {
         topic: 'Remote targets',
-        tinkerbelle: 'SSH, servers deployed with buddy deploy, Docker and Kubernetes. Coming with Pro.',
+        tinkerbelle: 'SSH, servers deployed with buddy deploy, Docker and Kubernetes (Pro; open in beta).',
         tinkerwell: 'Documents SSH, Docker, Kubernetes, Laravel Vapor, Laravel Cloud and Laravel Forge.',
         edge: 'tinkerwell',
         source: `${T}/docs/5/setup-guides/ssh`,
@@ -85,30 +85,30 @@ export const groups: CompareGroup[] = [
     rows: [
       {
         topic: 'AI',
-        tinkerbelle: 'Bring your own API key. Coming with Pro.',
+        tinkerbelle: 'Bring your own API key (Anthropic, OpenAI, or local Ollama).',
         tinkerwell: 'Bring your own API key.',
         edge: 'even',
         source: `${T}/docs/5/advanced-usage/ai-assistant`,
       },
       {
         topic: 'Logs',
-        tinkerbelle: 'Tails the log as lines are written. Coming.',
+        tinkerbelle: 'Streams app and runtime logs live over local files, SSH, Docker and Kubernetes.',
         tinkerwell: 'A log viewer that refreshes by polling at an interval you choose.',
         edge: 'different',
         source: `${T}/docs/5/advanced-usage/log-viewer`,
       },
       {
         topic: 'SQL view',
-        tinkerbelle: 'A SQL panel for the queries a snippet ran, in any Stacks app. Coming.',
+        tinkerbelle: 'Captures every query a snippet ran, plus a direct SQL console with read-only and rollback guards.',
         tinkerwell: 'A SQL view for Laravel and WordPress projects only.',
         edge: 'different',
         source: `${T}/docs/5/basic-usage/detail-dive`,
       },
       {
         topic: 'MCP server',
-        tinkerbelle: 'None.',
+        tinkerbelle: 'Built-in Streamable HTTP MCP server with token auth, production confirmation and Docker/SSH/Kubernetes support.',
         tinkerwell: 'Yes. Its local tool does not use a project\'s Docker settings.',
-        edge: 'tinkerwell',
+        edge: 'even',
         source: `${T}/docs/5/advanced-usage/mcp-server`,
       },
       {
@@ -132,8 +132,8 @@ export const groups: CompareGroup[] = [
 /** Where Tinkerwell is the better choice, said plainly. */
 export const tinkerwellAhead = [
   {
-    title: 'It exists today',
-    body: 'Tinkerwell is at version 5 and you can buy and run it now. TinkerBelle is in development and has no download.',
+    title: 'Maturity',
+    body: 'Tinkerwell is at version 5 with years of polish behind it. TinkerBelle is in its 0.x public beta.',
   },
   {
     title: 'The PHP ecosystem',

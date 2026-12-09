@@ -51,6 +51,8 @@ describe('checkout', () => {
     const failing = deps({ checkout: async () => { throw new Error('provider down') } })
     expect(await startCheckout('standard', failing.value)).toEqual({ kind: 'unavailable', reason: 'provider down' })
     expect(await startCheckout('standard', deps({ origin: '' }).value)).toMatchObject({ kind: 'unavailable' })
+    const unsafe = deps({ checkout: async () => ({ url: 'javascript:alert(1)' }) })
+    expect(await startCheckout('standard', unsafe.value)).toMatchObject({ kind: 'unavailable' })
   })
 
   test('the site origin is read with or without a scheme', () => {

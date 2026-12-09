@@ -36,7 +36,6 @@ const failed = outcome.kind === 'unavailable'
 </script>
 <section class="flex flex-col justify-center mx-auto px-4 py-24 md:px-8 md:py-32 max-w-3xl">
   @if(payUrl)
-    <meta http-equiv="refresh" content="0; url={{ payUrl }}">
     <h1 class="font-semibold text-4xl text-ink tracking-tight">Taking you to the payment page.</h1>
     <p class="mt-4 text-lg text-muted">If nothing happens, <a href="{{ payUrl }}" class="text-accent-ink underline">continue to payment</a>.</p>
   @elseif(closed)

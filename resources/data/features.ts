@@ -1,7 +1,5 @@
 /**
  * What TinkerBelle does, as one list read by the home page and the features page.
- * Everything here is being built for the 0.x beta and none of it can be
- * downloaded yet; the pages say so once, at the top, instead of on every row.
  * `pro` marks what a Pro license unlocks.
  */
 
@@ -82,5 +80,5 @@ export const more: Feature[] = [
   { title: 'History', body: 'Every run, ready to open again.', icon: 'i-hugeicons-clock-01' },
   { title: 'Themes', body: 'Change how the editor looks.', icon: 'i-hugeicons-paint-board' },
   { title: 'Drivers', body: 'Tell TinkerBelle how to boot a project.', icon: 'i-hugeicons-plug-01' },
-  { title: 'Team sharing', body: 'Share your work with the people you work with.', icon: 'i-hugeicons-user-group', pro: true },
+  { title: 'MCP server', body: 'Let Claude Code, Cursor or any MCP client evaluate snippets and inspect your booted app.', icon: 'i-hugeicons-plug-01', pro: true },
 ]

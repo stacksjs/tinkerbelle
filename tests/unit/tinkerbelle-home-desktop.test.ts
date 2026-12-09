@@ -1,6 +1,6 @@
 import { Buffer } from 'node:buffer'
 import { describe, expect, test } from 'bun:test'
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { gzipSync } from 'node:zlib'
@@ -8,10 +8,13 @@ import { deduplicateHtmlStyles, optimizeDesktopViews } from '../../app/Desktop/b
 import { createCompressedViewsHandler } from '../../app/Desktop/embedded-views'
 import { startAgent } from '../../app/TinkerBelle/agent'
 import { VERSION } from '../../app/TinkerBelle/build'
+import { tokenMatches } from '../../app/TinkerBelle/mcp'
+import { DEFAULT_PREFERENCES, mergePreferences } from '../../app/TinkerBelle/preferences'
+import { assertReadOnlySql, lookupConfigPath, redactConfigValue, redactUrlCredentials } from '../../app/TinkerBelle/protocol'
 import { Store } from '../../app/TinkerBelle/store'
 import { isBunRuntimeExecutable, resolveBunExecutable, summarize } from '../../app/TinkerBelle/targets'
 import { crc32, patchPeSubsystemGui, writeStandaloneHomeApp } from '../../bin/build-desktop-home'
-import { normalizeSqlFingerprint } from '../../resources/functions/power-tools'
+import { exportResultAs, normalizeSqlFingerprint } from '../../resources/functions/power-tools'
 import { viewRows } from '../../resources/functions/tinker-table'
 
 function memorySecrets() {
@@ -183,9 +186,108 @@ describe('TinkerBelle core improvements', () => {
         headers: csrfHeaders,
       })
       expect(missingHist.status).toBe(404)
+
+      // Wave 2 security: SSH spread bypass on /__tinkerbelle/discover must be rejected
+      const discoverInjection = await fetch(`${origin}/__tinkerbelle/discover`, {
+        method: 'POST',
+        headers: csrfHeaders,
+        body: JSON.stringify({ target: 'containers', ssh: { kind: 'sandbox', host: '-oProxyCommand=id' } }),
+      })
+      expect(discoverInjection.status).toBe(422)
+
+      // Wave 2 security: /__tinkerbelle/boxes requires project trust before spawning buddy
+      writeFileSync(join(dir, 'package.json'), JSON.stringify({ name: 'untrusted-demo' }))
+      const connectLocal = await fetch(`${origin}/__tinkerbelle/connect`, {
+        method: 'POST',
+        headers: csrfHeaders,
+        body: JSON.stringify({ kind: 'local', path: dir }),
+      })
+      expect(connectLocal.status).toBe(200)
+      const untrustedBoxes = await fetch(`${origin}/__tinkerbelle/boxes`, {
+        method: 'POST',
+        headers: csrfHeaders,
+        body: JSON.stringify({ environment: 'production' }),
+      })
+      expect(untrustedBoxes.status).toBe(403)
+      expect((await untrustedBoxes.json() as { needsTrust?: boolean }).needsTrust).toBe(true)
+
+      // Wave 2 security: empty/zero history & snippet deletes return 400
+      const zeroHist = await fetch(`${origin}/__tinkerbelle/history?id=0`, {
+        method: 'DELETE',
+        headers: csrfHeaders,
+      })
+      expect(zeroHist.status).toBe(400)
     }
     finally {
       await agent.stop()
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  test('Wave 2 protocol & SQL read-only hardening blocks PRAGMA mutations, MySQL executable comments, and row locks', () => {
+    expect(() => assertReadOnlySql('PRAGMA main.query_only(0)')).toThrow()
+    expect(() => assertReadOnlySql('PRAGMA foreign_keys(0)')).toThrow()
+    expect(() => assertReadOnlySql('SELECT 1 /*!50000 INTO OUTFILE \'/tmp/x\' */')).toThrow()
+    expect(() => assertReadOnlySql('SELECT * FROM users FOR UPDATE')).toThrow()
+    expect(() => assertReadOnlySql('SELECT * FROM users LOCK IN SHARE MODE')).toThrow()
+    expect(() => assertReadOnlySql('PRAGMA table_info(\'users\')')).not.toThrow()
+    expect(() => assertReadOnlySql('SELECT $$a;b$$ AS s')).not.toThrow()
+  })
+
+  test('Wave 2 redaction and config lookup prevent prototype traversal and password-only URL leaks', () => {
+    expect(redactUrlCredentials('redis://:topsecret@127.0.0.1:6379/0')).toBe('redis://:[REDACTED]@127.0.0.1:6379/0')
+    expect(redactUrlCredentials('Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig')).toBe('Bearer [REDACTED]')
+    expect(redactUrlCredentials('https://api.example.com/v1?api_key=sk_live_123&ok=1')).toContain('api_key=[REDACTED]')
+    expect(redactConfigValue(new Uint8Array([1, 2, 3]))).toBe('[Bytes(3)]')
+    expect(redactConfigValue(new Map([['password', 'secret'], ['host', 'db']]))).toEqual({ password: '[REDACTED]', host: 'db' })
+    expect(lookupConfigPath({ app: { name: 'demo' } }, 'toString')).toMatchObject({ found: false, value: undefined })
+    expect(lookupConfigPath({ app: { name: 'demo' } }, 'app.constructor')).toMatchObject({ found: false, value: undefined })
+    expect(lookupConfigPath({ app: { name: 'demo' } }, 'app.name')).toMatchObject({ found: true, value: 'demo' })
+  })
+
+  test('Wave 2 preferences, tokenMatches, power-tools, and view asset pruning', () => {
+    const keepFont = mergePreferences({ ...DEFAULT_PREFERENCES, fontSize: 15 }, { fontSize: null as unknown as number })
+    expect(keepFont.fontSize).toBe(15)
+    expect(mergePreferences({ ...DEFAULT_PREFERENCES, fontSize: 15 }, { fontSize: '' as unknown as number }).fontSize).toBe(15)
+
+    expect(tokenMatches('Bearer secret-token', 'secret-token')).toBe(true)
+    expect(tokenMatches('secret-token', 'secret-token')).toBe(false)
+    expect(tokenMatches('Bearer ', '')).toBe(false)
+
+    expect(normalizeSqlFingerprint('SELECT * FROM t WHERE id IN (1)')).toBe(
+      normalizeSqlFingerprint('SELECT * FROM t WHERE id IN (1, 2, 3)'),
+    )
+
+    const nestedSql = exportResultAs('sql', {
+      value: { t: 'array', length: 1, items: [{ t: 'object', entries: [['id', { t: 'number', v: '1' }], ['meta', { t: 'object', entries: [['a', { t: 'number', v: '2' }]] }]] }] },
+      table: null,
+      code: '',
+      queries: [],
+      output: '',
+      model: 'items',
+    })
+    expect(nestedSql).toContain('{"a":"2"}')
+
+    const fencedReport = exportResultAs('report', {
+      value: null,
+      table: null,
+      code: 'const x = "```"',
+      queries: [],
+      output: '```js\nalert(1)\n```',
+    })
+    expect(fencedReport).toContain('````')
+
+    const dir = mkdtempSync(join(tmpdir(), 'tb-views-prune-'))
+    try {
+      mkdirSync(join(dir, 'assets', 'images'), { recursive: true })
+      writeFileSync(join(dir, 'index.html'), '<html><body><img src="/assets/images/used.png"></body></html>')
+      writeFileSync(join(dir, 'assets', 'images', 'used.png'), 'used-bytes')
+      writeFileSync(join(dir, 'assets', 'images', 'unused.png'), 'unused-bytes-12345')
+      const res = optimizeDesktopViews(dir)
+      expect(res.removedFiles).toContain('assets/images/unused.png')
+      expect(res.removedFiles).not.toContain('assets/images/used.png')
+    }
+    finally {
       rmSync(dir, { recursive: true, force: true })
     }
   })

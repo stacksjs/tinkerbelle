@@ -50,7 +50,7 @@ const facts = [
   <div class="flex flex-col gap-6 md:flex-row md:items-center md:justify-between p-6 md:p-10 bg-tint rounded-xl reveal">
     <div>
       <h2 class="font-semibold text-2xl text-ink tracking-tight">Free for local work. Pro from {{ standardPrice }}.</h2>
-      <p class="mt-2 max-w-[56ch] leading-relaxed text-muted">Pro is {{ standardPrice }} with a year of updates, or {{ lifetimePrice }} for a lifetime license. Nothing is on sale until there is a beta to run.</p>
+      <p class="mt-2 max-w-[56ch] leading-relaxed text-muted">Pro is {{ standardPrice }} with a year of updates, or {{ lifetimePrice }} for a lifetime license. Every feature is open while TinkerBelle is in beta.</p>
     </div>
     <a href="/pricing" class="shrink-0 btn btn-ghost">
       See pricing
@@ -63,7 +63,7 @@ const facts = [
 
 <section class="mx-auto px-4 md:px-8 max-w-6xl">
   <div class="py-14 md:py-20 border-line border-t reveal">
-    <h2 class="max-w-[18ch] font-semibold leading-tight text-3xl text-ink tracking-tight md:text-4xl">Not ready yet. The changelog will say when.</h2>
+    <h2 class="max-w-[18ch] font-semibold leading-tight text-3xl text-ink tracking-tight md:text-4xl">Try the beta against your app.</h2>
     <div class="flex flex-wrap gap-3 items-center mt-8">
       <DownloadButton />
       <a href="/changelog" class="btn btn-ghost">Read the changelog</a>

@@ -25,6 +25,9 @@ onMount(() => {
   const agent = navigator.userAgent
   if (/Android|iPhone|iPad|iPod/i.test(agent))
     return
+  // iPadOS reports a Macintosh user agent with multi-touch support.
+  if (/Macintosh/i.test(agent) && navigator.maxTouchPoints > 1)
+    return
   if (/Windows/i.test(agent))
     os.set('windows')
   else if (/Macintosh|Mac OS X/i.test(agent))
@@ -35,9 +38,9 @@ onMount(() => {
 </script>
 @if(released)
   <span class="inline-flex download-button">
-    <a href="/download" class="btn btn-primary" :hidden="os() !== ''">
+    <a href="{{ asStatus ? '#platforms' : '/download' }}" class="btn btn-primary" :hidden="os() !== ''">
       <span class="size-5 i-hugeicons-download-04" aria-hidden="true"></span>
-      Download the beta
+      {{ asStatus ? 'Choose your platform' : 'Download the beta' }}
     </a>
     <a href="{{ mac.url || '/download' }}" class="btn btn-primary" :hidden="os() !== 'macos'" hidden>
       <span class="size-5 i-hugeicons-apple" aria-hidden="true"></span>

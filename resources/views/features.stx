@@ -5,11 +5,11 @@ import { editor, more } from '~/resources/data/features'
 
 const canonicalPath = '/features'
 const pageTitle = 'Features - TinkerBelle'
-const pageDescription = 'What TinkerBelle does: typed result cards, table mode, a SQL panel, relation graphs, HTML preview, remote targets, language-server completion and more. In development.'
+const pageDescription = 'What TinkerBelle does: typed result cards, table mode, a SQL panel, relation graphs, HTML preview, remote targets, language-server completion, MCP server and more.'
 </script>
 <section class="mx-auto pb-6 pt-12 px-4 md:pt-20 md:px-8 max-w-6xl">
-  <h1 class="max-w-[18ch] font-semibold leading-[1.05] text-4xl text-ink tracking-tighter md:text-5xl rise" style="--i: 0">Everything TinkerBelle is being built to do.</h1>
-  <p class="mt-5 max-w-[60ch] leading-relaxed text-lg text-muted rise" style="--i: 1">This page describes the 0.x beta in progress. None of it can be downloaded yet, and the <a href="/changelog" class="link">changelog</a> says what exists today.</p>
+  <h1 class="max-w-[18ch] font-semibold leading-[1.05] text-4xl text-ink tracking-tighter md:text-5xl rise" style="--i: 0">Everything TinkerBelle does in the 0.x beta.</h1>
+  <p class="mt-5 max-w-[60ch] leading-relaxed text-lg text-muted rise" style="--i: 1">Available now for macOS, Windows and Linux. The <a href="/changelog" class="link">changelog</a> records what each beta build adds.</p>
 </section>
 
 <section class="mx-auto px-4 py-12 md:px-8 md:py-16 max-w-6xl">

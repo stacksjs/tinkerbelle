@@ -56,9 +56,9 @@ export const release = {
   /** A 0.x version string once a build exists. */
   version: project.version,
   platforms: [
-    { id: 'macos', name: 'macOS', icon: 'i-hugeicons-apple', url: '/api/download/macos', note: 'Apple silicon. Signed and notarized.' },
-    { id: 'windows', name: 'Windows', icon: 'i-hugeicons-windows-new', url: '/api/download/windows', note: '64-bit installer. Not code signed yet, so Windows will ask before running it. New and lightly tested.' },
-    { id: 'linux', name: 'Linux', icon: 'i-hugeicons-computer-terminal-02', url: '/api/download/linux', note: 'x86-64 AppImage, which updates itself. New and lightly tested.', alternates: [{ label: '.deb', url: '/api/download/linux?format=deb' }, { label: '.rpm', url: '/api/download/linux?format=rpm' }] },
+    { id: 'macos', name: 'macOS', icon: 'i-hugeicons-apple', url: '/api/download/macos', note: 'Apple silicon (arm64) disk image.', alternates: [{ label: '.zip', url: '/api/download/macos?format=zip' }] },
+    { id: 'windows', name: 'Windows', icon: 'i-hugeicons-windows-new', url: '/api/download/windows', note: '64-bit MSI installer. Not code signed yet, so Windows SmartScreen may ask before running it.', alternates: [{ label: '.zip', url: '/api/download/windows?format=zip' }] },
+    { id: 'linux', name: 'Linux', icon: 'i-hugeicons-computer-terminal-02', url: '/api/download/linux', note: 'x86-64 AppImage.', alternates: [{ label: '.deb', url: '/api/download/linux?format=deb' }, { label: '.rpm', url: '/api/download/linux?format=rpm' }, { label: '.tar.gz', url: '/api/download/linux?format=tar.gz' }] },
   ] as Platform[],
 }
 

@@ -1,8 +1,10 @@
 import { afterEach, describe, expect, test } from 'bun:test'
+import { Buffer } from 'node:buffer'
 import process from 'node:process'
+import { gunzipSync } from 'node:zlib'
 import { runnerInputs, STDIN_LOADER } from '../../app/TinkerBelle/remote'
 import { Runner } from '../../app/TinkerBelle/runner'
-import { RUNNER_BUNDLE, RUNNER_INPUTS } from '../../app/TinkerBelle/runner-bundle'
+import { RUNNER_BUNDLE_GZ_BASE64, RUNNER_INPUTS } from '../../app/TinkerBelle/runner-bundle'
 import { commandFor } from '../../app/TinkerBelle/targets'
 
 let runner: Runner | undefined
@@ -15,7 +17,8 @@ describe('the runner the built app carries', () => {
   test('was built from the entry and session engine that are installed now', async () => {
     // Fails after a tinker upgrade until `bun app/TinkerBelle/build-runner.ts` is run.
     expect(RUNNER_INPUTS).toBe(await runnerInputs())
-    expect(RUNNER_BUNDLE).toContain('__tinkerbelleServe')
+    const decompressed = gunzipSync(Buffer.from(RUNNER_BUNDLE_GZ_BASE64, 'base64')).toString('utf8')
+    expect(decompressed).toContain('__tinkerbelleServe')
   })
 
   test('the sandbox starts from the loader alone, with no source file in its command', async () => {

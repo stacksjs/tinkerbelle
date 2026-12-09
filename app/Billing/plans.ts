@@ -43,7 +43,7 @@ export const CHECKOUT_OPEN = false
 export const PRO_UNLOCKS = [
   'Remote targets: SSH, servers deployed with buddy deploy, Docker and Kubernetes',
   'AI with your own API key',
-  'Team sharing',
+  'MCP server for AI tools',
 ]
 
 export const PLANS: Plan[] = [
@@ -89,9 +89,11 @@ export const PLANS: Plan[] = [
       'Everything in Free',
       ...PRO_UNLOCKS,
       'Every future update',
+      'Activates on 2 devices',
     ],
     terms: 'One payment. It never renews.',
     pro: true,
+    maxDevices: 2,
   },
 ]
 
