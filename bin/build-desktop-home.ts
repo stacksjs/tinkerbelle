@@ -62,29 +62,30 @@ export interface HomeAppAsset {
   readonly sha256: string
 }
 
-export const HOME_APP_TAG = 'home-app-v0.3.5'
+export const HOME_APP_TAG = 'home-app-v0.3.6'
 export const CRAFT_VERSION = '0.0.588'
 
 export const HOME_APP_ASSETS: Record<HomeAppTarget, HomeAppAsset> = {
   'darwin-arm64': {
     filename: 'home-app-darwin-arm64',
     url: `https://github.com/home-lang/home/releases/download/${HOME_APP_TAG}/home-app-darwin-arm64`,
-    sha256: '0e6888fa616d64a6b813677a0969128c3551e83753e63bb02c94bbb004ee0cf0',
+    sha256: '3f564bf95af7590f72f88eb4e8c87979ed8697f8c2718fbd68a21214b3031dd6',
   },
   'linux-x64': {
     filename: 'home-app-linux-x64',
     url: `https://github.com/home-lang/home/releases/download/${HOME_APP_TAG}/home-app-linux-x64`,
-    sha256: 'e906aa89df8de1f6241551771a215442679fec1e9ad181ff8445d4fd49e3ad8b',
+    sha256: 'b77a6358b9ec5e3d67f06d222f94c52e2efa38d26f63bd8bc670bb60f0c7e379',
   },
   'windows-x64': {
     filename: 'home-app-windows-x64.exe',
     url: `https://github.com/home-lang/home/releases/download/${HOME_APP_TAG}/home-app-windows-x64.exe`,
-    sha256: 'aeebf122509617157300debfc7356fe03af1a0cb33d32d34ac34772181f62b3d',
+    sha256: '75542ca2a4fe606d292fff115df10a5fb57ec71015350e37d7b70a5de8d236fc',
   },
 }
 
 const HOME_APP_TRAILER_MAGIC = Buffer.from('HOMEAPP1', 'ascii')
 const HOME_APP_TRAILER_MAGIC_GZ = Buffer.from('HOMEAPP2', 'ascii')
+const HOME_APP_TRAILER_MAGIC_ZSTD = Buffer.from('HOMEAPP3', 'ascii')
 const HOME_APP_TRAILER_SIZE = 20
 
 const HOME_APP_BUILTIN_FILTER = /^(?:node:|bun$|bun:|fs$|fs\/promises$|path$|path\/posix$|path\/win32$|os$|process$|crypto$|child_process$|events$|url$|util$|util\/types$|stream$|stream\/consumers$|stream\/promises$|zlib$|tty$|readline$|buffer$|http$|https$|http2$|net$|tls$|dns$|dns\/promises$|dgram$|cluster$|assert$|assert\/strict$|querystring$|string_decoder$|timers$|timers\/promises$|async_hooks$|module$|perf_hooks$|worker_threads$|diagnostics_channel$|v8$|vm$|inspector$|punycode$|constants$)/
@@ -184,7 +185,7 @@ export function writeStandaloneHomeApp(
   runtimeBinaryPath: string,
   bundleJs: string | Uint8Array,
   outputPath: string,
-  options: { windowsGui?: boolean, compress?: boolean } = {},
+  options: { windowsGui?: boolean, compress?: boolean | 'gzip' | 'zstd' } = {},
 ): { runtimeBytes: number, bundleRawBytes: number, payloadBytes: number, totalBytes: number } {
   let runtime = Buffer.from(readFileSync(runtimeBinaryPath))
   if (runtime.length >= HOME_APP_TRAILER_SIZE) {
@@ -192,6 +193,7 @@ export function writeStandaloneHomeApp(
     if (
       tailMagic.equals(HOME_APP_TRAILER_MAGIC)
       || tailMagic.equals(HOME_APP_TRAILER_MAGIC_GZ)
+      || tailMagic.equals(HOME_APP_TRAILER_MAGIC_ZSTD)
       || tailMagic.toString('ascii') === 'ZIGJSAPP'
     ) {
       const prevLen = Number(runtime.readBigUInt64LE(runtime.length - HOME_APP_TRAILER_SIZE))
@@ -203,12 +205,21 @@ export function writeStandaloneHomeApp(
     patchPeSubsystemGui(runtime)
 
   const rawPayload = typeof bundleJs === 'string' ? Buffer.from(bundleJs, 'utf8') : Buffer.from(bundleJs)
-  const compress = options.compress !== false
-  const payload = compress ? Buffer.from(gzipSync(rawPayload, { level: 9 })) : rawPayload
+  const mode = options.compress === false ? 'none' : options.compress === 'zstd' ? 'zstd' : 'gzip'
+  const payload = mode === 'zstd'
+    ? Buffer.from(Bun.zstdCompressSync(rawPayload, { level: 19 }))
+    : mode === 'gzip'
+      ? Buffer.from(gzipSync(rawPayload, { level: 9 }))
+      : rawPayload
+  const magic = mode === 'zstd'
+    ? HOME_APP_TRAILER_MAGIC_ZSTD
+    : mode === 'gzip'
+      ? HOME_APP_TRAILER_MAGIC_GZ
+      : HOME_APP_TRAILER_MAGIC
   const trailer = Buffer.alloc(HOME_APP_TRAILER_SIZE)
   trailer.writeBigUInt64LE(BigInt(payload.length), 0)
   trailer.writeUInt32LE(crc32(payload), 8)
-  ;(compress ? HOME_APP_TRAILER_MAGIC_GZ : HOME_APP_TRAILER_MAGIC).copy(trailer, 12)
+  magic.copy(trailer, 12)
 
   mkdirSync(dirname(outputPath), { recursive: true })
   const finalBuf = Buffer.concat([runtime, payload, trailer])
@@ -429,14 +440,15 @@ function packageMacosApp(options: {
   mkdirSync(resourcesDir, { recursive: true })
 
   // Keep the Mach-O binary completely unmodified so macOS strict codesign & notarization pass;
-  // home-app automatically boots `../Resources/launcher.bundle.js`.
+  // home-app v0.3.6 automatically decompresses `../Resources/launcher.bundle.js.zst`.
   const executable = join(macosDir, config.executable)
   const runtimeDest = join(macosDir, 'craft-runtime')
   copyFileSync(runtimeBinary, executable)
   copyFileSync(craftRuntime, runtimeDest)
   chmodSync(executable, 0o755)
   chmodSync(runtimeDest, 0o755)
-  writeFileSync(join(resourcesDir, 'launcher.bundle.js'), bundleJs)
+  const compressedBundle = Buffer.from(Bun.zstdCompressSync(Buffer.from(bundleJs, 'utf8'), { level: 19 }))
+  writeFileSync(join(resourcesDir, 'launcher.bundle.js.zst'), compressedBundle)
 
   let iconFile: string | undefined
   if (config.icon) {
@@ -906,9 +918,10 @@ if (import.meta.main) {
 
     let artifacts: string[] = []
     if (platform === 'darwin') {
+      const zstBytes = Bun.zstdCompressSync(Buffer.from(bundleJs, 'utf8'), { level: 19 }).byteLength
       console.log(
         `[desktop-home] ${target}: runtime ${(statSync(homeAppBin).size / 1048576).toFixed(2)} MiB + `
-        + `Resources/launcher.bundle.js ${(Buffer.byteLength(bundleJs) / 1024).toFixed(0)} KB | `
+        + `Resources/launcher.bundle.js.zst ${(Buffer.byteLength(bundleJs) / 1024).toFixed(0)} KB -> ${(zstBytes / 1024).toFixed(0)} KB zstd | `
         + `craft ${(statSync(craftRuntime).size / 1048576).toFixed(2)} MiB`,
       )
       artifacts = packageMacosApp({
@@ -926,11 +939,11 @@ if (import.meta.main) {
       const agentOut = join(work, platform === 'win32' ? `agent-${target}.exe` : `agent-${target}`)
       const sizes = writeStandaloneHomeApp(homeAppBin, bundleJs, agentOut, {
         windowsGui: platform === 'win32',
-        compress: true,
+        compress: 'zstd',
       })
       console.log(
         `[desktop-home] ${target}: runtime ${(sizes.runtimeBytes / 1048576).toFixed(2)} MiB + `
-        + `bundle ${(sizes.bundleRawBytes / 1024).toFixed(0)} KB -> ${(sizes.payloadBytes / 1024).toFixed(0)} KB gzip (HOMEAPP2) = `
+        + `bundle ${(sizes.bundleRawBytes / 1024).toFixed(0)} KB -> ${(sizes.payloadBytes / 1024).toFixed(0)} KB zstd (HOMEAPP3) = `
         + `${(sizes.totalBytes / 1048576).toFixed(2)} MiB | craft ${(statSync(craftRuntime).size / 1048576).toFixed(2)} MiB`,
       )
 

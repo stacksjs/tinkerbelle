@@ -93,6 +93,12 @@ describe('home-app standalone packer', () => {
       expect(packed.subarray(packed.length - 8).toString('ascii')).toBe('HOMEAPP2')
       expect(packed.readUInt16LE(peOff + 24 + 68)).toBe(2)
       expect(info.payloadBytes).toBeLessThan(info.bundleRawBytes / 10)
+
+      const outZst = join(dir, 'TinkerBelle-zst.exe')
+      const infoZst = writeStandaloneHomeApp(out, bigJs, outZst, { windowsGui: true, compress: 'zstd' })
+      const packedZst = readFileSync(outZst)
+      expect(packedZst.subarray(packedZst.length - 8).toString('ascii')).toBe('HOMEAPP3')
+      expect(infoZst.payloadBytes).toBeLessThan(info.payloadBytes)
       expect(crc32(new TextEncoder().encode('123456789'))).toBe(0xCBF43926)
       expect(patchPeSubsystemGui(Buffer.from('not-pe'))).toBe(false)
     }
