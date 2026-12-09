@@ -1,5 +1,24 @@
 # TinkerBelle Changelog
 
+[Compare changes](https://github.com/stacksjs/tinkerbelle/compare/v0.2.7...v0.2.8)
+
+## ✨ Features
+
+- **ui**: wire desktop controls, shortcuts, rAF batching, deep-link activation, and error handling ([99097ac](https://github.com/stacksjs/tinkerbelle/commit/99097ac)) _(by Chris)_
+
+## 🐛 Bug Fixes
+
+- **web**: harden checkout and changelog, update 0.2 beta site copy, and add Wave 2 tests ([2832866](https://github.com/stacksjs/tinkerbelle/commit/2832866)) _(by Chris)_
+- **security**: harden SQL guards, SSH/boxes/MCP auth, redaction, and runner reliability ([e2ea59d](https://github.com/stacksjs/tinkerbelle/commit/e2ea59d)) _(by Chris)_
+
+## ⚡ Performance Improvements
+
+- **desktop**: cut launcher bundle by 49%, fix packaged MCP, and improve release downloads ([e10195a](https://github.com/stacksjs/tinkerbelle/commit/e10195a)) _(by Chris)_
+
+## Contributors
+
+- _Chris_
+
 [Compare changes](https://github.com/stacksjs/tinkerbelle/compare/v0.2.6...v0.2.7)
 
 ## 🐛 Bug Fixes
