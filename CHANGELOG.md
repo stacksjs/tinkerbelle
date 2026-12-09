@@ -1,5 +1,15 @@
 # TinkerBelle Changelog
 
+[Compare changes](https://github.com/stacksjs/tinkerbelle/compare/v0.2.8...v0.2.9)
+
+## ✨ Features
+
+- **desktop**: upgrade to home-app-v0.3.6 with zstd HOMEAPP3/.zst bundles and Windows Request.body fix ([b503f44](https://github.com/stacksjs/tinkerbelle/commit/b503f44)) _(by Chris)_
+
+## Contributors
+
+- _Chris_
+
 [Compare changes](https://github.com/stacksjs/tinkerbelle/compare/v0.2.7...v0.2.8)
 
 ## ✨ Features
