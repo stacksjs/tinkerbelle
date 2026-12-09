@@ -4,39 +4,144 @@ on:
   push:
     tags:
       - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing or new release tag (e.g. v0.2.5)'
+        required: true
 
 permissions:
   contents: write
 
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   release:
+    name: Create GitHub Release
     runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.resolve.outputs.tag }}
 
     steps:
       - name: Checkout Code
-        uses: actions/checkout@v6
+        uses: actions/checkout@v4
         with:
-          # The changelog is generated from commits since the previous tag, so
-          # the full history has to be present.
           fetch-depth: 0
 
-      - name: Setup Pantry
-        uses: pantry-pm/pantry/packages/action@cdb82193cb344c2b881a88ea79f88243f5522e0f # v0.11.75
-        with:
-          install: 'false'
+      - name: Resolve release tag
+        id: resolve
+        shell: bash
+        run: |
+          TAG="${{ inputs.tag || github.ref_name }}"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
 
-      - name: Use Cached node_modules
-        uses: actions/cache@v5
+      - name: Ensure GitHub Release exists
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.resolve.outputs.tag }}
+        run: |
+          set -euo pipefail
+          if ! gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release create "$TAG" \
+              --repo "${{ github.repository }}" \
+              --title "TinkerBelle ${TAG}" \
+              --generate-notes
+          fi
+
+  desktop:
+    name: Build & Package Desktop (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+            target: darwin-arm64
+          - os: ubuntu-latest
+            target: linux-x64
+          - os: windows-latest
+            target: win32-x64
+
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: '1.4.4'
+
+      - name: Use cached node_modules
+        uses: actions/cache@v4
         with:
           path: node_modules
-          key: node-modules-${{ hashFiles('**/bun.lock') }}
+          key: node-modules-${{ runner.os }}-${{ hashFiles('**/bun.lock') }}
           restore-keys: |
-            node-modules-
+            node-modules-${{ runner.os }}-
 
       - name: Install Dependencies
-        run: bun install
+        run: bun install --frozen-lockfile
 
-      - name: Create GitHub Release
-        uses: stacksjs/action-releaser@v1.2.9
+      - name: Install Linux packaging tools
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq rpm
+          curl -fsSL -o appimagetool https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-x86_64.AppImage
+          echo "ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0  appimagetool" | sha256sum --check
+          chmod +x appimagetool
+          sudo mv appimagetool /usr/local/bin/appimagetool
+
+      - name: Build, smoke-test & package slim home-app desktop app
+        shell: bash
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          APP_URL: ${{ vars.APP_URL || 'https://tinkerbelle.app' }}
+          APPIMAGE_EXTRACT_AND_RUN: '1'
+        run: |
+          set -euo pipefail
+          if [[ "${{ runner.os }}" == "Windows" && -n "${WIX:-}" ]]; then
+            export PATH="$PATH:$(cygpath "$WIX")bin"
+          fi
+          bun bin/build-desktop-home.ts --target ${{ matrix.target }} --package --smoke
+          ls -lh "storage/framework/desktop/webview/${{ matrix.target }}/packages"
+
+      - name: Upload packaged installers
+        uses: actions/upload-artifact@v4
+        with:
+          name: desktop-${{ matrix.target }}
+          path: storage/framework/desktop/webview/${{ matrix.target }}/packages/*
+          if-no-files-found: error
+
+  attach:
+    name: Attach macOS, Linux & Windows Apps to Release
+    needs: [release, desktop]
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Download all 3 OS desktop installers
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Verify all 3 OS assets and generate SHA256SUMS.txt
+        run: |
+          set -euo pipefail
+          cd release-assets
+          ls -lh
+          ls *darwin-arm64* >/dev/null
+          ls *linux-x64* >/dev/null
+          ls *win32-x64* >/dev/null
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Upload desktop apps to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.release.outputs.tag }}
+        run: |
+          set -euo pipefail
+          gh release upload "$TAG" release-assets/* --repo "${{ github.repository }}" --clobber

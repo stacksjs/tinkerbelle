@@ -1,7 +1,7 @@
 {
   "name": "tinkerbelle",
   "type": "module",
-  "version": "0.2.4",
+  "version": "0.2.5",
   "private": true,
   "description": "TinkerBelle",
   "engines": {
@@ -61,7 +61,8 @@
     "desktop": "./buddy dev:desktop",
     "desktop:agent": "bun app/TinkerBelle/agent.ts",
     "dev:desktop": "./buddy dev:desktop",
-    "build:desktop": "./buddy build:desktop"
+    "build:desktop": "bun bin/build-desktop-home.ts",
+    "build:desktop:bun": "./buddy build:desktop"
   },
   "dependencies": {
     "@stacksjs/actions": "^0.75.777",
