@@ -1,5 +1,15 @@
 # TinkerBelle Changelog
 
+[Compare changes](https://github.com/stacksjs/tinkerbelle/compare/v0.2.6...v0.2.7)
+
+## 🐛 Bug Fixes
+
+- **desktop**: use zstd for AppImage compression and strip Windows wixpdb ([bb0fbfb](https://github.com/stacksjs/tinkerbelle/commit/bb0fbfb)) _(by Chris)_
+
+## Contributors
+
+- _Chris_
+
 ## v0.2.6
 
 ## ✨ Features
