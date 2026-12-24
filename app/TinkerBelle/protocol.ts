@@ -180,6 +180,9 @@ export type TinkerExtendedWireFrame =
 
 export const CONFIG_REDACTED = '[REDACTED]'
 
+/** Shared word-bounded pattern for production environment/connection detection (including prod1/prod01/prd/live01). */
+export const PRODUCTION_PATTERN = /(?:^|[\W_])(prod|prd|production|live)(?:\d+)?(?:$|[\W_])/i
+
 const NON_SECRET_KEY_NAMES = new Set([
   'primarykey',
   'foreignkey',
@@ -255,6 +258,8 @@ export function redactConfigValue(value: unknown, seen: WeakSet<object> = new We
       const mapped: Record<string, unknown> = {}
       for (const [k, v] of value.entries()) {
         const key = String(k)
+        if (FORBIDDEN_PATH_KEYS.has(key))
+          continue
         mapped[key] = isSecretKey(key) ? CONFIG_REDACTED : redactConfigValue(v, seen, depth + 1)
       }
       return mapped
@@ -262,6 +267,8 @@ export function redactConfigValue(value: unknown, seen: WeakSet<object> = new We
 
     const out: Record<string, unknown> = {}
     for (const key of Object.keys(value as Record<string, unknown>)) {
+      if (FORBIDDEN_PATH_KEYS.has(key))
+        continue
       if (isSecretKey(key)) {
         out[key] = CONFIG_REDACTED
         continue
@@ -367,11 +374,59 @@ const PRAGMAS_ALLOWING_TARGET_ARG = new Set([
   'FOREIGN_KEY_CHECK',
 ])
 
-function tokenizeSqlForGuard(sql: string): { tokens: string[], hasMultipleStatements: boolean, hasAssignment: boolean, hasExecutableComment: boolean } {
+const MUTATING_SQL_FUNCTIONS = new Set([
+  'SET_CONFIG',
+  'PG_TERMINATE_BACKEND',
+  'PG_CANCEL_BACKEND',
+  'PG_RELOAD_CONF',
+  'PG_ROTATE_LOGFILE',
+  'PG_ADVISORY_LOCK',
+  'PG_ADVISORY_UNLOCK',
+  'PG_ADVISORY_XACT_LOCK',
+  'PG_ADVISORY_UNLOCK_ALL',
+  'PG_FILE_WRITE',
+  'PG_FILE_UNLINK',
+  'PG_FILE_RENAME',
+  'LO_IMPORT',
+  'LO_EXPORT',
+  'LO_UNLINK',
+  'LO_CREATE',
+  'LO_FROM_BYTEA',
+  'LO_PUT',
+  'NEXTVAL',
+  'SETVAL',
+  'LOAD_EXTENSION',
+  'FTS3_TOKENIZER',
+  'WRITEFILE',
+  'EDIT',
+  'SLEEP',
+  'BENCHMARK',
+  'GET_LOCK',
+  'RELEASE_LOCK',
+  'RELEASE_ALL_LOCKS',
+])
+
+interface SqlLexMode {
+  hashComment: boolean
+  backslashEscape: boolean
+  nestedBlockComments: boolean
+  dollarQuoting: boolean
+}
+
+interface SqlLexResult {
+  tokens: string[]
+  hasMultipleStatements: boolean
+  hasAssignment: boolean
+  hasExecutableComment: boolean
+  unterminated: boolean
+}
+
+function tokenizeSqlForGuard(sql: string, mode: SqlLexMode): SqlLexResult {
   const tokens: string[] = []
   let hasMultipleStatements = false
   let hasAssignment = false
   let hasExecutableComment = false
+  let unterminated = false
   let seenSemicolon = false
   let i = 0
   const len = sql.length
@@ -383,7 +438,7 @@ function tokenizeSqlForGuard(sql: string): { tokens: string[], hasMultipleStatem
       i++
       continue
     }
-    if ((ch === '-' && next === '-') || ch === '#') {
+    if ((ch === '-' && next === '-') || (mode.hashComment && ch === '#')) {
       i += ch === '#' ? 1 : 2
       while (i < len && sql[i] !== '\n') i++
       continue
@@ -392,8 +447,26 @@ function tokenizeSqlForGuard(sql: string): { tokens: string[], hasMultipleStatem
       if (sql[i + 2] === '!')
         hasExecutableComment = true
       i += 2
-      while (i < len && !(sql[i] === '*' && sql[i + 1] === '/')) i++
-      i += 2
+      let depth = 1
+      while (i < len && depth > 0) {
+        if (mode.nestedBlockComments && sql[i] === '/' && sql[i + 1] === '*') {
+          if (sql[i + 2] === '!')
+            hasExecutableComment = true
+          depth++
+          i += 2
+          continue
+        }
+        if (sql[i] === '*' && sql[i + 1] === '/') {
+          depth--
+          i += 2
+          continue
+        }
+        i++
+      }
+      if (depth > 0) {
+        unterminated = true
+        break
+      }
       continue
     }
     if (ch === ';') {
@@ -403,28 +476,42 @@ function tokenizeSqlForGuard(sql: string): { tokens: string[], hasMultipleStatem
     }
     if (seenSemicolon)
       hasMultipleStatements = true
-    if (ch === '$') {
+    if (mode.dollarQuoting && ch === '$') {
       const dollarMatch = /^\$(?:[A-Za-z_]\w*)?\$/.exec(sql.slice(i))
       if (dollarMatch) {
         const tag = dollarMatch[0]!
         const endIdx = sql.indexOf(tag, i + tag.length)
-        i = endIdx === -1 ? len : endIdx + tag.length
+        if (endIdx === -1) {
+          unterminated = true
+          break
+        }
+        i = endIdx + tag.length
         tokens.push('__STR__')
         continue
       }
     }
     if (ch === '\'') {
       i++
+      let closed = false
       while (i < len) {
+        if (mode.backslashEscape && sql[i] === '\\' && i + 1 < len) {
+          i += 2
+          continue
+        }
         if (sql[i] === '\'' && sql[i + 1] === '\'') {
           i += 2
           continue
         }
         if (sql[i] === '\'') {
           i++
+          closed = true
           break
         }
         i++
+      }
+      if (!closed) {
+        unterminated = true
+        break
       }
       tokens.push('__STR__')
       continue
@@ -432,6 +519,7 @@ function tokenizeSqlForGuard(sql: string): { tokens: string[], hasMultipleStatem
     if (ch === '"' || ch === '`') {
       const quote = ch
       i++
+      let closed = false
       while (i < len) {
         if (sql[i] === quote && sql[i + 1] === quote) {
           i += 2
@@ -439,9 +527,14 @@ function tokenizeSqlForGuard(sql: string): { tokens: string[], hasMultipleStatem
         }
         if (sql[i] === quote) {
           i++
+          closed = true
           break
         }
         i++
+      }
+      if (!closed) {
+        unterminated = true
+        break
       }
       tokens.push('__IDENT__')
       continue
@@ -461,11 +554,54 @@ function tokenizeSqlForGuard(sql: string): { tokens: string[], hasMultipleStatem
     tokens.push(ch)
     i++
   }
-  return { tokens, hasMultipleStatements, hasAssignment, hasExecutableComment }
+  return { tokens, hasMultipleStatements, hasAssignment, hasExecutableComment, unterminated }
 }
 
-export function assertReadOnlySql(query: string): void {
-  const { tokens, hasMultipleStatements, hasAssignment, hasExecutableComment } = tokenizeSqlForGuard(query)
+const STATEMENT_CONTINUATION_KEYWORDS = new Set([
+  'INTO',
+  'TABLE',
+  'SET',
+  'DATABASE',
+  'SCHEMA',
+  'INDEX',
+  'VIEW',
+  'TRIGGER',
+  'USER',
+  'ROLE',
+  'FUNCTION',
+  'PROCEDURE',
+  'SEQUENCE',
+  'EXTENSION',
+  'TRANSACTION',
+  'WORK',
+  'SAVEPOINT',
+  'ALL',
+  'OR',
+  'IF',
+  'TEMP',
+  'TEMPORARY',
+  'UNIQUE',
+])
+
+function isBenignWriteVerbToken(tokens: string[], index: number, firstIdx: number): boolean {
+  if (index <= firstIdx)
+    return false
+  const tok = tokens[index]!
+  const prev = tokens[index - 1]
+  const next = tokens[index + 1]
+  // `REPLACE(str, from, to)` is a standard read-only string function when called in an expression.
+  if (tok === 'REPLACE' && next === '(' && prev !== 'OR' && prev !== '(')
+    return true
+  // Column or alias name after `.` or `AS` (e.g. `u.update AS release FROM users`) as long as it is not introducing a statement.
+  if ((prev === '.' || prev === 'AS') && next !== '(' && !(tok === 'DELETE' && next === 'FROM') && (!next || !STATEMENT_CONTINUATION_KEYWORDS.has(next)))
+    return true
+  return false
+}
+
+function validateReadOnlyTokens(lexed: SqlLexResult): void {
+  const { tokens, hasMultipleStatements, hasAssignment, hasExecutableComment, unterminated } = lexed
+  if (unterminated)
+    throw new Error('Read-only mode rejects SQL queries with unterminated strings, comments, or dollar-quoted literals.')
   if (hasExecutableComment)
     throw new Error('Read-only mode rejects executable SQL comments (/*! ... */).')
   if (!tokens.length)
@@ -491,8 +627,10 @@ export function assertReadOnlySql(query: string): void {
   }
   for (let i = firstIdx; i < tokens.length; i++) {
     const tok = tokens[i]!
-    if (SQL_WRITE_VERBS.has(tok))
+    if (SQL_WRITE_VERBS.has(tok) && !isBenignWriteVerbToken(tokens, i, firstIdx))
       throw new Error(`Read-only mode rejects mutating SQL verb: ${tok}`)
+    if (MUTATING_SQL_FUNCTIONS.has(tok) && tokens[i + 1] === '(')
+      throw new Error(`Read-only mode rejects mutating SQL function: ${tok}()`)
     if (leading === 'EXPLAIN' && tok === 'ANALYZE')
       throw new Error('Read-only mode rejects EXPLAIN ANALYZE because it executes the statement.')
     if (tok === 'INTO' && i > firstIdx && tokens[i - 1] !== 'INSERT')
@@ -501,6 +639,27 @@ export function assertReadOnlySql(query: string): void {
       throw new Error(`Read-only mode rejects locking SELECT ... FOR ${tokens[i + 1]} statements.`)
     if (tok === 'LOCK' && tokens[i + 1] === 'IN' && tokens[i + 2] === 'SHARE')
       throw new Error('Read-only mode rejects locking LOCK IN SHARE MODE statements.')
+  }
+}
+
+const SQL_LEX_MODES: ReadonlyArray<SqlLexMode> = [
+  // SQLite / ANSI SQL
+  { hashComment: false, backslashEscape: false, nestedBlockComments: false, dollarQuoting: false },
+  // PostgreSQL standard
+  { hashComment: false, backslashEscape: false, nestedBlockComments: true, dollarQuoting: true },
+  // PostgreSQL E'...' backslash strings
+  { hashComment: false, backslashEscape: true, nestedBlockComments: true, dollarQuoting: true },
+  // MySQL default (hash comments + backslash escapes, no nested comments or dollar quoting)
+  { hashComment: true, backslashEscape: true, nestedBlockComments: false, dollarQuoting: false },
+]
+
+export function assertReadOnlySql(query: string): void {
+  // Always validate against ANSI/SQLite first; when dialect-sensitive syntax appears (`#`, `\`, `/*`, `$`),
+  // require EVERY supported SQL dialect lexing mode to pass so dialect confusion cannot smuggle writes.
+  validateReadOnlyTokens(tokenizeSqlForGuard(query, SQL_LEX_MODES[0]!))
+  if (/[#\\$]/.test(query) || query.includes('/*')) {
+    for (let i = 1; i < SQL_LEX_MODES.length; i++)
+      validateReadOnlyTokens(tokenizeSqlForGuard(query, SQL_LEX_MODES[i]!))
   }
 }
 

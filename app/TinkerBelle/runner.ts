@@ -39,7 +39,7 @@ import {
   toTables,
 } from './driver'
 import { declaredEnvKeys, sessionEnvironment } from './environment'
-import { redactConfigValue } from './protocol'
+import { CONFIG_REDACTED, isSecretKey, redactConfigValue } from './protocol'
 
 export type {
   TinkerCacheEntry,
@@ -666,6 +666,9 @@ export class Runner {
    * Falls back to a redacted eval when talking to an older target.
    */
   async config(section?: string, timeoutMs = 10_000): Promise<unknown> {
+    const hasSecretSegment = Boolean(
+      section && section.trim().replace(/^config\./, '').split('.').filter(Boolean).some(isSecretKey),
+    )
     try {
       const frame = await this.sendRequest<{ type: 'config', id?: string, config: unknown }>(
         'config',
@@ -673,12 +676,16 @@ export class Runner {
         'config',
         timeoutMs,
       )
-      return frame.config
+      if (hasSecretSegment && frame.config !== undefined)
+        return CONFIG_REDACTED
+      return redactConfigValue(frame.config)
     }
     catch (error) {
       if (!(error instanceof RunnerUnsupportedOpError))
         throw error
       const legacy = await this.evalPlain(configFallbackSnippet(section))
+      if (hasSecretSegment && legacy !== undefined)
+        return CONFIG_REDACTED
       return redactConfigValue(legacy)
     }
   }

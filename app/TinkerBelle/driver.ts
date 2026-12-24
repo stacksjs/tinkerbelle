@@ -127,25 +127,50 @@ await (async () => {
     const l = k.toLowerCase()
     const ok = ['primarykey','foreignkey','publickey','sortkey','partitionkey','cachekey','routekey','keyprefix','hotkey']
     if (ok.includes(l.replace(/[_-]/g, ''))) return false
-    if (['key','auth','secret','password','passwd','pwd','token','dsn'].includes(l)) return true
-    return /(?:secret|password|passwd|pwd|token|apikey|api_key|access_key|accesskey|private_key|privatekey|private|credential|signing_key|signingkey|encryption_key|encryptionkey|dsn|connection_string|connectionstring|bearer|jwt|cert|webhook_secret|passphrase)/i.test(k) || /(?:^|[_-])key$/i.test(k) || /[a-z]Key$/.test(k)
+    if (['key','auth','secret','password','passwd','pwd','token','dsn','cookie','cookies','authorization','salt','otp','totp','mfa','pem','keystore'].includes(l)) return true
+    return /(?:secret|password|passwd|pwd|token|apikey|api_key|access_key|accesskey|private_key|privatekey|private|credential|signing_key|signingkey|encryption_key|encryptionkey|dsn|connection_string|connectionstring|bearer|jwt|cert|webhook_secret|passphrase|session_id|sessionid|authorization|cookie|keystore|totp|mfa)/i.test(k) || /(?:^|[_-])key$/i.test(k) || /[a-z]Key$/.test(k)
   }
+  const redactText = s => s
+    .replace(/([a-z][a-z0-9+.-]*:\\/\\/[^:\\s\\/@]*:)([^@\\s\\/]+)(@)/gi, '$1[REDACTED]$3')
+    .replace(/(Bearer\\s+)[A-Za-z0-9._~+\\/=-]{8,}/gi, '$1[REDACTED]')
+    .replace(/([?&](?:token|api_?key|access_?token|password|passwd|secret|auth)=)([^&\\s#]+)/gi, '$1[REDACTED]')
+  const forbidden = new Set(['__proto__', 'prototype', 'constructor'])
   const redact = (v, seen = new WeakSet(), d = 0) => {
-    if (d > 12) return '[MaxDepth]'
+    if (d > 16) return '[MaxDepth]'
     if (v === null || v === undefined || typeof v === 'number' || typeof v === 'boolean') return v
-    if (typeof v === 'string') return v.replace(/([a-z][a-z0-9+.-]*:\\/\\/[^:\\s\\/@]*:)([^@\\s\\/]+)(@)/gi, '$1[REDACTED]$3')
+    if (typeof v === 'string') return redactText(v)
     if (typeof v === 'bigint') return v.toString()
-    if (typeof v === 'function') return '[Function]'
+    if (typeof v === 'function') return '[Function: ' + (v.name || 'anonymous') + ']'
     if (typeof v !== 'object') return String(v)
     if (seen.has(v)) return '[Circular]'
+    if (v instanceof Date) return Number.isNaN(v.getTime()) ? null : v.toISOString()
+    if (v instanceof RegExp) return v.toString()
+    if (v instanceof URL) return redactText(v.toString())
+    if (ArrayBuffer.isView(v)) return '[Bytes(' + v.byteLength + ')]'
+    if (v instanceof Error) return { name: v.name, message: redactText(v.message) }
     seen.add(v)
-    if (Array.isArray(v)) return v.map(x => redact(x, seen, d + 1))
-    const o = {}
-    for (const k of Object.keys(v)) {
-      if (redactKey(k)) { o[k] = '[REDACTED]'; continue }
-      try { o[k] = redact(v[k], seen, d + 1) } catch {}
+    try {
+      if (Array.isArray(v)) return v.map(x => redact(x, seen, d + 1))
+      if (v instanceof Set) return [...v].map(x => redact(x, seen, d + 1))
+      if (v instanceof Map) {
+        const m = {}
+        for (const [mk, mv] of v.entries()) {
+          const ks = String(mk)
+          if (forbidden.has(ks)) continue
+          m[ks] = redactKey(ks) ? '[REDACTED]' : redact(mv, seen, d + 1)
+        }
+        return m
+      }
+      const o = {}
+      for (const k of Object.keys(v)) {
+        if (forbidden.has(k)) continue
+        if (redactKey(k)) { o[k] = '[REDACTED]'; continue }
+        try { o[k] = redact(v[k], seen, d + 1) } catch {}
+      }
+      return o
+    } finally {
+      seen.delete(v)
     }
-    return o
   }
   if (!sec) return redact(cfg)
   const segs = String(sec).trim().replace(/^config\\./, '').split('.').filter(Boolean)
@@ -251,7 +276,9 @@ await (async () => {
 interface Described { t: string, [key: string]: unknown }
 
 /** A described value back into plain data. Only what a panel or JSON payload can hold: objects, arrays and scalars. */
-export function plain(value: Described): unknown {
+export function plain(value: Described | null | undefined, depth = 0): unknown {
+  if (!value || typeof value !== 'object' || depth > 32)
+    return undefined
   switch (value.t) {
     case 'string':
     case 'boolean':
@@ -267,10 +294,29 @@ export function plain(value: Described): unknown {
     case 'undefined':
       return undefined
     case 'array':
-      return Array.isArray(value.items) ? (value.items as Described[]).map(plain) : []
+      return Array.isArray(value.items) ? (value.items as Described[]).map(item => plain(item, depth + 1)) : []
+    case 'set':
+      return Array.isArray(value.items) ? (value.items as Described[]).map(item => plain(item, depth + 1)) : []
+    case 'map':
+      return Array.isArray(value.entries)
+        ? Object.fromEntries(
+            (value.entries as Array<[Described, Described]>)
+              .map(([k, v]) => [String(plain(k, depth + 1) ?? ''), plain(v, depth + 1)] as const)
+              .filter(([k]) => k !== '__proto__' && k !== 'prototype' && k !== 'constructor'),
+          )
+        : {}
+    case 'error':
+      return {
+        name: typeof value.name === 'string' ? value.name : 'Error',
+        message: typeof value.message === 'string' ? value.message : '',
+      }
     case 'object':
       return Array.isArray(value.entries)
-        ? Object.fromEntries((value.entries as Array<[string, Described]>).map(([key, item]) => [key, plain(item)]))
+        ? Object.fromEntries(
+            (value.entries as Array<[string, Described]>)
+              .filter(([key]) => key !== '__proto__' && key !== 'prototype' && key !== 'constructor')
+              .map(([key, item]) => [key, plain(item, depth + 1)]),
+          )
         : {}
     default:
       return undefined
@@ -303,16 +349,18 @@ export function toRoutes(value: unknown): TinkerRouteSummary[] {
   if (!Array.isArray(value))
     return []
   const routes: TinkerRouteSummary[] = []
-  for (const item of value) {
+  for (const item of value.slice(0, 2000)) {
     if (!item || typeof item !== 'object')
       continue
     const record = item as Record<string, unknown>
-    const path = typeof record.path === 'string' ? record.path : ''
+    const path = typeof record.path === 'string' ? record.path.slice(0, 500) : ''
     if (!path)
       continue
-    const method = typeof record.method === 'string' && record.method ? record.method.toUpperCase() : 'GET'
-    const name = typeof record.name === 'string' && record.name ? record.name : undefined
-    const middleware = Array.isArray(record.middleware) ? record.middleware.map(String).filter(Boolean) : undefined
+    const method = typeof record.method === 'string' && record.method ? record.method.slice(0, 64).toUpperCase() : 'GET'
+    const name = typeof record.name === 'string' && record.name ? record.name.slice(0, 200) : undefined
+    const middleware = Array.isArray(record.middleware)
+      ? record.middleware.slice(0, 50).map(m => String(m).slice(0, 120)).filter(Boolean)
+      : undefined
     routes.push({
       method,
       path,
@@ -328,19 +376,19 @@ export function toTables(value: unknown): TinkerTableSummary[] {
   if (!Array.isArray(value))
     return []
   const tables: TinkerTableSummary[] = []
-  for (const item of value) {
+  for (const item of value.slice(0, 500)) {
     if (!item || typeof item !== 'object')
       continue
     const record = item as Record<string, unknown>
-    const name = typeof record.name === 'string' ? record.name : ''
+    const name = typeof record.name === 'string' ? record.name.slice(0, 200) : ''
     if (!name)
       continue
-    const rawColumns = Array.isArray(record.columns) ? record.columns : []
+    const rawColumns = Array.isArray(record.columns) ? record.columns.slice(0, 250) : []
     const columns = rawColumns
       .filter((col): col is Record<string, unknown> => Boolean(col && typeof col === 'object'))
       .map(col => ({
-        name: String(col.name ?? ''),
-        type: String(col.type ?? 'TEXT'),
+        name: String(col.name ?? '').slice(0, 200),
+        type: String(col.type ?? 'TEXT').slice(0, 120),
         ...(typeof col.nullable === 'boolean' ? { nullable: col.nullable } : {}),
         ...(typeof col.primaryKey === 'boolean' ? { primaryKey: col.primaryKey } : {}),
         ...(col.defaultValue !== undefined ? { defaultValue: col.defaultValue } : {}),
