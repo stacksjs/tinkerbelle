@@ -1,7 +1,7 @@
 <script client>
 import { componentApi } from '@stacksjs/components/component-api'
 import { CODE_FONTS, DEFAULT_PREFERENCES, editorStyle } from '../../app/TinkerBelle/preferences'
-import { announceChange, announcePreferences, dragWindowFrom, onPreferences, openExternal, restartToFinishUpdate, shortcutKeys } from '../functions/desktop-bridge'
+import { announceChange, announcePreferences, onPreferences, openExternal, restartToFinishUpdate, shortcutKeys } from '../functions/desktop-bridge'
 
 // The Settings window. It is a window of its own, opened by Cmd+, from the
 // editor: what is changed here is kept by the agent and told to the editor as
@@ -11,6 +11,7 @@ const pane = state('general')
 const prefs = state({ ...DEFAULT_PREFERENCES })
 const stateVersion = state('')
 const trustedProjects = state([])
+const prefNote = state('')
 const aiNote = state('')
 const mcpNote = state('')
 let prefDebounceTimer = null
@@ -78,9 +79,11 @@ async function revokeTrustedProject(projectPath) {
 }
 
 async function commitPref(name, value, previousValue) {
+  prefNote.set('')
   const answer = await send('/__tinkerbelle/preferences', { [name]: value })
   if (!answer.ok) {
     prefs.set({ ...prefs(), [name]: previousValue })
+    prefNote.set(answer.body.error || 'Could not save preference.')
     return
   }
   prefs.set(answer.body)
@@ -177,8 +180,11 @@ async function setAi(name, value) {
     }
   }
   const previous = ai()
-  const next = { ...previous, [name]: value }
-  if (name === 'provider' && value !== previous.provider)
+  const normalized = (name === 'model' || name === 'host') ? String(value || '').trim() : value
+  if (previous[name] === normalized)
+    return
+  const next = { ...previous, [name]: normalized }
+  if (name === 'provider' && normalized !== previous.provider)
     next.model = ''
   ai.set(next)
   const { hasKey: _hasKey, ...settings } = next
@@ -275,6 +281,7 @@ async function copyMcpConfig() {
 // ---------- License ----------
 const license = state({ pro: false, source: 'none', standing: null, version: '', buildDate: '', site: '' })
 const planName = derived(() => license().source === 'license' ? 'Pro' : license().source === 'beta' ? 'Beta' : 'Free')
+const planBadgeVariant = derived(() => license().source === 'license' ? 'warning' : license().source === 'beta' ? 'primary' : 'default')
 // A page of the app's website, in the browser. The address comes from the build, so a renamed site needs no change here.
 function openSite(path) {
   if (license().site) void openExternal(license().site + path)
@@ -355,21 +362,34 @@ async function releaseLicense() {
 // ---------- Updates ----------
 const update = state({ state: 'idle', currentVersion: '', selfUpdating: false })
 const updateBusy = state(false)
+const updatePhase = state('')
 const updateNote = state('')
-const updateReady = derived(() => update().state === 'available' && Boolean(update().version))
-const updateInstalled = derived(() => update().state === 'installed')
-const updateWork = state('Checking')
-const updateChecked = state('')
+const updateCheckedAt = state('')
 const appVersion = derived(() => update().currentVersion || license().version || stateVersion() || '')
-const updateStatus = derived(() => {
+const updateRowStatus = derived(() => {
   const now = update()
-  if (updateBusy()) return updateWork()
-  if (now.state === 'installed') return `Version ${now.version || ''} is installed. Restart TinkerBelle to use it.`.replace('  ', ' ')
-  if (now.state === 'available' && now.version) return `Version ${now.version} is available.`
-  if (now.state === 'current') return updateChecked() ? `This is the newest version. Checked at ${updateChecked()}.` : 'This is the newest version.'
-  if (now.state === 'installing') return 'Installing'
-  if (now.state === 'error' || now.state === 'refused') return now.error || now.message || 'The last check did not finish.'
-  return now.currentVersion ? 'Checked when the app starts and once a day.' : 'Updates are checked by the installed app. This copy is running from source.'
+  const currentVersion = appVersion()
+  if (updateBusy() && updatePhase() === 'checking') {
+    return { ...now, currentVersion, state: 'checking', selfUpdating: now.selfUpdating !== false }
+  }
+  if (updateBusy() && updatePhase() === 'installing') {
+    return { ...now, currentVersion, state: 'installing', selfUpdating: now.selfUpdating !== false }
+  }
+  if (!now.currentVersion && now.state === 'idle') {
+    return {
+      ...now,
+      currentVersion,
+      state: 'unavailable',
+      selfUpdating: false,
+      reason: 'Updates are checked by the installed app. This copy is running from source.',
+    }
+  }
+  return {
+    ...now,
+    currentVersion,
+    selfUpdating: now.selfUpdating !== false,
+    lastCheckedAt: updateCheckedAt() || now.lastCheckedAt || '',
+  }
 })
 
 async function loadUpdate() {
@@ -378,20 +398,21 @@ async function loadUpdate() {
 }
 
 async function checkForUpdate() {
-  updateWork.set('Checking')
+  updatePhase.set('checking')
   updateBusy.set(true)
   updateNote.set('')
   try {
     const answer = await send('/__desktop/update', { action: 'check' }).catch(() => null)
     if (answer && answer.ok) {
       update.set(answer.body)
-      updateChecked.set(new Date().toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }))
+      updateCheckedAt.set(new Date().toISOString())
     }
     else {
       updateNote.set((answer && answer.body && (answer.body.message || answer.body.error)) || 'Could not check for updates right now.')
     }
   }
   finally {
+    updatePhase.set('')
     updateBusy.set(false)
   }
 }
@@ -404,10 +425,10 @@ async function installUpdate() {
   // A warning is shown once per version; choosing Install again goes ahead.
   if (now.warning && updateWarnedVersion !== targetVersion) {
     updateWarnedVersion = targetVersion
-    updateNote.set(`${now.warning} Choose Install again to go ahead.`)
+    updateNote.set(`${now.warning} Choose Download and Install again to go ahead.`)
     return
   }
-  updateWork.set(`Downloading and installing ${now.version || 'the update'}`)
+  updatePhase.set('installing')
   updateBusy.set(true)
   updateNote.set('')
   try {
@@ -418,6 +439,7 @@ async function installUpdate() {
     announceChange()
   }
   finally {
+    updatePhase.set('')
     updateBusy.set(false)
   }
 }
@@ -427,31 +449,18 @@ async function restartForUpdate() {
     updateNote.set('Quit TinkerBelle and open it again to finish the update.')
 }
 
-let stopWindowDrag = null
 const stopPrefsChannel = onPreferences((changed) => { if (changed && typeof changed === 'object' && !changed.changed) prefs.set({ ...prefs(), ...changed }) })
-
-// A link to a pane (`/settings#ai`) opens that pane: how the editor sends someone to one setting.
-onMount(() => {
-  stopWindowDrag = dragWindowFrom('[data-window-drag]')
-  const wanted = decodeURIComponent((globalThis.location.hash || '').slice(1))
-  if (wanted) componentApi('settings')?.showPane?.(wanted)
-})
 
 onDestroy(() => {
   flushPendingPref()
   if (prefDebounceTimer) clearTimeout(prefDebounceTimer)
   if (copiedTimer) clearTimeout(copiedTimer)
-  stopWindowDrag?.()
   stopPrefsChannel()
 })
 
 useEventListener('pagehide', flushPendingPref)
 useEventListener('beforeunload', flushPendingPref)
 useEventListener('focus', () => { void loadPreferences(); void loadUpdate(); void loadLicense(); void loadTrustedProjects() })
-useEventListener('hashchange', () => {
-  const wanted = decodeURIComponent((globalThis.location.hash || '').slice(1))
-  if (wanted) componentApi('settings')?.showPane?.(wanted)
-})
 
 void ensureCsrf()
 void loadPreferences()
@@ -473,7 +482,7 @@ void loadUpdate()
       html, body { height: 100%; margin: 0; overflow: hidden; background: transparent; }
       /* The accent is left as the system's: a Settings window that recolours its selection stops looking like one. */
       [data-tinkerbelle-settings] { height: 100vh; }
-      .tb-config { margin: 0; padding: 10px 12px; overflow-x: auto; font: 11px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; border-radius: 6px; background: color-mix(in srgb, currentColor 6%, transparent); user-select: text; -webkit-user-select: text; }
+      .tb-config { margin: 0; padding: 10px 12px; overflow-x: auto; white-space: pre-wrap; word-break: break-all; font: 11px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; border-radius: 6px; background: color-mix(in srgb, currentColor 6%, transparent); user-select: text; -webkit-user-select: text; }
       .tb-quiet { color: color-mix(in srgb, currentColor 60%, transparent); font-size: 12px; }
       .tb-figure { margin-right: 10px; font-variant-numeric: tabular-nums; white-space: nowrap; }
       /* The preview is a piece of the editor: its colours are the editor window's, in whichever mode the window is. */
@@ -491,12 +500,6 @@ void loadUpdate()
         background: color-mix(in srgb, currentColor 8%, transparent);
         box-shadow: inset 0 0 0 0.5px color-mix(in srgb, currentColor 22%, transparent), 0 0.5px 0 color-mix(in srgb, currentColor 18%, transparent);
       }
-      .tb-badge {
-        padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 600; letter-spacing: 0.01em;
-        color: color-mix(in srgb, currentColor 70%, transparent); background: color-mix(in srgb, currentColor 9%, transparent);
-      }
-      .tb-badge[data-plan="Pro"] { color: #8a5a00; background: rgb(242 185 75 / 0.28); }
-      .dark .tb-badge[data-plan="Pro"] { color: #f2b94b; background: rgb(242 185 75 / 0.16); }
       .tb-about { display: flex; flex-direction: column; align-items: center; gap: 2px; padding: 18px 16px 22px; text-align: center; }
       .tb-about svg { margin-bottom: 10px; filter: drop-shadow(0 6px 14px rgb(0 0 0 / 0.22)); }
       .tb-about-name { margin: 0; font-size: 20px; font-weight: 700; letter-spacing: -0.01em; }
@@ -539,6 +542,9 @@ void loadUpdate()
             <SettingsRow label="Show the result when code is run" description="Opens the side pane on every run." setting="open-pane" keywords="result pane side output">
               <Switch variant="mac" :checked="prefs().openPaneOnRun" @change="setPref('openPaneOnRun', $event)" />
             </SettingsRow>
+            @if(prefNote())
+              <SettingsRow :label="prefNote()" destructive multiline></SettingsRow>
+            @endif
           </SettingsGroup>
           <SettingsGroup header="Trusted Projects" footer="Projects allowed to run their own pinned Bun runtime, .tinkerbelle/driver, or deploy discovery.">
             @if(trustedProjects().length === 0)
@@ -560,7 +566,7 @@ void loadUpdate()
             </SettingsRow>
             <SettingsRow label="Size" setting="font-size" keywords="font text larger smaller zoom code size">
               <span class="tb-figure tb-quiet">{{ prefs().fontSize }} px</span>
-              <Slider :value="prefs().fontSize" min="10" max="22" step="1" label="Code size" minIcon="i-f7-textformat-size-smaller" maxIcon="i-f7-textformat-size-larger" @change="setPref('fontSize', Number($event), 150)" />
+              <Slider :value="prefs().fontSize" min="10" max="22" step="1" label="Code size" minIcon="i-f7-textformat-size-smaller" maxIcon="i-f7-textformat-size-larger" @input="setPref('fontSize', Number($event), 150)" @change="setPref('fontSize', Number($event))" />
             </SettingsRow>
             <SettingsRow label="Line spacing" setting="line-height" keywords="line height leading compact relaxed">
               <SegmentedControl variant="mac" :value="prefs().lineHeight" label="Line spacing" :options="LINE_HEIGHT" @change="setPref('lineHeight', $event)" />
@@ -655,7 +661,7 @@ void loadUpdate()
             <SettingsGroup header="API key" footer="Kept in this computer's keychain and never shown again.">
               <SettingsRow :label="ai().hasKey ? 'A key is saved' : 'No key yet'" :description="ai().hasKey ? 'Type a new one to replace it.' : 'Bring your own from the provider.'" setting="ai-key" keywords="api key secret token" layout="stacked">
                 <div class="flex gap-2 items-center">
-                  <div class="flex-1 min-w-0"><PasswordInput variant="mac" :value="aiKey()" placeholder="Paste a key" @input="aiKey.set($event)" /></div>
+                  <div class="flex-1 min-w-0"><PasswordInput variant="mac" :value="aiKey()" :disabled="aiBusy()" placeholder="Paste a key" @input="aiKey.set($event)" @keydown.enter="saveKey()" /></div>
                   <Button appearance="mac" variant="primary" :disabled="aiBusy() || !aiKey().trim()" @click="saveKey()">Save</Button>
                 </div>
               </SettingsRow>
@@ -684,7 +690,7 @@ void loadUpdate()
                 <pre class="tb-config" data-tinkerbelle-mcp-config>{{ mcpConfig() }}</pre>
               </SettingsRow>
               <SettingsRow label="Copy the configuration">
-                <Button appearance="mac" @click="copyMcpConfig()">{{ copied() ? 'Copied' : 'Copy' }}</Button>
+                <Button appearance="mac" :label="copied() ? 'Copied' : 'Copy'" @click="copyMcpConfig()" />
               </SettingsRow>
             </SettingsGroup>
           @endif
@@ -693,7 +699,7 @@ void loadUpdate()
         <SettingsPane id="license" title="License">
           <SettingsGroup>
             <SettingsRow label="This copy" :description="licenseSummary()" setting="license-status" multiline>
-              <span class="tb-badge" :data-plan="planName()">{{ planName() }}</span>
+              <Badge size="sm" :variant="planBadgeVariant()" :data-plan="planName()">{{ planName() }}</Badge>
             </SettingsRow>
             <SettingsRow label="Plans and pricing" description="Opens the website." keywords="buy purchase upgrade pro price">
               <Button appearance="mac" @click="openSite('/pricing')">See Plans</Button>
@@ -702,7 +708,7 @@ void loadUpdate()
           <SettingsGroup header="License key" footer="A license covers two devices. Local projects and the sandbox are free.">
             <SettingsRow label="Activate on this device" setting="license-key" keywords="activate pro purchase" layout="stacked">
               <div class="flex gap-2 items-center">
-                <div class="flex-1 min-w-0"><TextInput variant="mac" :value="licenseKey()" placeholder="XXXX-XXXX-XXXX-XXXX" @input="licenseKey.set($event.target ? $event.target.value : $event)" /></div>
+                <div class="flex-1 min-w-0"><TextInput variant="mac" :value="licenseKey()" :disabled="licenseBusy()" placeholder="XXXX-XXXX-XXXX-XXXX" @input="licenseKey.set($event.target ? $event.target.value : $event)" @keydown.enter="activateLicense()" /></div>
                 <Button appearance="mac" variant="primary" :disabled="licenseBusy() || !licenseKey().trim()" @click="activateLicense()">Activate</Button>
               </div>
             </SettingsRow>
@@ -722,15 +728,17 @@ void loadUpdate()
 
         <SettingsPane id="updates" title="Software Update">
           <SettingsGroup>
-            <SettingsRow :label="'TinkerBelle ' + appVersion()" :description="updateStatus()" icon="i-f7-arrow-down-circle-fill" tone="green" setting="update" keywords="version upgrade new" multiline>
-              @if(updateInstalled())
-                <Button appearance="mac" variant="primary" @click="restartForUpdate()" data-tinkerbelle-restart>Restart Now</Button>
-              @elseif(updateReady())
-                <Button appearance="mac" variant="primary" :disabled="updateBusy()" @click="installUpdate()" data-tinkerbelle-install>Install</Button>
-              @else
-                <Button appearance="mac" :disabled="updateBusy()" @click="checkForUpdate()">Check Now</Button>
-              @endif
-            </SettingsRow>
+            <SettingsUpdateRow
+              appName="TinkerBelle"
+              icon="i-f7-arrow-down-circle-fill"
+              tone="green"
+              setting="update"
+              keywords="version upgrade new"
+              :status="updateRowStatus()"
+              @check="checkForUpdate()"
+              @install="installUpdate()"
+              @relaunch="restartForUpdate()"
+            />
             @if(updateNote())
               <SettingsRow :label="updateNote()" multiline></SettingsRow>
             @endif

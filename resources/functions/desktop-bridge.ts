@@ -18,15 +18,32 @@ function shell(): CraftShell | undefined {
   return (globalThis as { craft?: CraftShell }).craft
 }
 
-/** System Settings' own window: its sidebar is 250 wide, and it does not get narrower than both columns need. */
+/** System Settings' own window: its sidebar is 226 wide (matching `--stx-mac-sidebar-width`), and it does not get narrower than both columns need. */
 export const SETTINGS_WINDOW = { name: 'settings', title: 'Settings', width: 760, height: 560, minWidth: 700, minHeight: 440 }
+
+/** Tell an already-open Settings window (`<SettingsWindow storageKey="tinkerbelle">`) to switch panes. */
+function announceSettingsPane(pane: string): void {
+  if (!pane || typeof BroadcastChannel === 'undefined')
+    return
+  try {
+    const channel = new BroadcastChannel('stx:settings-window:tinkerbelle')
+    channel.postMessage({ pane })
+    channel.close()
+  }
+  catch {
+    // BroadcastChannel unavailable or blocked.
+  }
+}
 
 /**
  * Open Settings, or bring it forward if it is open. The name is what makes a
  * second Cmd+, raise the window instead of stacking another behind it.
  */
 export async function openSettingsWindow(pane?: string): Promise<void> {
-  const url = `${globalThis.location.origin}/settings${pane ? `#${encodeURIComponent(pane)}` : ''}`
+  const query = pane ? `?pane=${encodeURIComponent(pane)}` : ''
+  const url = `${globalThis.location.origin}/settings${query}`
+  if (pane)
+    announceSettingsPane(pane)
   const craft = shell()
   if (craft?.window?.open) {
     await craft.window.open({
@@ -34,7 +51,7 @@ export async function openSettingsWindow(pane?: string): Promise<void> {
       url,
       titlebarHidden: true,
       webSidebarMaterial: true,
-      webSidebarWidth: 250,
+      webSidebarWidth: 226,
       resizable: true,
     })
     return
