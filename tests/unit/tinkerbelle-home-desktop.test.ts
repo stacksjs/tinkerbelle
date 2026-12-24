@@ -4,7 +4,8 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { gzipSync } from 'node:zlib'
-import { deduplicateHtmlStyles, optimizeDesktopViews } from '../../app/Desktop/build-views'
+import { activationKeyFromUrl } from '../../app/Desktop/Agent'
+import { deduplicateHtmlStyles, factorDuplicateScopedScripts, minifyCss, minifyInlineScripts, optimizeDesktopViews } from '../../app/Desktop/build-views'
 import { createCompressedViewsHandler } from '../../app/Desktop/embedded-views'
 import { startAgent } from '../../app/TinkerBelle/agent'
 import { VERSION } from '../../app/TinkerBelle/build'
@@ -296,5 +297,80 @@ describe('TinkerBelle core improvements', () => {
     finally {
       rmSync(dir, { recursive: true, force: true })
     }
+  })
+
+  test('desktop view minifier, embedded-views headers, Agent deep-link validation, and PE security dir clearing', async () => {
+    // minifyCss must NEVER collapse descendant space before `:` or `::`, nor corrupt quoted strings / url()
+    const css = `
+      /* comment */
+      [data-tinkerbelle-theme] :focus-visible { outline: 2px solid #fff; content: "a : b"; background: url(data:image/svg+xml,<svg> </svg>); width: calc(100% - 12px); }
+      [data-tinkerbelle-theme] ::selection { background: #222; }
+    `
+    const min = minifyCss(css)
+    expect(min).toContain('[data-tinkerbelle-theme] :focus-visible{')
+    expect(min).toContain('[data-tinkerbelle-theme] ::selection{')
+    expect(min).toContain('content:"a : b"')
+    expect(min).toContain('calc(100% - 12px)')
+
+    // minifyInlineScripts re-escapes `</script` (which Bun.Transpiler unescapes from `<\/script>`) and skips non-JS script types like importmap
+    const htmlWithScripts = [
+      `<script type="importmap">{ "imports": { "foo": "/foo.js" } }</script>`,
+      `<script>function render() {\n  const closeTag = "<\\/script>";\n  const extra = "padding to exceed sixty four characters for minification";\n  return closeTag + extra;\n}</script>`,
+    ].join('')
+    const minHtml = minifyInlineScripts(htmlWithScripts)
+    expect(minHtml).toContain('<script type="importmap">{ "imports": { "foo": "/foo.js" } }</script>')
+    expect(minHtml).toContain('<\\/script>')
+    expect(minHtml.length).toBeLessThan(htmlWithScripts.length)
+
+    // factorDuplicateScopedScripts factors repeated STX IIFEs whose only difference is their embedded scopeId
+    const bodyFor = (id: string) => `const el = document.querySelector("[data-stx-id=\\"${id}\\"]"); if (el) { el.dataset.ready = "${id}"; console.log("initialized component scope", "${id}"); }`
+    const repeatedIife = `<script>(function(__scopeId){${bodyFor('stx_row_1')}})("stx_row_1");</script><script>(function(__scopeId){${bodyFor('stx_row_2')}})("stx_row_2");</script>`
+    const factored = factorDuplicateScopedScripts(repeatedIife)
+    expect(factored).toContain('window.__stxSharedSetup')
+    expect(factored.length).toBeLessThan(repeatedIife.length)
+
+    // embedded-views HEAD returns Content-Length + security headers + normalizes `//settings`
+    const settingsHtml = '<!doctype html><h1>Settings</h1>'
+    const handler = createCompressedViewsHandler({
+      '/settings.html': {
+        contentType: 'text/html; charset=utf-8',
+        gzipBase64: Buffer.from(gzipSync(Buffer.from(settingsHtml))).toString('base64'),
+      },
+      '/assets/logo.svg': {
+        contentType: 'image/svg+xml',
+        gzipBase64: Buffer.from(gzipSync(Buffer.from('<svg/>'))).toString('base64'),
+      },
+    })
+    const headRes = handler(new Request('http://127.0.0.1:9999//settings', { method: 'HEAD' }))
+    expect(headRes?.status).toBe(200)
+    expect(Number(headRes?.headers.get('content-length'))).toBe(settingsHtml.length)
+    expect(headRes?.headers.get('x-frame-options')).toBe('DENY')
+    expect(headRes?.headers.get('x-content-type-options')).toBe('nosniff')
+    expect(headRes?.headers.get('referrer-policy')).toBe('no-referrer')
+    const assetRes = handler(new Request('http://127.0.0.1:9999/assets/logo.svg'))
+    expect(assetRes?.headers.get('cache-control')).toBe('public, max-age=86400')
+
+    // Agent deep-link key validation
+    expect(activationKeyFromUrl('tinkerbelle://activate?key=TB-PRO-12345678')).toBe('TB-PRO-12345678')
+    expect(activationKeyFromUrl('tinkerbelle:///activate/?key=TB-PRO-12345678')).toBe('TB-PRO-12345678')
+    expect(activationKeyFromUrl('tinkerbelle://activate?key=short')).toBeUndefined()
+    expect(activationKeyFromUrl('tinkerbelle://activate?key=bad%20key%20chars!')).toBeUndefined()
+    expect(activationKeyFromUrl('https://activate?key=TB-PRO-12345678')).toBeUndefined()
+
+    // patchPeSubsystemGui clears PE32+ Security Directory (DataDirectory[4] at optOff + 144)
+    const peOff = 0x80
+    const pe = Buffer.alloc(peOff + 24 + 160)
+    pe[0] = 0x4D
+    pe[1] = 0x5A
+    pe.writeUInt32LE(peOff, 0x3C)
+    pe[peOff] = 0x50
+    pe[peOff + 1] = 0x45
+    pe.writeUInt16LE(0x20B, peOff + 24)
+    pe.writeUInt16LE(3, peOff + 24 + 68)
+    pe.writeUInt32LE(0x123456, peOff + 24 + 144)
+    pe.writeUInt32LE(0x2000, peOff + 24 + 148)
+    expect(patchPeSubsystemGui(pe)).toBe(true)
+    expect(pe.readUInt32LE(peOff + 24 + 144)).toBe(0)
+    expect(pe.readUInt32LE(peOff + 24 + 148)).toBe(0)
   })
 })

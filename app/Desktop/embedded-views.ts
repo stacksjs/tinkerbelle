@@ -2,7 +2,7 @@ import { Buffer } from 'node:buffer'
 import { gunzipSync } from 'node:zlib'
 
 /**
- * Serves pre-gzipped desktop views embedded in the `home-app` desktop bundle.
+ * Serves pre-gzipped desktop views embedded in the desktop bundle.
  *
  * Views are gzipped at build time (level 9), cutting ~2 MB of static HTML/CSS/JS
  * down to ~280 KB inside the binary. When the webview sends `Accept-Encoding: gzip`
@@ -42,6 +42,8 @@ export function createCompressedViewsHandler(
   const rawCache = new Map<string, Uint8Array<ArrayBuffer>>()
 
   const toArrayBufferView = (bytes: Uint8Array): Uint8Array<ArrayBuffer> => {
+    if (bytes.buffer instanceof ArrayBuffer && bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength)
+      return new Uint8Array(bytes.buffer)
     const out = new Uint8Array(bytes.byteLength)
     out.set(bytes)
     return out
@@ -71,7 +73,10 @@ export function createCompressedViewsHandler(
 
     let clean: string
     try {
-      clean = decodeURIComponent(new URL(request.url).pathname).replace(/\/+$/, '') || '/index'
+      const normalized = decodeURIComponent(new URL(request.url).pathname)
+        .replace(/\/{2,}/g, '/')
+        .replace(/\/+$/, '')
+      clean = normalized || '/index'
     }
     catch {
       return undefined
@@ -89,20 +94,30 @@ export function createCompressedViewsHandler(
       const headers = new Headers({
         'content-type': asset.contentType,
         'vary': 'Accept-Encoding',
+        'x-content-type-options': 'nosniff',
+        'referrer-policy': 'no-referrer',
       })
-      if (candidate.endsWith('.html'))
+      if (candidate.endsWith('.html')) {
         headers.set('cache-control', 'no-store')
-      else if (candidate.startsWith('/_stx/'))
+        headers.set('x-frame-options', 'DENY')
+      }
+      else if (candidate.startsWith('/_stx/')) {
         headers.set('cache-control', 'public, max-age=31536000, immutable')
-
-      if (acceptsGzip(request.headers.get('accept-encoding'))) {
-        headers.set('content-encoding', 'gzip')
-        const body = request.method === 'HEAD' ? null : getGz(candidate, asset.gzipBase64)
-        return new Response(body, { status: 200, headers })
+      }
+      else if (candidate.startsWith('/assets/')) {
+        headers.set('cache-control', 'public, max-age=86400')
       }
 
-      const body = request.method === 'HEAD' ? null : getRaw(candidate, asset.gzipBase64)
-      return new Response(body, { status: 200, headers })
+      if (acceptsGzip(request.headers.get('accept-encoding'))) {
+        const bytes = getGz(candidate, asset.gzipBase64)
+        headers.set('content-encoding', 'gzip')
+        headers.set('content-length', String(bytes.byteLength))
+        return new Response(request.method === 'HEAD' ? null : bytes, { status: 200, headers })
+      }
+
+      const bytes = getRaw(candidate, asset.gzipBase64)
+      headers.set('content-length', String(bytes.byteLength))
+      return new Response(request.method === 'HEAD' ? null : bytes, { status: 200, headers })
     }
 
     return undefined

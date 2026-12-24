@@ -1,6 +1,10 @@
 import type { WebviewAgentModule } from '@stacksjs/desktop-build'
+import type { SecretStore } from '../TinkerBelle/ai'
 import type { EmbeddedGzipAsset } from './embedded-views'
-import { existsSync } from 'node:fs'
+import { timingSafeEqual } from 'node:crypto'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { basename, join } from 'node:path'
 import process from 'node:process'
 import {
   acquireWebviewInstance,
@@ -20,6 +24,7 @@ import {
   updateRequestHandler,
   WAIT_PID_FLAG,
 } from '@stacksjs/desktop-build'
+import { CSRF_HEADER } from '../TinkerBelle/core'
 import { createCompressedViewsHandler } from './embedded-views'
 
 export interface HomeWebviewManifest {
@@ -56,6 +61,50 @@ export interface RunHomeWebviewOptions {
   module: WebviewAgentModule
 }
 
+const SECURITY_HEADERS: Record<string, string> = {
+  'x-content-type-options': 'nosniff',
+  'referrer-policy': 'no-referrer',
+}
+
+function safeEquals(a: string, b: string): boolean {
+  const ab = Buffer.from(a)
+  const bb = Buffer.from(b)
+  if (ab.length !== bb.length)
+    return false
+  return timingSafeEqual(ab, bb)
+}
+
+function createMemorySecrets(): SecretStore {
+  const bag = new Map<string, string>()
+  return {
+    get: async name => bag.get(name) ?? null,
+    set: async (name, value) => { bag.set(name, value) },
+    delete: async (name) => { bag.delete(name) },
+  }
+}
+
+function readSavedPort(filePath: string): number {
+  try {
+    const raw = readFileSync(filePath, 'utf8').trim()
+    const parsed = Number(raw)
+    if (Number.isInteger(parsed) && parsed >= 1024 && parsed <= 65535)
+      return parsed
+  }
+  catch {
+    // Missing or unreadable port file.
+  }
+  return 0
+}
+
+function savePort(filePath: string, port: number): void {
+  try {
+    writeFileSync(filePath, `${port}\n`, { mode: 0o600 })
+  }
+  catch {
+    // Non-fatal if data dir is read-only.
+  }
+}
+
 async function readSecondInstance(request: Request): Promise<{ args: string[], cwd: string, url?: string } | null> {
   const body = await request.json().catch(() => null) as { args?: unknown, cwd?: unknown, url?: unknown } | null
   if (!body || !Array.isArray(body.args) || !body.args.every(arg => typeof arg === 'string'))
@@ -68,6 +117,8 @@ async function readSecondInstance(request: Request): Promise<{ args: string[], c
 }
 
 function isAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0)
+    return false
   try {
     process.kill(pid, 0)
     return true
@@ -87,19 +138,51 @@ function spawnCraftWindow(command: string[], env: Record<string, string>) {
   const child = Bun.spawn(command, {
     env: { ...process.env, ...env },
     stdio: ['ignore', 'inherit', 'pipe'],
+    windowsHide: true,
   })
+  // Stream stderr line-by-line instead of buffering the entire child lifetime in RAM.
   if (child.stderr) {
-    void new Response(child.stderr).text().then((stderr) => {
-      const lines = stderr.split('\n').filter(line => line.trim())
-      if (lines.length)
-        console.error(`[craft] ${lines.join('\n')}`)
-    }).catch(() => {})
+    void (async () => {
+      const decoder = new TextDecoder()
+      let pending = ''
+      try {
+        for await (const chunk of child.stderr) {
+          pending += decoder.decode(chunk, { stream: true })
+          const lines = pending.split(/\r?\n/)
+          pending = lines.pop() ?? ''
+          for (const line of lines) {
+            if (line.trim())
+              console.error(`[craft] ${line.slice(0, 4096)}`)
+          }
+          if (pending.length > 8192) {
+            console.error(`[craft] ${pending.slice(0, 4096)}`)
+            pending = ''
+          }
+        }
+        pending += decoder.decode()
+        if (pending.trim())
+          console.error(`[craft] ${pending.slice(0, 4096)}`)
+      }
+      catch {
+        // Pipe closed on exit.
+      }
+    })()
   }
-  return { exited: child.exited, kill: () => child.kill() }
+  return {
+    exited: child.exited,
+    kill: () => {
+      try {
+        child.kill()
+      }
+      catch {
+        // Already exited.
+      }
+    },
+  }
 }
 
 /**
- * Slim `home-app` webview desktop launcher for TinkerBelle.
+ * Slim unified `home` webview desktop launcher for TinkerBelle.
  *
  * Uses `@stacksjs/desktop-build`'s single-instance lock, session cookie gate,
  * Craft window launcher, and signed updater while serving pre-gzipped embedded
@@ -108,11 +191,33 @@ function spawnCraftWindow(command: string[], env: Record<string, string>) {
 export async function runHomeWebviewApp(options: RunHomeWebviewOptions): Promise<number> {
   const { manifest, module: agentModule } = options
   const smokeMode = process.env.TINKERBELLE_SMOKE_AGENT === '1'
-  const paths = desktopAppPaths(manifest.appName)
+
+  // Enable packaged unified `home` self-spawn LSP (`HOME_BE_TOOL=1`) when not running under `bun`.
+  const execBase = basename(process.execPath).toLowerCase()
+  if (process.env.TINKERBELLE_HOME_SELF_LSP === undefined && execBase !== 'bun' && execBase !== 'bun.exe')
+    process.env.TINKERBELLE_HOME_SELF_LSP = '1'
+
+  const realPaths = desktopAppPaths(manifest.appName)
+  const smokeTempDir = smokeMode ? mkdtempSync(join(tmpdir(), 'tinkerbelle-smoke-')) : undefined
+  const paths = smokeTempDir
+    ? {
+        ...realPaths,
+        dataDir: smokeTempDir,
+        lockFile: join(smokeTempDir, 'instance.lock'),
+        logFile: join(smokeTempDir, 'tinkerbelle.log'),
+        updatesDir: join(smokeTempDir, 'updates'),
+      }
+    : realPaths
+
   const tag = `[${manifest.appName}]`
   const loggingToFile = !smokeMode && logToFileWhenDetached(paths.logFile)
   const launch = parseLaunchArguments(process.argv.slice(2), manifest.urlSchemes ?? [])
   const incoming = { args: launch.args, cwd: process.cwd(), ...(launch.url ? { url: launch.url } : {}) }
+
+  const cleanupSmokeDir = (): void => {
+    if (smokeTempDir)
+      rmSync(smokeTempDir, { recursive: true, force: true })
+  }
 
   if (launch.waitPid)
     await waitForExit(launch.waitPid)
@@ -126,6 +231,7 @@ export async function runHomeWebviewApp(options: RunHomeWebviewOptions): Promise
     }
     catch (error) {
       console.error(`${tag} could not start: ${error instanceof Error ? error.message : String(error)}`)
+      cleanupSmokeDir()
       return 1
     }
   }
@@ -136,15 +242,18 @@ export async function runHomeWebviewApp(options: RunHomeWebviewOptions): Promise
 
   if (!lock.acquired) {
     const reached = await forwardToInstance(paths.lockFile, incoming)
-    if (process.platform !== 'darwin' && manifest.runtimeFlags?.includes('--single-instance'))
+    // Only invoke the Craft single-instance focus helper when handover succeeded so we never spawn an orphan `about:blank` window.
+    if (reached && process.platform !== 'darwin' && manifest.runtimeFlags?.includes('--single-instance'))
       await spawnCraftWindow(craftWindowCommand(manifest as never, runtime, 'about:blank', incoming), {}).exited.catch(() => 0)
     console.log(reached ? `${tag} already running; handed over` : `${tag} already running`)
+    cleanupSmokeDir()
     return 0
   }
 
   applyWidenedPath()
 
   const serveView = createCompressedViewsHandler(options.views)
+  const csrfToken = crypto.randomUUID().replaceAll('-', '') + crypto.randomUUID().replaceAll('-', '')
   let port = 0
   let markReady!: () => void
   const windowReady = new Promise<void>((resolve) => {
@@ -172,6 +281,44 @@ export async function runHomeWebviewApp(options: RunHomeWebviewOptions): Promise
     : undefined
   const answerUpdate = updater ? updateRequestHandler(updater) : undefined
 
+  const checkDesktopUpdateCsrf = (request: Request): Response | undefined => {
+    if (request.method === 'GET' || request.method === 'HEAD')
+      return undefined
+    const originHeader = request.headers.get('origin')
+    const allowed1 = `http://127.0.0.1:${port}`
+    const allowed2 = `http://localhost:${port}`
+    if (!originHeader || (originHeader !== allowed1 && originHeader !== allowed2)) {
+      return new Response(JSON.stringify({ error: 'Forbidden: cross-origin or missing Origin header.' }), {
+        status: 403,
+        headers: { 'content-type': 'application/json', 'cache-control': 'no-store', ...SECURITY_HEADERS },
+      })
+    }
+    const fetchSite = request.headers.get('sec-fetch-site')
+    if (fetchSite !== null && fetchSite !== 'same-origin') {
+      return new Response(JSON.stringify({ error: 'Forbidden: cross-site or cross-port request rejected.' }), {
+        status: 403,
+        headers: { 'content-type': 'application/json', 'cache-control': 'no-store', ...SECURITY_HEADERS },
+      })
+    }
+    const givenToken = request.headers.get(CSRF_HEADER) ?? ''
+    if (!givenToken || !safeEquals(givenToken, csrfToken)) {
+      return new Response(JSON.stringify({ error: 'Forbidden: missing or invalid CSRF token.' }), {
+        status: 403,
+        headers: { 'content-type': 'application/json', 'cache-control': 'no-store', ...SECURITY_HEADERS },
+      })
+    }
+    if (request.method === 'POST') {
+      const ct = (request.headers.get('content-type') ?? '').split(';')[0]!.trim().toLowerCase()
+      if (ct !== 'application/json') {
+        return new Response(JSON.stringify({ error: 'Content-Type must be application/json.' }), {
+          status: 415,
+          headers: { 'content-type': 'application/json', 'cache-control': 'no-store', ...SECURITY_HEADERS },
+        })
+      }
+    }
+    return undefined
+  }
+
   const context = () => ({
     appName: manifest.appName,
     version: manifest.version,
@@ -179,6 +326,9 @@ export async function runHomeWebviewApp(options: RunHomeWebviewOptions): Promise
     port,
     dataDir: paths.dataDir,
   })
+
+  const portFile = join(paths.dataDir, 'agent.port')
+  mkdirSync(paths.dataDir, { recursive: true })
 
   let server: ReturnType<typeof Bun.serve> | undefined
   try {
@@ -190,26 +340,37 @@ export async function runHomeWebviewApp(options: RunHomeWebviewOptions): Promise
       if (decision.allow === 'instance') {
         const nextLaunch = await readSecondInstance(request)
         if (!nextLaunch)
-          return new Response('Bad request', { status: 400 })
+          return new Response('Bad request', { status: 400, headers: SECURITY_HEADERS })
         try {
           await agentModule.secondInstance?.(nextLaunch)
         }
         catch (error) {
           console.error(`[agent] second instance: ${error instanceof Error ? error.message : String(error)}`)
         }
-        return new Response(null, { status: 204 })
+        return new Response(null, { status: 204, headers: SECURITY_HEADERS })
       }
 
       if (decision.allow === 'asset')
-        return serveView(request) ?? new Response('Not found', { status: 404 })
+        return serveView(request) ?? new Response('Not found', { status: 404, headers: SECURITY_HEADERS })
 
       if (decision.allow === 'window')
         markReady()
 
       try {
-        const updateResp = await answerUpdate?.(request)
-        if (updateResp instanceof Response)
-          return updateResp
+        const pathname = new URL(request.url).pathname
+        if (answerUpdate && pathname.startsWith('/__desktop/update')) {
+          const csrfError = checkDesktopUpdateCsrf(request)
+          if (csrfError)
+            return csrfError
+          const updateResp = await answerUpdate(request)
+          if (updateResp instanceof Response) {
+            for (const [k, v] of Object.entries(SECURITY_HEADERS)) {
+              if (!updateResp.headers.has(k))
+                updateResp.headers.set(k, v)
+            }
+            return updateResp
+          }
+        }
         const moduleResp = await agentModule.fetch?.(request, context())
         if (moduleResp instanceof Response)
           return moduleResp
@@ -218,31 +379,53 @@ export async function runHomeWebviewApp(options: RunHomeWebviewOptions): Promise
         console.error(`[agent] ${request.method} ${new URL(request.url).pathname}: ${error instanceof Error ? error.message : String(error)}`)
         return new Response(JSON.stringify({ error: 'Internal Server Error' }), {
           status: 500,
-          headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' },
+          headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store', ...SECURITY_HEADERS },
         })
       }
 
       if (decision.allow === 'public')
-        return new Response('Not found', { status: 404 })
+        return new Response('Not found', { status: 404, headers: SECURITY_HEADERS })
 
-      return serveView(request) ?? new Response('Not found', { status: 404 })
+      return serveView(request) ?? new Response('Not found', { status: 404, headers: SECURITY_HEADERS })
     }
 
-    server = Bun.serve({
-      hostname: '127.0.0.1',
-      port: smokeMode ? 0 : (manifest.port ?? 0),
-      idleTimeout: 0,
-      fetch: fetchHandler,
-    })
+    const desiredPort = smokeMode
+      ? 0
+      : (manifest.port ?? readSavedPort(portFile))
+
+    try {
+      server = Bun.serve({
+        hostname: '127.0.0.1',
+        port: desiredPort,
+        idleTimeout: 0,
+        fetch: fetchHandler,
+      })
+    }
+    catch (error) {
+      if (desiredPort === 0)
+        throw error
+      // Previously saved port is now busy — fall back cleanly to an ephemeral port.
+      server = Bun.serve({
+        hostname: '127.0.0.1',
+        port: 0,
+        idleTimeout: 0,
+        fetch: fetchHandler,
+      })
+    }
     port = server.port ?? 0
-    if (!smokeMode)
+    if (!smokeMode) {
+      if (manifest.port === undefined && port > 0)
+        savePort(portFile, port)
       publishInstancePort(paths.lockFile, lock.record, port)
+    }
 
     await agentModule.start?.({
       ...context(),
       launch: incoming,
+      csrfToken,
+      ...(smokeMode ? { secrets: createMemorySecrets() } : {}),
       ...(updater ? { updater } : {}),
-    })
+    } as never)
   }
   catch (error) {
     console.error(`${tag} could not start: ${error instanceof Error ? error.stack ?? error.message : String(error)}`)
@@ -258,6 +441,7 @@ export async function runHomeWebviewApp(options: RunHomeWebviewOptions): Promise
       }).catch(() => {})
       releaseWebviewInstance(paths.lockFile)
     }
+    cleanupSmokeDir()
     return 1
   }
 
@@ -268,7 +452,7 @@ export async function runHomeWebviewApp(options: RunHomeWebviewOptions): Promise
   }
 
   if (smokeMode) {
-    // Headless CI smoke mode: run in-process HTTP + SQLite + view + auth + CSRF checks and exit cleanly.
+    // Headless CI smoke mode: isolated temp DB + in-memory secrets; never touches real user DB or OS Keychain.
     const url = launchUrl(manifest.startPath)
     const origin = `http://127.0.0.1:${port}`
     try {
@@ -296,28 +480,25 @@ export async function runHomeWebviewApp(options: RunHomeWebviewOptions): Promise
       if (stateRes.status !== 200 || stateJson.version !== manifest.version || !stateJson.csrfToken)
         throw new Error(`state endpoint check failed: ${JSON.stringify(stateJson)}`)
 
+      const csrfHeaders = {
+        cookie,
+        'origin': origin,
+        'sec-fetch-site': 'same-origin',
+        'content-type': 'application/json',
+        'x-tinkerbelle-csrf': stateJson.csrfToken,
+      }
+
       // Verify SQLite-backed preferences write with CSRF protection
       const prefRes = await fetch(`${origin}/__tinkerbelle/preferences`, {
         method: 'POST',
-        headers: {
-          cookie,
-          'origin': origin,
-          'content-type': 'application/json',
-          'x-tinkerbelle-csrf': stateJson.csrfToken,
-        },
+        headers: csrfHeaders,
         body: JSON.stringify({ tabSize: 4 }),
       })
       const prefJson = await prefRes.json() as { tabSize?: number }
       if (prefRes.status !== 200 || prefJson.tabSize !== 4)
         throw new Error(`preferences write failed: status=${prefRes.status} body=${JSON.stringify(prefJson)}`)
 
-      // Verify sandbox connection + >94 KB gzipped runner preamble pipe write + live chunked NDJSON eval when Bun is installed
-      const csrfHeaders = {
-        cookie,
-        'origin': origin,
-        'content-type': 'application/json',
-        'x-tinkerbelle-csrf': stateJson.csrfToken,
-      }
+      // Verify sandbox connection + live eval + language endpoint when Bun is installed
       if (Bun.which('bun')) {
         const connRes = await fetch(`${origin}/__tinkerbelle/connect`, {
           method: 'POST',
@@ -335,9 +516,17 @@ export async function runHomeWebviewApp(options: RunHomeWebviewOptions): Promise
         const ndjson = await runRes.text()
         if (runRes.status !== 200 || !ndjson.includes('"v":42'))
           throw new Error(`sandbox eval stream failed: status=${runRes.status} ndjson=${ndjson}`)
+
+        const langRes = await fetch(`${origin}/__tinkerbelle/language`, {
+          method: 'POST',
+          headers: csrfHeaders,
+          body: JSON.stringify({ action: 'diagnostics', text: 'const x = 1' }),
+        })
+        if (langRes.status !== 200)
+          throw new Error(`language endpoint check failed: status=${langRes.status} body=${await langRes.text()}`)
       }
 
-      // Verify packaged MCP server JSON-RPC works end-to-end when keychain is available
+      // Verify packaged MCP server JSON-RPC end-to-end against isolated in-memory secrets
       const mcpOn = await fetch(`${origin}/__tinkerbelle/mcp-settings`, {
         method: 'POST',
         headers: csrfHeaders,
@@ -356,26 +545,22 @@ export async function runHomeWebviewApp(options: RunHomeWebviewOptions): Promise
             body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }),
           })
           const mcpBody = await mcpInit.text()
-          await fetch(`${origin}/__tinkerbelle/mcp-settings`, {
-            method: 'POST',
-            headers: csrfHeaders,
-            body: JSON.stringify({ enabled: false }),
-          }).catch(() => {})
           if (mcpInit.status !== 200 || !mcpBody.includes('evaluate') || !mcpBody.includes('get_panels'))
             throw new Error(`packaged MCP check failed: status=${mcpInit.status} body=${mcpBody.slice(0, 300)}`)
         }
       }
 
       console.log(`TINKERBELLE_HOME_APP_SMOKE_OK version=${manifest.version} port=${port}`)
-      await agentModule.stop?.()
-      server.stop(true)
       return 0
     }
     catch (error) {
       console.error(`TINKERBELLE_HOME_APP_SMOKE_FAILED: ${error instanceof Error ? error.stack ?? error.message : String(error)}`)
+      return 1
+    }
+    finally {
       await Promise.resolve(agentModule.stop?.()).catch(() => {})
       server.stop(true)
-      return 1
+      cleanupSmokeDir()
     }
   }
 
@@ -419,7 +604,12 @@ export async function runHomeWebviewApp(options: RunHomeWebviewOptions): Promise
 
   const signals: NodeJS.Signals[] = process.platform === 'win32' ? ['SIGINT', 'SIGTERM'] : ['SIGTERM', 'SIGINT', 'SIGHUP']
   const onSignal = (): void => {
-    void stop().then(() => process.exit(0))
+    const hardExit = setTimeout(() => process.exit(0), 5_000)
+    hardExit.unref?.()
+    void stop().finally(() => {
+      clearTimeout(hardExit)
+      process.exit(0)
+    })
   }
   for (const signal of signals)
     process.on(signal, onSignal)
@@ -430,7 +620,7 @@ export async function runHomeWebviewApp(options: RunHomeWebviewOptions): Promise
     process.off(signal, onSignal)
   await stop()
   await updater?.relaunchIfInstalled()
-  return 0
+  return code === 0 ? 0 : (code ?? 1)
 }
 
 export { INSTANCE_PATH }

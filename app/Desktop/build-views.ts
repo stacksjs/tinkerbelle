@@ -5,25 +5,147 @@
  * 1. Builds `resources/desktop` with `@stacksjs/stx` `buildStaticSite`.
  * 2. Drops the redundant `404.html` duplicate of `index.html` (~700 KB saved)
  *    and any unreferenced copied assets (e.g. 116 KB `assets/images/app-icon.png`).
- * 3. Deduplicates identical `<style>` blocks and minifies inline + external CSS.
+ * 3. Deduplicates identical `<style>` blocks and minifies inline + external CSS
+ *    without corrupting descendant pseudo-selectors (`[attr] :focus-visible`),
+ *    quoted strings, `url(...)`, or `calc(...)`.
  * 4. Factors repeated identical `(function(__scopeId){...})("...")` component
- *    setup IIFEs (e.g. 57x `stx_settings_row`, 20x `stx_settings_group`) into
- *    one shared function per body and strips JS comments/whitespace.
+ *    setup IIFEs (including bodies parameterized by scope ID) into one shared
+ *    function per template and whitespace-minifies inline JS scripts cleanly.
  */
 import { createHash } from 'node:crypto'
 import { existsSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
-import { basename, join, relative, resolve } from 'node:path'
+import { join, relative, resolve } from 'node:path'
 import process from 'node:process'
 import { buildStaticSite } from '@stacksjs/stx'
 
-/** Safe CSS minifier: strips block comments and redundant whitespace while keeping `calc(...)` spacing intact. */
+/**
+ * Spec-safe CSS minifier:
+ * - Preserves quoted strings (`"..."`, `'...'`) and `url(...)` verbatim.
+ * - Strips `/* ... *\/` comments outside strings/`url()`.
+ * - Collapses whitespace outside strings without ever stripping the descendant
+ *   combinator before `:` / `::` (e.g. `[data-tinkerbelle-theme] :focus-visible`,
+ *   `[data-tinkerbelle-theme] ::selection`) or breaking `calc(...)` spacing.
+ */
 export function minifyCss(css: string): string {
-  return css
-    .replace(/\/\*[\s\S]*?\*\//g, '')
-    .replace(/\s+/g, ' ')
-    .replace(/\s*([{}:;,>~])\s*/g, '$1')
-    .replace(/;}/g, '}')
-    .trim()
+  const out: string[] = []
+  const len = css.length
+  let i = 0
+  let pendingSpace = false
+
+  const lastNonSpaceChar = (): string => {
+    for (let j = out.length - 1; j >= 0; j--) {
+      const part = out[j]!
+      if (part.length > 0)
+        return part[part.length - 1]!
+    }
+    return ''
+  }
+
+  const flushSpaceIfNeeded = (nextChar: string): void => {
+    if (!pendingSpace)
+      return
+    pendingSpace = false
+    const prev = lastNonSpaceChar()
+    if (!prev)
+      return
+    // Never strip space before `:` (could be descendant pseudo-selector like `[attr] :focus-visible`).
+    // Safe to strip whitespace around structural tokens `{`, `}`, `;`, `,`, `>`, `~`, and after `:` when not followed by `:`.
+    if (prev === '{' || prev === '}' || prev === ';' || prev === ',' || prev === '>' || prev === '~' || prev === '(')
+      return
+    if (prev === ':' && nextChar !== ':')
+      return
+    if (nextChar === '{' || nextChar === '}' || nextChar === ';' || nextChar === ',' || nextChar === '>' || nextChar === '~' || nextChar === ')')
+      return
+    out.push(' ')
+  }
+
+  while (i < len) {
+    const ch = css[i]!
+
+    // Block comment
+    if (ch === '/' && css[i + 1] === '*') {
+      const end = css.indexOf('*/', i + 2)
+      i = end < 0 ? len : end + 2
+      continue
+    }
+
+    // Quoted string
+    if (ch === '"' || ch === '\'') {
+      flushSpaceIfNeeded(ch)
+      const quote = ch
+      let j = i + 1
+      while (j < len) {
+        if (css[j] === '\\' && j + 1 < len) {
+          j += 2
+          continue
+        }
+        if (css[j] === quote) {
+          j++
+          break
+        }
+        j++
+      }
+      out.push(css.slice(i, j))
+      i = j
+      continue
+    }
+
+    // Preserve url(...) verbatim so unquoted data URIs / paths with spaces or `//` are untouched
+    if ((ch === 'u' || ch === 'U') && css.slice(i, i + 4).toLowerCase() === 'url(') {
+      flushSpaceIfNeeded(ch)
+      let j = i + 4
+      while (j < len && /\s/.test(css[j]!))
+        j++
+      if (j < len && (css[j] === '"' || css[j] === '\'')) {
+        const quote = css[j]!
+        j++
+        while (j < len) {
+          if (css[j] === '\\' && j + 1 < len) {
+            j += 2
+            continue
+          }
+          if (css[j] === quote) {
+            j++
+            break
+          }
+          j++
+        }
+        while (j < len && css[j] !== ')')
+          j++
+      }
+      else {
+        while (j < len && css[j] !== ')')
+          j++
+      }
+      if (j < len && css[j] === ')')
+        j++
+      out.push(css.slice(i, j))
+      i = j
+      continue
+    }
+
+    // Whitespace
+    if (ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r' || ch === '\f') {
+      pendingSpace = true
+      i++
+      continue
+    }
+
+    // Drop redundant `;` right before `}`
+    if (ch === '}' && lastNonSpaceChar() === ';') {
+      const last = out[out.length - 1]!
+      if (last.length === 1)
+        out.pop()
+      else
+        out[out.length - 1] = last.slice(0, -1)
+    }
+
+    flushSpaceIfNeeded(ch)
+    out.push(ch)
+    i++
+  }
+
+  return out.join('').trim()
 }
 
 /**
@@ -44,24 +166,55 @@ export function deduplicateHtmlStyles(html: string): string {
 
 const SCOPED_IIFE_RE = /^\s*\(function\(__scopeId\)\s*\{([\s\S]+)\}\)\((['"])([A-Za-z0-9_$-]+)\2\);?\s*$/
 
+const SCRIPT_TAG_RE = /<script\b((?:[^>"']|"[^"]*"|'[^']*')*)>([\s\S]*?)<\/script>/gi
+
+function isExecutableJsScript(attrs: string): boolean {
+  if (/\bsrc\s*=/i.test(attrs))
+    return false
+  const typeMatch = /\btype\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i.exec(attrs)
+  if (!typeMatch)
+    return true
+  const rawType = (typeMatch[1] ?? typeMatch[2] ?? typeMatch[3] ?? '').split(';')[0]!.trim().toLowerCase()
+  return rawType === '' || rawType === 'text/javascript' || rawType === 'application/javascript' || rawType === 'module' || rawType === 'text/ecmascript' || rawType === 'application/ecmascript'
+}
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+}
+
+/**
+ * Normalize an IIFE body by replacing quoted occurrences of its own scope ID
+ * literal (`"stx_..."` / `'stx_...'`) with `__scopeId` so per-instance STX
+ * component scripts that differ only in their scope ID factor cleanly.
+ */
+function parameterizeScopedBody(body: string, scopeId: string): string {
+  if (!scopeId || scopeId.length < 3)
+    return body
+  const escaped = escapeRegExp(scopeId)
+  return body
+    .replace(new RegExp(`(['"])${escaped}\\1`, 'g'), '__scopeId')
+    .replace(new RegExp(`\\[data-stx-id=\\\\"${escaped}\\\\"\\]`, 'g'), '[data-stx-id=\\"" + __scopeId + "\\"]')
+    .replace(new RegExp(`\\[data-stx-id="${escaped}"\\]`, 'g'), '[data-stx-id="\' + __scopeId + \'"]')
+}
+
 /**
  * Factor repeated identical `(function(__scopeId){BODY})("SCOPE_ID")` setup
- * scripts (emitted per component instance by STX static builds — e.g. 57x
- * `stx_settings_row` and 20x `stx_settings_group` in `settings.html`) into a
- * single shared function on `window.__stxSharedSetup` + 1-line calls.
+ * scripts (including bodies whose only difference is their embedded `SCOPE_ID`
+ * string literal, e.g. `stx_settings_row` and `stx_settings_group` in
+ * `settings.html`) into a single shared function on `window.__stxSharedSetup`.
  */
 export function factorDuplicateScopedScripts(html: string): string {
   const occurrences = new Map<string, number>()
-  const scriptRe = /<script\b([^>]*)>([\s\S]*?)<\/script>/gi
+  const scriptRe = new RegExp(SCRIPT_TAG_RE.source, 'gi')
   let match: RegExpExecArray | null
   while ((match = scriptRe.exec(html)) !== null) {
     const attrs = match[1]!
-    if (/\bsrc\s*=/.test(attrs))
+    if (!isExecutableJsScript(attrs))
       continue
     const iife = SCOPED_IIFE_RE.exec(match[2]!)
     if (!iife)
       continue
-    const body = iife[1]!.trim()
+    const body = parameterizeScopedBody(iife[1]!.trim(), iife[3]!)
     occurrences.set(body, (occurrences.get(body) ?? 0) + 1)
   }
 
@@ -76,17 +229,17 @@ export function factorDuplicateScopedScripts(html: string): string {
   if (sharedIdByBody.size === 0)
     return html
 
-  return html.replace(/<script\b([^>]*)>([\s\S]*?)<\/script>/gi, (full, attrs: string, code: string) => {
-    if (/\bsrc\s*=/.test(attrs))
+  return html.replace(SCRIPT_TAG_RE, (full, attrs: string, code: string) => {
+    if (!isExecutableJsScript(attrs))
       return full
     const iife = SCOPED_IIFE_RE.exec(code)
     if (!iife)
       return full
-    const body = iife[1]!.trim()
+    const scopeId = iife[3]!
+    const body = parameterizeScopedBody(iife[1]!.trim(), scopeId)
     const key = sharedIdByBody.get(body)
     if (!key)
       return full
-    const scopeId = iife[3]!
     if (!defined.has(key)) {
       defined.add(key)
       return `<script${attrs}>(window.__stxSharedSetup=window.__stxSharedSetup||{})[${JSON.stringify(key)}]=function(__scopeId){${body}};window.__stxSharedSetup[${JSON.stringify(key)}](${JSON.stringify(scopeId)});</script>`
@@ -99,19 +252,26 @@ const jsMinifier = typeof Bun !== 'undefined' && typeof Bun.Transpiler === 'func
   ? new Bun.Transpiler({ loader: 'js', minifyWhitespace: true })
   : null
 
-/** Whitespace-minify inline JS `<script>` tags without mangling identifiers needed by STX runtime. */
+/**
+ * Whitespace-minify inline JS `<script>` tags without mangling identifiers
+ * needed by STX runtime, escaping `</script` inside strings as `<\/script`
+ * so large scripts (like `index.html`) minify safely.
+ */
 export function minifyInlineScripts(html: string): string {
   if (!jsMinifier)
     return html
-  return html.replace(/<script\b([^>]*)>([\s\S]*?)<\/script>/gi, (full, attrs: string, code: string) => {
-    if (/\bsrc\s*=/.test(attrs) || /\btype\s*=\s*["']application\/(?:json|ld\+json)["']/i.test(attrs))
+  return html.replace(SCRIPT_TAG_RE, (full, attrs: string, code: string) => {
+    if (!isExecutableJsScript(attrs))
       return full
     const trimmed = code.trim()
     if (trimmed.length < 64)
       return full
     try {
-      const minified = jsMinifier.transformSync(trimmed).trim()
-      if (minified.length > 0 && minified.length < code.length && !minified.includes('</script'))
+      const minified = jsMinifier
+        .transformSync(trimmed)
+        .trim()
+        .replace(/(<)\/(script\b)/gi, '$1\\/$2')
+      if (minified.length > 0 && minified.length < code.length)
         return `<script${attrs}>${minified}</script>`
     }
     catch {
@@ -173,15 +333,15 @@ export function optimizeDesktopViews(outDir: string): { removedFiles: string[], 
   if (existsSync(outDir))
     walk(outDir)
 
-  // Drop copied assets under `assets/` that are never referenced by any HTML/CSS/JS view (e.g. 116 KB `app-icon.png`).
+  // Drop copied assets under `assets/` that are never referenced by exact relative path in any HTML/CSS/JS view.
   if (textCorpus.length > 0) {
     const combined = textCorpus.join('\n')
     for (const file of allFiles) {
       const rel = relative(outDir, file).replace(/\\/g, '/')
       if (!rel.startsWith('assets/'))
         continue
-      const name = basename(file)
-      if (!combined.includes(rel) && !combined.includes(name)) {
+      const encodedRel = rel.split('/').map(encodeURIComponent).join('/')
+      if (!combined.includes(rel) && !combined.includes(encodedRel)) {
         savedBytes += statSync(file).size
         rmSync(file, { force: true })
         removedFiles.push(rel)
@@ -200,9 +360,9 @@ if (import.meta.main) {
   await buildStaticSite({
     name: 'TinkerBelle',
     url: 'http://127.0.0.1',
-    pagesDir: 'resources/desktop',
+    pagesDir: join(root, 'resources/desktop'),
     outDir,
-    publicDir: 'resources/desktop/public',
+    publicDir: join(root, 'resources/desktop/public'),
     componentsDir: join(root, 'node_modules/@stacksjs/components/src/ui'),
     additionalComponentsDirs: [join(root, 'resources/desktop/components')],
     sitemap: false,

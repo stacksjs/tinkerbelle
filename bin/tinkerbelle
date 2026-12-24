@@ -2,14 +2,50 @@
 # Open TinkerBelle, on a project when one is named: `tinkerbelle` or `tinkerbelle ./my-app`.
 # This is the development form. A packaged build ships its own launcher under the same name.
 set -e
-ROOT=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
-START=$(pwd)
-cd "$ROOT"
-if [ -n "$1" ]; then
-  case "$1" in
-    /*) TARGET=$1 ;;
-    *) TARGET="$START/$1" ;;
-  esac
-  exec bun app/TinkerBelle/launcher.ts "$TARGET"
+
+if ! command -v bun >/dev/null 2>&1; then
+  echo "tinkerbelle: bun is not installed or not on PATH." >&2
+  exit 127
 fi
-exec bun app/TinkerBelle/launcher.ts
+
+# Resolve symlinks on $0 so installing via `ln -s .../bin/tinkerbelle /usr/local/bin/tinkerbelle` works.
+SELF="$0"
+while [ -L "$SELF" ]; do
+  DIR=$(CDPATH= cd -- "$(dirname "$SELF")" && pwd)
+  TARGET_LINK=$(readlink "$SELF")
+  case "$TARGET_LINK" in
+    /*) SELF="$TARGET_LINK" ;;
+    *) SELF="$DIR/$TARGET_LINK" ;;
+  esac
+done
+
+ROOT=$(CDPATH= cd -- "$(dirname "$SELF")/.." && pwd)
+START=$(pwd)
+
+# Resolve relative path arguments against $START before switching to $ROOT,
+# while preserving flags (`-*`) and deep links (`*://*`) verbatim.
+set -- "$@"
+RESOLVED=""
+if [ "$#" -gt 0 ]; then
+  i=0
+  for arg in "$@"; do
+    case "$arg" in
+      -*|*://*|/*) ;;
+      ./*|../*) arg="$START/$arg" ;;
+      *)
+        if [ -e "$START/$arg" ]; then
+          arg="$START/$arg"
+        fi
+        ;;
+    esac
+    if [ "$i" -eq 0 ]; then
+      set -- "$arg"
+    else
+      set -- "$@" "$arg"
+    fi
+    i=$((i + 1))
+  done
+fi
+
+cd "$ROOT"
+exec bun app/TinkerBelle/launcher.ts "$@"

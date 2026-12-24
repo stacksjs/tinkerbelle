@@ -1,4 +1,5 @@
 import type { WebviewAgentModule } from '@stacksjs/desktop-build'
+import type { SecretStore } from '../TinkerBelle/ai'
 import type { TinkerBelle } from '../TinkerBelle/core'
 import { existsSync, statSync } from 'node:fs'
 import { join, resolve } from 'node:path'
@@ -13,10 +14,13 @@ import { createTinkerBelle } from '../TinkerBelle/core'
  * folder" into an open connection.
  */
 
+const ACTIVATION_KEY_RE = /^[A-Za-z0-9._-]{8,128}$/
+
 let tinkerbelle: Promise<TinkerBelle> | undefined
+let ready: Promise<TinkerBelle> | undefined
 
 /** The first argument that is a directory: `tinkerbelle ./my-app`. */
-function projectIn(args: string[] = [], cwd = process.cwd()): string | undefined {
+export function projectIn(args: string[] = [], cwd = process.cwd()): string | undefined {
   for (const argument of args) {
     if (!argument || argument.startsWith('-'))
       continue
@@ -32,19 +36,21 @@ function projectIn(args: string[] = [], cwd = process.cwd()): string | undefined
   return undefined
 }
 
-/** Extract a license key from a `tinkerbelle://activate?key=...` deep link. */
-function activationKeyFromUrl(rawUrl?: string): string | undefined {
+/** Extract and validate a license key from a `tinkerbelle://activate?key=...` deep link. */
+export function activationKeyFromUrl(rawUrl?: string): string | undefined {
   if (!rawUrl)
     return undefined
   try {
     const parsed = new URL(rawUrl)
     if (parsed.protocol !== 'tinkerbelle:')
       return undefined
-    const action = (parsed.hostname || parsed.pathname.replace(/^\/+/, '')).toLowerCase()
+    const action = (parsed.hostname || parsed.pathname.replace(/^\/+|\/+$/g, '')).toLowerCase()
     if (action !== 'activate')
       return undefined
-    const key = parsed.searchParams.get('key')?.trim()
-    return key || undefined
+    const key = parsed.searchParams.get('key')?.trim() ?? ''
+    if (!ACTIVATION_KEY_RE.test(key))
+      return undefined
+    return key
   }
   catch {
     return undefined
@@ -52,35 +58,61 @@ function activationKeyFromUrl(rawUrl?: string): string | undefined {
 }
 
 export default {
-  async start({ origin, dataDir, launch }) {
-    const pending = createTinkerBelle({ origin: () => origin, storePath: join(dataDir, 'tinkerbelle.sqlite') })
+  async start(ctx) {
+    const { origin, dataDir, launch } = ctx
+    const extra = ctx as typeof ctx & { csrfToken?: string, secrets?: SecretStore }
+    let resolveReady!: (instance: TinkerBelle) => void
+    let rejectReady!: (error: unknown) => void
+    const pendingReady = new Promise<TinkerBelle>((resolve, reject) => {
+      resolveReady = resolve
+      rejectReady = reject
+    })
+    ready = pendingReady
+
+    const pending = createTinkerBelle({
+      origin: () => origin,
+      storePath: join(dataDir, 'tinkerbelle.sqlite'),
+      ...(extra.csrfToken ? { csrfToken: extra.csrfToken } : {}),
+      ...(extra.secrets ? { secrets: extra.secrets } : {}),
+    })
     tinkerbelle = pending
     let instance: TinkerBelle
     try {
       instance = await pending
+      const key = activationKeyFromUrl(launch?.url)
+      if (key)
+        instance.setPendingActivationKey(key)
+      resolveReady(instance)
     }
     catch (error) {
       if (tinkerbelle === pending)
         tinkerbelle = undefined
+      if (ready === pendingReady)
+        ready = undefined
+      rejectReady(error)
       throw error
     }
-    const key = activationKeyFromUrl(launch?.url)
-    if (key)
-      instance.setPendingActivationKey(key)
+
+    // Open initial CLI project asynchronously so slow project boot does not block window spawn.
     const project = projectIn(launch?.args, launch?.cwd)
-    if (project)
-      await instance.open({ kind: 'local', path: project })
+    if (project) {
+      void instance.open({ kind: 'local', path: project }).catch((error) => {
+        console.error(`[agent] initial project open: ${error instanceof Error ? error.message : String(error)}`)
+      })
+    }
   },
 
   async fetch(request) {
-    return tinkerbelle ? (await tinkerbelle).handle(request) : undefined
+    const pending = ready ?? tinkerbelle
+    return pending ? (await pending).handle(request) : undefined
   },
 
   // A second `tinkerbelle <path>` or `tinkerbelle://activate?key=...` while the app is open.
   async secondInstance({ args, cwd, url }) {
-    if (!tinkerbelle)
+    const pending = ready ?? tinkerbelle
+    if (!pending)
       return
-    const instance = await tinkerbelle
+    const instance = await pending
     const key = activationKeyFromUrl(url)
     if (key)
       instance.setPendingActivationKey(key)
@@ -90,8 +122,10 @@ export default {
   },
 
   async stop() {
-    const instance = tinkerbelle ? await tinkerbelle.catch(() => undefined) : undefined
+    const pending = ready ?? tinkerbelle
     tinkerbelle = undefined
+    ready = undefined
+    const instance = pending ? await pending.catch(() => undefined) : undefined
     await instance?.stop()
   },
 } satisfies WebviewAgentModule

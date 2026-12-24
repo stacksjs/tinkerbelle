@@ -25,6 +25,7 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
+  renameSync,
   rmSync,
   statSync,
   symlinkSync,
@@ -52,7 +53,6 @@ import {
   webviewPackageConfig,
   windowsRuntimeCompanions,
 } from '@stacksjs/desktop-build'
-import { optimizeDesktopViews } from '../app/Desktop/build-views'
 
 export type HomeAppTarget = 'darwin-arm64' | 'linux-x64' | 'windows-x64'
 
@@ -178,6 +178,13 @@ export function patchPeSubsystemGui(bytes: Buffer): boolean {
     return false
   bytes.writeUInt16LE(2, optOff + 68)
   bytes.writeUInt32LE(0, optOff + 64)
+  // Clear PE Certificate Table / Security Directory (DataDirectory[4]) so modifying the header
+  // does not leave a stale Authenticode signature pointer.
+  const secDirOff = optOff + (magic === 0x20B ? 144 : 128)
+  if (secDirOff + 8 <= bytes.length) {
+    bytes.writeUInt32LE(0, secDirOff)
+    bytes.writeUInt32LE(0, secDirOff + 4)
+  }
   return true
 }
 
@@ -283,9 +290,7 @@ export async function resolveHomeAppBinary(target: HomeAppTarget, root: string):
   writeFileSync(tmp, bytes)
   if (process.platform !== 'win32' && !cached.endsWith('.exe'))
     chmodSync(tmp, 0o755)
-  rmSync(cached, { force: true })
-  copyFileSync(tmp, cached)
-  rmSync(tmp, { force: true })
+  renameSync(tmp, cached)
   return cached
 }
 
@@ -424,14 +429,17 @@ function buildEmbeddedViewsModule(viewsDir: string, outFile: string): { fileCoun
 function packageMacosApp(options: {
   config: NonNullable<Awaited<ReturnType<typeof loadWebviewDesktop>>>
   root: string
+  target: string
   runtimeBinary: string
-  bundleJs: string
+  compressedBundle: Uint8Array
   craftRuntime: string
   outDir: string
   createInstallers: boolean
   smoke: boolean
 }): string[] {
-  const { config, root, runtimeBinary, bundleJs, craftRuntime, outDir, createInstallers, smoke } = options
+  if (process.platform !== 'darwin')
+    throw new Error('macOS .app packaging requires macOS (codesign, ditto, hdiutil).')
+  const { config, root, target, runtimeBinary, compressedBundle, craftRuntime, outDir, createInstallers, smoke } = options
   const appPath = join(outDir, `${config.appName}.app`)
   const macosDir = join(appPath, 'Contents', 'MacOS')
   const resourcesDir = join(appPath, 'Contents', 'Resources')
@@ -440,14 +448,13 @@ function packageMacosApp(options: {
   mkdirSync(resourcesDir, { recursive: true })
 
   // Keep the Mach-O binary completely unmodified so macOS strict codesign & notarization pass;
-  // home-app v0.3.6 automatically decompresses `../Resources/launcher.bundle.js.zst`.
+  // unified `home` / `home-app` automatically decompresses `../Resources/launcher.bundle.js.zst`.
   const executable = join(macosDir, config.executable)
   const runtimeDest = join(macosDir, 'craft-runtime')
   copyFileSync(runtimeBinary, executable)
   copyFileSync(craftRuntime, runtimeDest)
   chmodSync(executable, 0o755)
   chmodSync(runtimeDest, 0o755)
-  const compressedBundle = Buffer.from(Bun.zstdCompressSync(Buffer.from(bundleJs, 'utf8'), { level: 19 }))
   writeFileSync(join(resourcesDir, 'launcher.bundle.js.zst'), compressedBundle)
 
   let iconFile: string | undefined
@@ -470,16 +477,21 @@ function packageMacosApp(options: {
 
   const identity = process.env.DESKTOP_SIGNING_IDENTITY?.trim() || '-'
   const bundleId = config.macos?.bundleId ?? config.appId
-  runCommand(codesignArgs({ identity, target: runtimeDest, identifier: bundleId }), 'Signing craft-runtime')
-  runCommand(codesignArgs({ identity, target: appPath, entitlements: entitlementsPath }), `Signing ${config.appName}.app`)
+  try {
+    runCommand(codesignArgs({ identity, target: runtimeDest, identifier: `${bundleId}.runtime` }), 'Signing craft-runtime')
+    runCommand(codesignArgs({ identity, target: appPath, entitlements: entitlementsPath }), `Signing ${config.appName}.app`)
+  }
+  finally {
+    rmSync(entitlementsPath, { force: true })
+  }
 
   if (smoke) {
-    const smokeOut = runCommand([executable], 'Smoke testing macOS TinkerBelle.app', root, {
+    const smokeOut = runCommand([executable], `Smoke testing macOS ${config.appName}.app`, root, {
       TINKERBELLE_SMOKE_AGENT: '1',
     })
-    console.log(`[desktop-home] smoke (darwin-arm64): ${smokeOut.trim()}`)
+    console.log(`[desktop-home] smoke (${target}): ${smokeOut.trim()}`)
     if (!smokeOut.includes('TINKERBELLE_HOME_APP_SMOKE_OK'))
-      throw new Error('Smoke test for darwin-arm64 did not report success')
+      throw new Error(`Smoke test for ${target} did not report success`)
   }
 
   const artifacts = [appPath]
@@ -488,7 +500,7 @@ function packageMacosApp(options: {
 
   const packagesDir = join(outDir, 'packages')
   mkdirSync(packagesDir, { recursive: true })
-  const baseName = `${config.appName.replace(/[^\w.-]+/g, '-')}-${config.version}-darwin-arm64`
+  const baseName = `${config.appName.replace(/[^\w.-]+/g, '-')}-${config.version}-${target}`
 
   // Compressed ZIP (used for auto-updates & direct download)
   const zipPath = join(packagesDir, `${baseName}.zip`)
@@ -520,12 +532,16 @@ function packageMacosApp(options: {
 function packageLinuxApp(options: {
   config: NonNullable<Awaited<ReturnType<typeof loadWebviewDesktop>>>
   root: string
+  target: string
+  arch: string
   agentBinary: string
   craftRuntime: string
   outDir: string
   createInstallers: boolean
 }): string[] {
-  const { config, root, agentBinary, craftRuntime, outDir, createInstallers } = options
+  const { config, root, target, arch, agentBinary, craftRuntime, outDir, createInstallers } = options
+  const debArch = arch === 'arm64' ? 'arm64' : 'amd64'
+  const rpmArch = arch === 'arm64' ? 'aarch64' : 'x86_64'
   const binPath = join(outDir, config.slug)
   const runtimePath = join(outDir, 'craft-runtime')
   copyFileSync(agentBinary, binPath)
@@ -533,7 +549,7 @@ function packageLinuxApp(options: {
   chmodSync(binPath, 0o755)
   chmodSync(runtimePath, 0o755)
 
-  // Strip craft-runtime on Linux if strip is available (never strip home-app, which carries HOMEAPP2 trailer at EOF).
+  // Strip craft-runtime on Linux if strip is available (never strip home-app, which carries HOMEAPP2/3 trailer at EOF).
   if (process.platform === 'linux' && Bun.which('strip')) {
     Bun.spawnSync(['strip', '--strip-unneeded', runtimePath], { stdout: 'ignore', stderr: 'ignore' })
   }
@@ -548,7 +564,7 @@ function packageLinuxApp(options: {
 
   const packagesDir = join(outDir, 'packages')
   mkdirSync(packagesDir, { recursive: true })
-  const baseName = `${config.appName.replace(/[^\w.-]+/g, '-')}-${config.version}-linux-x64`
+  const baseName = `${config.appName.replace(/[^\w.-]+/g, '-')}-${config.version}-${target}`
   const slug = config.slug
   const categories = (config.linux?.categories ?? ['Development']).join(';')
   const mimeSchemes = (config.urlSchemes ?? []).map(s => `x-scheme-handler/${s};`).join('')
@@ -602,7 +618,7 @@ function packageLinuxApp(options: {
       if (iconSrc && existsSync(iconSrc))
         copyFileSync(iconSrc, join(appDir, `${slug}.png`))
       runCommand(['appimagetool', '--comp', 'zstd', appDir, appImagePath], 'Creating AppImage', undefined, {
-        ARCH: 'x86_64',
+        ARCH: rpmArch,
         APPIMAGE_EXTRACT_AND_RUN: '1',
       })
       chmodSync(appImagePath, 0o755)
@@ -639,15 +655,20 @@ function packageLinuxApp(options: {
         `Version: ${config.version}`,
         'Section: devel',
         'Priority: optional',
-        'Architecture: amd64',
+        `Architecture: ${debArch}`,
         `Installed-Size: ${installedKb}`,
-        'Depends: libgtk-3-0, libwebkit2gtk-4.1-0 | libwebkit2gtk-4.0-37',
+        'Depends: libgtk-3-0t64 | libgtk-3-0, libwebkit2gtk-4.1-0 | libwebkit2gtk-4.0-37',
         'Recommends: libsecret-tools',
         'Maintainer: Stacks <hello@stacksjs.com>',
         `Homepage: ${config.homepage ?? 'https://tinkerbelle.app'}`,
         `Description: ${config.description ?? config.appName}`,
         '',
       ].join('\n'))
+      const desktopDbHook = '#!/bin/sh\nset -e\nif command -v update-desktop-database >/dev/null 2>&1; then\n  update-desktop-database -q /usr/share/applications || true\nfi\n'
+      writeFileSync(join(debStage, 'DEBIAN', 'postinst'), desktopDbHook)
+      writeFileSync(join(debStage, 'DEBIAN', 'postrm'), desktopDbHook)
+      chmodSync(join(debStage, 'DEBIAN', 'postinst'), 0o755)
+      chmodSync(join(debStage, 'DEBIAN', 'postrm'), 0o755)
       runCommand(['dpkg-deb', '-Zxz', '-z9', '--build', debStage, debPath], 'Creating Debian .deb')
       artifacts.push(debPath)
     }
@@ -677,7 +698,7 @@ function packageLinuxApp(options: {
         '%global __os_install_post %{nil}',
         '%define _binary_payload w9.xzdio',
         `Name: ${slug}`,
-        `Version: ${config.version.replace(/-/g, '.')}`,
+        `Version: ${config.version.replace(/-/, '~').replace(/-/g, '.')}`,
         'Release: 1',
         `Summary: ${(config.description ?? config.appName).replace(/%/g, '%%')}`,
         'License: MIT',
@@ -708,11 +729,11 @@ function packageLinuxApp(options: {
       const specPath = join(rpmRoot, 'SPECS', `${slug}.spec`)
       writeFileSync(specPath, spec)
       runCommand(['rpmbuild', '--define', `_topdir ${rpmRoot}`, '-bb', specPath], 'Creating RPM')
-      const x86Dir = join(rpmRoot, 'RPMS', 'x86_64')
-      const builtRpm = readdirSync(x86Dir).find(f => f.endsWith('.rpm'))
+      const archDir = join(rpmRoot, 'RPMS', rpmArch)
+      const builtRpm = readdirSync(archDir).find(f => f.endsWith('.rpm'))
       if (!builtRpm)
         throw new Error('rpmbuild succeeded but emitted no .rpm file')
-      copyFileSync(join(x86Dir, builtRpm), rpmPath)
+      copyFileSync(join(archDir, builtRpm), rpmPath)
       artifacts.push(rpmPath)
     }
     finally {
@@ -726,12 +747,13 @@ function packageLinuxApp(options: {
 async function packageWindowsApp(options: {
   config: NonNullable<Awaited<ReturnType<typeof loadWebviewDesktop>>>
   root: string
+  target: string
   agentBinary: string
   craftRuntime: string
   outDir: string
   createInstallers: boolean
 }): Promise<string[]> {
-  const { config, root, agentBinary, craftRuntime, outDir, createInstallers } = options
+  const { config, root, target, agentBinary, craftRuntime, outDir, createInstallers } = options
   const binary = join(outDir, `${config.executable}.exe`)
   const runtimeDest = join(outDir, 'craft-runtime.exe')
   copyFileSync(agentBinary, binary)
@@ -753,7 +775,7 @@ async function packageWindowsApp(options: {
     copyFileSync(iconSrc, join(outDir, basename(iconSrc)))
 
   const packagesDir = join(outDir, 'packages')
-  const packageConfig = webviewPackageConfig(config, 'win32-x64', {
+  const packageConfig = webviewPackageConfig(config, target, {
     binary,
     additionalFiles: companions,
     outDir: packagesDir,
@@ -777,7 +799,7 @@ async function packageWindowsApp(options: {
     return artifacts
 
   mkdirSync(packagesDir, { recursive: true })
-  const baseName = `${config.appName.replace(/[^\w.-]+/g, '-')}-${config.version}-win32-x64`
+  const baseName = `${config.appName.replace(/[^\w.-]+/g, '-')}-${config.version}-${target}`
 
   // Portable ZIP + native MSI on Windows
   const zipPath = join(packagesDir, `${baseName}.zip`)
@@ -863,14 +885,11 @@ if (import.meta.main) {
   const viewsDir = join(work, 'views')
   mkdirSync(work, { recursive: true })
 
-  // 1. Build & optimize desktop views once for all targets
+  // 1. Build & optimize desktop views once for all targets (do not re-optimize when --skip-views reuses built views).
   if (!skipViews || !existsSync(join(viewsDir, 'index.html'))) {
     runCommand(['bun', join(root, 'app/Desktop/build-views.ts')], 'Building optimized desktop views', root, {
       DESKTOP_VIEWS_OUT: viewsDir,
     })
-  }
-  else {
-    optimizeDesktopViews(viewsDir)
   }
 
   const embeddedViewsPath = join(work, 'views-embedded.ts')
@@ -881,7 +900,7 @@ if (import.meta.main) {
   const sourceRevision = rev.exitCode === 0 ? rev.stdout.toString().trim() : undefined
 
   for (const target of targets) {
-    const { platform } = splitDesktopTarget(target)
+    const { platform, arch } = splitDesktopTarget(target)
     const homeTarget = homeAppTargetFor(target)
     const outDir = join(output, target)
     rmSync(outDir, { recursive: true, force: true })
@@ -892,9 +911,14 @@ if (import.meta.main) {
       resolveSlimCraftRuntime(target, root),
     ])
 
+    // Only execute `probeCraftFlags` on the matching host architecture; cross-targets use pinned Craft flags.
+    const runtimeFlags = target === hostDesktopTarget()
+      ? probeCraftFlags(craftRuntime)
+      : ['--single-instance']
+
     const manifest = webviewManifest(config, {
       runtime: 'beside',
-      runtimeFlags: probeCraftFlags(craftRuntime),
+      runtimeFlags,
       sourceRevision,
     })
 
@@ -918,17 +942,18 @@ if (import.meta.main) {
 
     let artifacts: string[] = []
     if (platform === 'darwin') {
-      const zstBytes = Bun.zstdCompressSync(Buffer.from(bundleJs, 'utf8'), { level: 19 }).byteLength
+      const compressedBundle = Buffer.from(Bun.zstdCompressSync(Buffer.from(bundleJs, 'utf8'), { level: 19 }))
       console.log(
         `[desktop-home] ${target}: runtime ${(statSync(homeAppBin).size / 1048576).toFixed(2)} MiB + `
-        + `Resources/launcher.bundle.js.zst ${(Buffer.byteLength(bundleJs) / 1024).toFixed(0)} KB -> ${(zstBytes / 1024).toFixed(0)} KB zstd | `
+        + `Resources/launcher.bundle.js.zst ${(Buffer.byteLength(bundleJs) / 1024).toFixed(0)} KB -> ${(compressedBundle.byteLength / 1024).toFixed(0)} KB zstd | `
         + `craft ${(statSync(craftRuntime).size / 1048576).toFixed(2)} MiB`,
       )
       artifacts = packageMacosApp({
         config,
         root,
+        target,
         runtimeBinary: homeAppBin,
-        bundleJs,
+        compressedBundle,
         craftRuntime,
         outDir,
         createInstallers: doPackage,
@@ -957,10 +982,10 @@ if (import.meta.main) {
       }
 
       if (platform === 'linux') {
-        artifacts = packageLinuxApp({ config, root, agentBinary: agentOut, craftRuntime, outDir, createInstallers: doPackage })
+        artifacts = packageLinuxApp({ config, root, target, arch, agentBinary: agentOut, craftRuntime, outDir, createInstallers: doPackage })
       }
       else if (platform === 'win32') {
-        artifacts = await packageWindowsApp({ config, root, agentBinary: agentOut, craftRuntime, outDir, createInstallers: doPackage })
+        artifacts = await packageWindowsApp({ config, root, target, agentBinary: agentOut, craftRuntime, outDir, createInstallers: doPackage })
       }
     }
 
