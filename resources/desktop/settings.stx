@@ -14,6 +14,7 @@ const trustedProjects = state([])
 const aiNote = state('')
 const mcpNote = state('')
 let prefDebounceTimer = null
+let pendingPrefCommit = null
 
 const systemDark = useMediaQuery('(prefers-color-scheme: dark)')
 const themeClass = derived(() => prefs().theme === 'dark' || (prefs().theme !== 'light' && systemDark()) ? 'dark' : 'light')
@@ -22,8 +23,8 @@ const appearance = derived(() => prefs().theme === 'system' ? 'auto' : prefs().t
 
 let csrfToken = ''
 
-async function ensureCsrf() {
-  if (csrfToken) return csrfToken
+async function ensureCsrf(force = false) {
+  if (csrfToken && !force) return csrfToken
   const response = await fetch('/__tinkerbelle/state').catch(() => null)
   if (response && response.ok) {
     csrfToken = response.headers.get('x-tinkerbelle-csrf') || ''
@@ -34,11 +35,22 @@ async function ensureCsrf() {
   return csrfToken
 }
 
-async function send(path, body, method) {
-  const token = await ensureCsrf()
-  const headers = { 'content-type': 'application/json', ...(token ? { 'x-tinkerbelle-csrf': token } : {}) }
-  const response = await fetch(path, { method: method || 'POST', headers, body: body === undefined ? undefined : JSON.stringify(body) })
-  return { ok: response.ok, status: response.status, body: await response.json().catch(() => ({})) }
+async function send(path, body, method, retried = false) {
+  try {
+    const token = await ensureCsrf(retried)
+    const headers = { 'content-type': 'application/json', ...(token ? { 'x-tinkerbelle-csrf': token } : {}) }
+    const response = await fetch(path, { method: method || 'POST', headers, body: body === undefined ? undefined : JSON.stringify(body) })
+    const hdrToken = response.headers.get('x-tinkerbelle-csrf')
+    if (hdrToken) csrfToken = hdrToken
+    if (response.status === 403 && !retried) {
+      csrfToken = ''
+      return send(path, body, method, true)
+    }
+    return { ok: response.ok, status: response.status, body: await response.json().catch(() => ({})) }
+  }
+  catch (cause) {
+    return { ok: false, status: 0, body: { error: cause instanceof Error ? cause.message : 'Request failed.' } }
+  }
 }
 
 async function loadPreferences() {
@@ -65,28 +77,50 @@ async function revokeTrustedProject(projectPath) {
   }
 }
 
-async function commitPref(name, value, previous) {
+async function commitPref(name, value, previousValue) {
   const answer = await send('/__tinkerbelle/preferences', { [name]: value })
   if (!answer.ok) {
-    prefs.set(previous)
+    prefs.set({ ...prefs(), [name]: previousValue })
     return
   }
   prefs.set(answer.body)
   announcePreferences(answer.body)
 }
 
+function flushPendingPref() {
+  if (!pendingPrefCommit) return
+  if (prefDebounceTimer) {
+    clearTimeout(prefDebounceTimer)
+    prefDebounceTimer = null
+  }
+  const { name, value } = pendingPrefCommit
+  pendingPrefCommit = null
+  if (csrfToken) {
+    void fetch('/__tinkerbelle/preferences', {
+      method: 'POST',
+      keepalive: true,
+      headers: { 'content-type': 'application/json', 'x-tinkerbelle-csrf': csrfToken },
+      body: JSON.stringify({ [name]: value }),
+    }).catch(() => {})
+  }
+}
+
 async function setPref(name, value, debounceMs = 0) {
-  const previous = prefs()
-  prefs.set({ ...previous, [name]: value })
+  const previousValue = prefs()[name]
+  prefs.set({ ...prefs(), [name]: value })
   if (debounceMs > 0) {
     if (prefDebounceTimer) clearTimeout(prefDebounceTimer)
+    const baseline = pendingPrefCommit && pendingPrefCommit.name === name ? pendingPrefCommit.previousValue : previousValue
+    pendingPrefCommit = { name, value, previousValue: baseline }
     prefDebounceTimer = setTimeout(() => {
       prefDebounceTimer = null
-      void commitPref(name, value, previous)
+      const pending = pendingPrefCommit
+      pendingPrefCommit = null
+      if (pending) void commitPref(pending.name, pending.value, pending.previousValue)
     }, debounceMs)
     return
   }
-  await commitPref(name, value, previous)
+  await commitPref(name, value, previousValue)
 }
 
 const STARTUP = [{ value: 'sandbox', label: 'The sandbox' }, { value: 'last', label: 'The last project' }, { value: 'nothing', label: 'Nothing' }]
@@ -107,6 +141,7 @@ const ALT = keys(['alt'])[0]
 const SHIFT = keys(['shift'])[0]
 const ENTER = keys(['enter'])[0]
 const TAB = keys(['tab'])[0]
+const BACKSPACE = keys(['backspace'])[0]
 const SUGGEST_HINT = `Otherwise only when asked with ${ALT} \\.`
 
 
@@ -117,8 +152,8 @@ const aiBusy = state(false)
 const PROVIDERS = [{ value: 'anthropic', label: 'Anthropic' }, { value: 'openai', label: 'OpenAI' }, { value: 'ollama', label: 'Ollama (on this computer)' }]
 
 async function loadAi() {
-  const response = await fetch('/__tinkerbelle/ai')
-  if (response.ok) ai.set(await response.json())
+  const response = await fetch('/__tinkerbelle/ai').catch(() => null)
+  if (response && response.ok) ai.set(await response.json())
 }
 
 // One AI setting changed. The key is sent only when one was typed, and is never read back.
@@ -126,19 +161,27 @@ async function setAi(name, value) {
   aiNote.set('')
   if (name === 'host') {
     const trimmed = String(value || '').trim()
-    try {
-      const parsed = new URL(trimmed)
-      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:')
-        throw new Error('Ollama address must start with http:// or https://.')
-    }
-    catch {
-      aiNote.set('Enter a valid http:// or https:// Ollama address.')
-      return
+    if (trimmed) {
+      try {
+        const parsed = new URL(trimmed)
+        const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '')
+        if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:')
+          throw new Error('Ollama address must start with http:// or https://.')
+        if (host.startsWith('169.254.') || host === 'metadata.google.internal' || host === 'fd00:ec2::254')
+          throw new Error('Cloud metadata addresses cannot be used as an Ollama host.')
+      }
+      catch (cause) {
+        aiNote.set(cause instanceof Error ? cause.message : 'Enter a valid http:// or https:// Ollama address.')
+        return
+      }
     }
   }
   const previous = ai()
-  ai.set({ ...previous, [name]: value })
-  const { hasKey: _hasKey, ...settings } = ai()
+  const next = { ...previous, [name]: value }
+  if (name === 'provider' && value !== previous.provider)
+    next.model = ''
+  ai.set(next)
+  const { hasKey: _hasKey, ...settings } = next
   const answer = await send('/__tinkerbelle/ai', settings)
   if (answer.ok) {
     ai.set(answer.body)
@@ -210,15 +253,22 @@ async function setMcp(enabled) {
 
 const mcpConfig = derived(() => JSON.stringify({ mcpServers: { tinkerbelle: { type: 'http', url: mcp().address, headers: { Authorization: `Bearer ${mcp().token || 'the token shown when this was turned on'}` } } } }, null, 2))
 const copied = state(false)
+let copiedTimer = null
 
 async function copyMcpConfig() {
+  if (!mcp().token) {
+    mcpNote.set('The token is only shown once when AI Tools is turned on. Toggle it off and back on to generate a copyable token.')
+    return
+  }
   try {
     await navigator.clipboard.writeText(mcpConfig())
     copied.set(true)
-    setTimeout(() => copied.set(false), 1600)
+    if (copiedTimer) clearTimeout(copiedTimer)
+    copiedTimer = setTimeout(() => { copiedTimer = null; copied.set(false) }, 1600)
   }
   catch {
     copied.set(false)
+    mcpNote.set('Could not write to the clipboard.')
   }
 }
 
@@ -346,13 +396,14 @@ async function checkForUpdate() {
   }
 }
 
-let updateWarned = false
+let updateWarnedVersion = ''
 
 async function installUpdate() {
   const now = update()
-  // A warning is shown once; choosing the update again goes ahead.
-  if (now.warning && !updateWarned) {
-    updateWarned = true
+  const targetVersion = String(now.version || '')
+  // A warning is shown once per version; choosing Install again goes ahead.
+  if (now.warning && updateWarnedVersion !== targetVersion) {
+    updateWarnedVersion = targetVersion
     updateNote.set(`${now.warning} Choose Install again to go ahead.`)
     return
   }
@@ -360,7 +411,7 @@ async function installUpdate() {
   updateBusy.set(true)
   updateNote.set('')
   try {
-    const answer = await send('/__desktop/update', { action: 'install', acknowledge: updateWarned })
+    const answer = await send('/__desktop/update', { action: 'install', acknowledge: updateWarnedVersion === targetVersion })
     update.set({ ...now, ...answer.body })
     if (answer.body.message) updateNote.set(answer.body.message)
     // The editor window shows the same step.
@@ -376,19 +427,31 @@ async function restartForUpdate() {
     updateNote.set('Quit TinkerBelle and open it again to finish the update.')
 }
 
+let stopWindowDrag = null
+const stopPrefsChannel = onPreferences((changed) => { if (changed && typeof changed === 'object' && !changed.changed) prefs.set({ ...prefs(), ...changed }) })
+
 // A link to a pane (`/settings#ai`) opens that pane: how the editor sends someone to one setting.
 onMount(() => {
-  dragWindowFrom('[data-window-drag]')
+  stopWindowDrag = dragWindowFrom('[data-window-drag]')
   const wanted = decodeURIComponent((globalThis.location.hash || '').slice(1))
   if (wanted) componentApi('settings')?.showPane?.(wanted)
 })
 
+onDestroy(() => {
+  flushPendingPref()
+  if (prefDebounceTimer) clearTimeout(prefDebounceTimer)
+  if (copiedTimer) clearTimeout(copiedTimer)
+  stopWindowDrag?.()
+  stopPrefsChannel()
+})
+
+useEventListener('pagehide', flushPendingPref)
+useEventListener('beforeunload', flushPendingPref)
 useEventListener('focus', () => { void loadPreferences(); void loadUpdate(); void loadLicense(); void loadTrustedProjects() })
 useEventListener('hashchange', () => {
   const wanted = decodeURIComponent((globalThis.location.hash || '').slice(1))
   if (wanted) componentApi('settings')?.showPane?.(wanted)
 })
-onPreferences((changed) => { if (changed && typeof changed === 'object' && !changed.changed) prefs.set({ ...prefs(), ...changed }) })
 
 void ensureCsrf()
 void loadPreferences()
@@ -541,7 +604,7 @@ void loadUpdate()
             <SettingsRow label="Run the selection" keywords="shortcut key keyboard"><span class="tb-keys"><kbd class="tb-key">{{ MOD }}</kbd><kbd class="tb-key">{{ SHIFT }}</kbd><kbd class="tb-key">{{ ENTER }}</kbd></span></SettingsRow>
             <SettingsRow label="Stop running code" keywords="shortcut key keyboard cancel abort stop"><span class="tb-keys"><kbd class="tb-key">{{ 'Esc' }}</kbd></span></SettingsRow>
             <SettingsRow label="Toggle Dry Run (rollback)" keywords="shortcut key keyboard dry run sandbox rollback"><span class="tb-keys"><kbd class="tb-key">{{ MOD }}</kbd><kbd class="tb-key">{{ SHIFT }}</kbd><kbd class="tb-key">{{ 'D' }}</kbd></span></SettingsRow>
-            <SettingsRow label="Reset session variables" keywords="shortcut key keyboard reset clear"><span class="tb-keys"><kbd class="tb-key">{{ MOD }}</kbd><kbd class="tb-key">{{ SHIFT }}</kbd><kbd class="tb-key">{{ '⌫' }}</kbd></span></SettingsRow>
+            <SettingsRow label="Reset session variables" keywords="shortcut key keyboard reset clear"><span class="tb-keys"><kbd class="tb-key">{{ MOD }}</kbd><kbd class="tb-key">{{ SHIFT }}</kbd><kbd class="tb-key">{{ BACKSPACE }}</kbd></span></SettingsRow>
           </SettingsGroup>
           <SettingsGroup header="Window">
             <SettingsRow label="Commands, projects, snippets and history" keywords="shortcut key keyboard"><span class="tb-keys"><kbd class="tb-key">{{ MOD }}</kbd><kbd class="tb-key">{{ 'K' }}</kbd></span></SettingsRow>

@@ -20,7 +20,7 @@ const MAX_COLUMNS = 60
 
 /** A cell as text: scalars as themselves, anything nested as a short summary. */
 export function cellText(value: Described | undefined): string {
-  if (!value)
+  if (!value || typeof value !== 'object')
     return ''
   switch (value.t) {
     case 'string':
@@ -33,50 +33,68 @@ export function cellText(value: Described | undefined): string {
     case 'null': return 'null'
     case 'undefined': return ''
     case 'date': return String(value.v ?? '')
-    case 'array': return `[${value.length} items]`
-    case 'set': return `Set(${value.size})`
-    case 'map': return `Map(${value.size})`
+    case 'array': return `[${value.length ?? 0} items]`
+    case 'set': return `Set(${value.size ?? 0})`
+    case 'map': return `Map(${value.size ?? 0})`
     case 'model': return `${value.model}${(value.key as Described | undefined) ? ` #${cellText(value.key as Described)}` : ''}`
-    case 'object': return `{${(value.entries as unknown[]).length} fields}`
+    case 'object': return `{${Array.isArray(value.entries) ? value.entries.length : 0} fields}`
     case 'error': return `${value.name}: ${value.message}`
     default: return `[${value.t}]`
   }
 }
 
-function fieldsOf(item: Described): Array<[string, Described]> | undefined {
-  if (item.t === 'model')
+function fieldsOf(item: Described | null | undefined): Array<[string, Described]> | undefined {
+  if (!item || typeof item !== 'object')
+    return undefined
+  if (item.t === 'model' && Array.isArray(item.attributes))
     return item.attributes as Array<[string, Described]>
-  if (item.t === 'object')
+  if (item.t === 'object' && Array.isArray(item.entries))
     return item.entries as Array<[string, Described]>
   return undefined
 }
 
-/** The table a described value makes, or null when it is not a list of records. */
-export function tableOf(value: Described | null | undefined): ResultTable | null {
-  if (!value || (value.t !== 'array' && value.t !== 'set'))
+function extractRecords(value: Described | null | undefined): { columns: string[], maps: Map<string, Described>[], more: number } | null {
+  if (!value || typeof value !== 'object' || (value.t !== 'array' && value.t !== 'set'))
     return null
-  const items = value.items as Described[]
+  const items = Array.isArray(value.items) ? (value.items as Described[]) : []
   if (!items.length)
-    return null
-  const records = items.map(fieldsOf)
-  if (records.some(record => !record))
     return null
 
   const columns: string[] = []
   const seen = new Set<string>()
-  for (const record of records) {
-    for (const [key] of record!) {
+  const maps: Map<string, Described>[] = []
+  for (const item of items) {
+    const record = fieldsOf(item)
+    if (!record)
+      return null
+    const map = new Map<string, Described>()
+    for (const pair of record) {
+      if (!Array.isArray(pair))
+        continue
+      const key = String(pair[0])
+      map.set(key, pair[1] as Described)
       if (!seen.has(key) && columns.length < MAX_COLUMNS) {
         seen.add(key)
         columns.push(key)
       }
     }
+    maps.push(map)
   }
-  const rows = records.map((record) => {
-    const byKey = new Map(record!)
-    return columns.map(column => cellText(byKey.get(column)))
-  })
-  return { columns, rows, more: Number(value.more ?? 0) }
+
+  // Reject lists of empty objects (e.g. `[{}]`) that have zero columns to show.
+  if (columns.length === 0)
+    return null
+
+  return { columns, maps, more: Number(value.more ?? 0) }
+}
+
+/** The table a described value makes, or null when it is not a list of records. */
+export function tableOf(value: Described | null | undefined): ResultTable | null {
+  const extracted = extractRecords(value)
+  if (!extracted)
+    return null
+  const rows = extracted.maps.map(byKey => extracted.columns.map(column => cellText(byKey.get(column))))
+  return { columns: extracted.columns, rows, more: extracted.more }
 }
 
 function csvField(text: string): string {
@@ -93,21 +111,44 @@ export function tableToJson(table: ResultTable): string {
   return JSON.stringify(table.rows.map(row => Object.fromEntries(table.columns.map((column, index) => [column, row[index]]))), null, 2)
 }
 
+function isFiniteNumericCell(value: string): boolean {
+  const trimmed = value.trim()
+  if (!trimmed)
+    return false
+  return Number.isFinite(Number(trimmed))
+}
+
 /** Rows that contain the text in any cell, and sorted by one column when asked. */
 export function viewRows(table: ResultTable, query: string, sort: { column: number, descending: boolean } | null): string[][] {
   const needle = query.trim().toLowerCase()
   let rows = needle ? table.rows.filter(row => row.some(cell => cell.toLowerCase().includes(needle))) : table.rows.slice()
   if (sort) {
-    const numeric = rows.every(row => row[sort.column] === '' || !Number.isNaN(Number(row[sort.column])))
+    let sawNumber = false
+    let allNumericOrEmpty = true
+    for (const row of rows) {
+      const cell = row[sort.column] ?? ''
+      if (cell.trim() === '')
+        continue
+      if (isFiniteNumericCell(cell)) {
+        sawNumber = true
+      }
+      else {
+        allNumericOrEmpty = false
+        break
+      }
+    }
+    const numeric = sawNumber && allNumericOrEmpty
     rows = rows.sort((left, right) => {
       const a = left[sort.column] ?? ''
       const b = right[sort.column] ?? ''
       if (numeric) {
-        if (a === '' && b === '')
+        const aEmpty = a.trim() === ''
+        const bEmpty = b.trim() === ''
+        if (aEmpty && bEmpty)
           return 0
-        if (a === '')
+        if (aEmpty)
           return 1
-        if (b === '')
+        if (bEmpty)
           return -1
         const order = Number(a) - Number(b)
         return sort.descending ? -order : order
@@ -136,14 +177,22 @@ export interface ResultGrid {
   more: number
 }
 
-/** The same table, as records for a data grid. */
+/** The same table, as records for a data grid (single-pass extraction). */
 export function gridOf(value: Described | null | undefined): ResultGrid | null {
-  const table = tableOf(value)
-  if (!table || !value)
+  const extracted = extractRecords(value)
+  if (!extracted)
     return null
-  const rows = (value.items as Described[]).map((item) => {
-    const byKey = new Map(fieldsOf(item)!)
-    return Object.fromEntries(table.columns.map(column => [column, cellValue(byKey.get(column))]))
+  const rows = extracted.maps.map((byKey) => {
+    const rec: Record<string, unknown> = {}
+    for (const column of extracted.columns) {
+      Object.defineProperty(rec, column, {
+        value: cellValue(byKey.get(column)),
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      })
+    }
+    return rec
   })
-  return { columns: table.columns.map(column => ({ key: column, label: column })), rows, more: table.more }
+  return { columns: extracted.columns.map(column => ({ key: column, label: column })), rows, more: extracted.more }
 }

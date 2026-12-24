@@ -26,13 +26,14 @@ export interface QueryAnalysis {
   queries: AnalyzedQuery[]
 }
 
-/** Normalize SQL literals and IN-lists so repeated queries with different IDs group together as duplicates / N+1. */
+/** Normalize SQL literals, numbered placeholders ($1), and IN-lists so repeated queries group together as duplicates / N+1. */
 export function normalizeSqlFingerprint(sql: string): string {
   return String(sql || '')
     .replace(/\s+/g, ' ')
     .replace(/'(?:''|[^'])*'/g, '?')
+    .replace(/\$\d+\b/g, '?')
     .replace(/\b0x[0-9a-f]+\b/gi, '?')
-    .replace(/\b\d+(?:\.\d+)?\b/g, '?')
+    .replace(/(?<![\w$])-?\d+(?:\.\d+)?\b/g, '?')
     .replace(/\bIN\s*\(\s*\?(?:\s*,\s*\?)*\s*\)/gi, 'IN (...)')
     .trim()
 }
@@ -98,93 +99,131 @@ export interface DiffResult {
   unified: string
 }
 
-/** Compute an LCS line diff between two multi-line text snapshots (for pinning and comparing eval runs). */
+/** Compute an LCS line diff between two multi-line text snapshots (prefix/suffix trimmed, Int32Array DP). */
 export function computeLineDiff(baselineText: string, currentText: string): DiffResult {
-  const a = baselineText ? baselineText.split('\n') : []
-  const b = currentText ? currentText.split('\n') : []
-  const m = a.length
-  const n = b.length
+  const a = baselineText ? baselineText.split(/\r?\n/) : []
+  const b = currentText ? currentText.split(/\r?\n/) : []
 
-  // Guard quadratic DP for very large outputs by falling back to prefix/suffix line comparison.
-  if (m * n > 250_000) {
-    const lines: DiffLine[] = []
+  // Trim identical prefix and suffix first so large diffs with small localized edits stay fast and exact.
+  let prefix = 0
+  const minLen = Math.min(a.length, b.length)
+  while (prefix < minLen && a[prefix] === b[prefix])
+    prefix++
+
+  let suffix = 0
+  while (suffix < minLen - prefix && a[a.length - 1 - suffix] === b[b.length - 1 - suffix])
+    suffix++
+
+  const aMid = a.slice(prefix, a.length - suffix)
+  const bMid = b.slice(prefix, b.length - suffix)
+  const m = aMid.length
+  const n = bMid.length
+
+  const lines: DiffLine[] = []
+  let added = 0
+  let removed = 0
+  let unchanged = 0
+
+  for (let idx = 0; idx < prefix; idx++) {
+    lines.push({ kind: 'same', text: a[idx]!, oldLine: idx + 1, newLine: idx + 1 })
+    unchanged++
+  }
+
+  if (m * n > 1_000_000) {
+    // Guard memory/time for massive diverging diffs (>1M cells).
     const max = Math.max(m, n)
-    let added = 0
-    let removed = 0
-    let unchanged = 0
     for (let i = 0; i < max; i++) {
-      if (i < m && i < n && a[i] === b[i]) {
-        lines.push({ kind: 'same', text: a[i]!, oldLine: i + 1, newLine: i + 1 })
+      if (i < m && i < n && aMid[i] === bMid[i]) {
+        lines.push({ kind: 'same', text: aMid[i]!, oldLine: prefix + i + 1, newLine: prefix + i + 1 })
         unchanged++
       }
       else {
         if (i < m) {
-          lines.push({ kind: 'del', text: a[i]!, oldLine: i + 1 })
+          lines.push({ kind: 'del', text: aMid[i]!, oldLine: prefix + i + 1 })
           removed++
         }
         if (i < n) {
-          lines.push({ kind: 'add', text: b[i]!, newLine: i + 1 })
+          lines.push({ kind: 'add', text: bMid[i]!, newLine: prefix + i + 1 })
           added++
         }
       }
     }
-    const unified = lines.map(l => `${l.kind === 'add' ? '+' : l.kind === 'del' ? '-' : ' '} ${l.text}`).join('\n')
-    return { lines, added, removed, unchanged, unified }
   }
-
-  const dp: number[][] = Array.from({ length: m + 1 }, () => new Array<number>(n + 1).fill(0))
-  for (let i = m - 1; i >= 0; i--) {
-    for (let j = n - 1; j >= 0; j--) {
-      if (a[i] === b[j])
-        dp[i]![j] = dp[i + 1]![j + 1]! + 1
-      else
-        dp[i]![j] = Math.max(dp[i + 1]![j]!, dp[i]![j + 1]!)
+  else if (m > 0 || n > 0) {
+    const cols = n + 1
+    const dp = new Int32Array((m + 1) * cols)
+    for (let i = m - 1; i >= 0; i--) {
+      const row = i * cols
+      const nextRow = (i + 1) * cols
+      const aLine = aMid[i]!
+      for (let j = n - 1; j >= 0; j--) {
+        if (aLine === bMid[j])
+          dp[row + j] = dp[nextRow + j + 1]! + 1
+        else
+          dp[row + j] = dp[nextRow + j]! >= dp[row + j + 1]! ? dp[nextRow + j]! : dp[row + j + 1]!
+      }
     }
-  }
 
-  const lines: DiffLine[] = []
-  let i = 0
-  let j = 0
-  let added = 0
-  let removed = 0
-  let unchanged = 0
-  while (i < m && j < n) {
-    if (a[i] === b[j]) {
-      lines.push({ kind: 'same', text: a[i]!, oldLine: i + 1, newLine: j + 1 })
-      unchanged++
-      i++
-      j++
+    let i = 0
+    let j = 0
+    while (i < m && j < n) {
+      if (aMid[i] === bMid[j]) {
+        lines.push({ kind: 'same', text: aMid[i]!, oldLine: prefix + i + 1, newLine: prefix + j + 1 })
+        unchanged++
+        i++
+        j++
+      }
+      else if (dp[(i + 1) * cols + j]! >= dp[i * cols + j + 1]!) {
+        lines.push({ kind: 'del', text: aMid[i]!, oldLine: prefix + i + 1 })
+        removed++
+        i++
+      }
+      else {
+        lines.push({ kind: 'add', text: bMid[j]!, newLine: prefix + j + 1 })
+        added++
+        j++
+      }
     }
-    else if (dp[i + 1]![j]! >= dp[i]![j + 1]!) {
-      lines.push({ kind: 'del', text: a[i]!, oldLine: i + 1 })
+    while (i < m) {
+      lines.push({ kind: 'del', text: aMid[i]!, oldLine: prefix + i + 1 })
       removed++
       i++
     }
-    else {
-      lines.push({ kind: 'add', text: b[j]!, newLine: j + 1 })
+    while (j < n) {
+      lines.push({ kind: 'add', text: bMid[j]!, newLine: prefix + j + 1 })
       added++
       j++
     }
   }
-  while (i < m) {
-    lines.push({ kind: 'del', text: a[i]!, oldLine: i + 1 })
-    removed++
-    i++
-  }
-  while (j < n) {
-    lines.push({ kind: 'add', text: b[j]!, newLine: j + 1 })
-    added++
-    j++
+
+  for (let idx = 0; idx < suffix; idx++) {
+    const oldIdx = a.length - suffix + idx
+    const newIdx = b.length - suffix + idx
+    lines.push({ kind: 'same', text: a[oldIdx]!, oldLine: oldIdx + 1, newLine: newIdx + 1 })
+    unchanged++
   }
 
   const unified = lines.map(l => `${l.kind === 'add' ? '+' : l.kind === 'del' ? '-' : ' '} ${l.text}`).join('\n')
   return { lines, added, removed, unchanged, unified }
 }
 
-/** Convert a serialized TinkerValue into plain JSON-serializable JavaScript values. */
-export function tinkerValueToPlain(value: any): unknown {
+const MAX_PLAIN_DEPTH = 32
+
+function defineSafeProp(target: Record<string, unknown>, key: string, value: unknown): void {
+  Object.defineProperty(target, key, {
+    value,
+    enumerable: true,
+    writable: true,
+    configurable: true,
+  })
+}
+
+/** Convert a serialized TinkerValue into plain JSON-serializable JavaScript values (prototype-safe & depth-bounded). */
+export function tinkerValueToPlain(value: any, depth = 0): unknown {
   if (!value || typeof value !== 'object')
     return value
+  if (depth >= MAX_PLAIN_DEPTH)
+    return '[Max depth]'
   switch (value.t) {
     case 'undefined': return null
     case 'null': return null
@@ -199,25 +238,25 @@ export function tinkerValueToPlain(value: any): unknown {
       return String(value.v)
     case 'array':
     case 'set':
-      return (value.items || []).map(tinkerValueToPlain)
+      return Array.isArray(value.items) ? value.items.map((item: unknown) => tinkerValueToPlain(item, depth + 1)) : []
     case 'object': {
       const out: Record<string, unknown> = {}
-      for (const [k, v] of value.entries || [])
-        out[String(k)] = tinkerValueToPlain(v)
+      for (const [k, v] of Array.isArray(value.entries) ? value.entries : [])
+        defineSafeProp(out, String(k), tinkerValueToPlain(v, depth + 1))
       return out
     }
     case 'model': {
       const out: Record<string, unknown> = {}
-      for (const [k, v] of value.attributes || [])
-        out[String(k)] = tinkerValueToPlain(v)
-      for (const [k, v] of value.loaded || [])
-        out[String(k)] = tinkerValueToPlain(v)
+      for (const [k, v] of Array.isArray(value.attributes) ? value.attributes : [])
+        defineSafeProp(out, String(k), tinkerValueToPlain(v, depth + 1))
+      for (const [k, v] of Array.isArray(value.loaded) ? value.loaded : [])
+        defineSafeProp(out, String(k), tinkerValueToPlain(v, depth + 1))
       return out
     }
     case 'map': {
       const out: Record<string, unknown> = {}
-      for (const [k, v] of value.entries || [])
-        out[String(tinkerValueToPlain(k))] = tinkerValueToPlain(v)
+      for (const [k, v] of Array.isArray(value.entries) ? value.entries : [])
+        defineSafeProp(out, String(tinkerValueToPlain(k, depth + 1)), tinkerValueToPlain(v, depth + 1))
       return out
     }
     default:
@@ -228,12 +267,20 @@ export function tinkerValueToPlain(value: any): unknown {
 function sqlLiteral(val: unknown): string {
   if (val === null || val === undefined)
     return 'NULL'
+  if (typeof val === 'bigint')
+    return String(val)
   if (typeof val === 'number')
     return Number.isFinite(val) ? String(val) : 'NULL'
   if (typeof val === 'boolean')
     return val ? 'TRUE' : 'FALSE'
-  if (typeof val === 'object')
-    return `'${JSON.stringify(val).replaceAll('\'', '\'\'')}'`
+  if (typeof val === 'object') {
+    try {
+      return `'${JSON.stringify(val, (_k, v) => typeof v === 'bigint' ? String(v) : v).replaceAll('\'', '\'\'')}'`
+    }
+    catch {
+      return `'${String(val).replaceAll('\'', '\'\'')}'`
+    }
+  }
   return `'${String(val).replaceAll('\'', '\'\'')}'`
 }
 
@@ -263,12 +310,21 @@ function markdownFence(content: string, lang = ''): string {
   return `${fence}${lang}\n${content.trimEnd()}\n${fence}`
 }
 
+function markdownInlineCode(content: string): string {
+  const flat = content.replace(/\r?\n/g, ' ')
+  const matches = flat.match(/`+/g)
+  const maxRun = matches ? Math.max(...matches.map(m => m.length)) : 0
+  const ticks = '`'.repeat(maxRun + 1)
+  const needsPad = flat.startsWith('`') || flat.endsWith('`') || (flat.startsWith(' ') && flat.endsWith(' '))
+  return needsPad ? `${ticks} ${flat} ${ticks}` : `${ticks}${flat}${ticks}`
+}
+
 function extractRowsAndColumns(ctx: ExportContext): { columns: string[], rows: Record<string, unknown>[], tableName: string } | null {
   if (Array.isArray(ctx.rows) && ctx.rows.length > 0) {
     const columns = Array.isArray(ctx.columns) && ctx.columns.length > 0
       ? ctx.columns
       : [...new Set(ctx.rows.flatMap(r => Object.keys(r || {})))]
-    return { columns, rows: ctx.rows, tableName: ctx.tableName || 'records' }
+    return columns.length > 0 ? { columns, rows: ctx.rows, tableName: ctx.tableName || 'records' } : null
   }
   if (ctx.value) {
     const plainVal = tinkerValueToPlain(ctx.value)
@@ -293,7 +349,9 @@ function extractRowsAndColumns(ctx: ExportContext): { columns: string[], rows: R
     }
     if (plainVal && typeof plainVal === 'object' && !Array.isArray(plainVal)) {
       const rec = plainVal as Record<string, unknown>
-      return { columns: Object.keys(rec), rows: [rec], tableName: ctx.tableName || 'records' }
+      const columns = Object.keys(rec)
+      if (columns.length > 0)
+        return { columns, rows: [rec], tableName: ctx.tableName || 'records' }
     }
   }
   return null
@@ -302,11 +360,12 @@ function extractRowsAndColumns(ctx: ExportContext): { columns: string[], rows: R
 /** Universal Export: JSON, Markdown Table, SQL INSERT statements, or complete Run Report. */
 export function exportResultAs(format: 'json' | 'markdown' | 'sql' | 'report', ctx: ExportContext): string {
   if (format === 'json') {
+    const replacer = (_k: string, v: unknown) => typeof v === 'bigint' ? String(v) : v
     if (ctx.rows)
-      return JSON.stringify(ctx.rows, null, 2)
+      return JSON.stringify(ctx.rows, replacer, 2)
     if (ctx.value)
-      return JSON.stringify(tinkerValueToPlain(ctx.value), null, 2)
-    return JSON.stringify({ result: ctx.resultText || '', output: ctx.output || '', error: ctx.failure || null }, null, 2)
+      return JSON.stringify(tinkerValueToPlain(ctx.value), replacer, 2)
+    return JSON.stringify({ result: ctx.resultText || '', output: ctx.output || '', error: ctx.failure || null }, replacer, 2)
   }
 
   if (format === 'markdown') {
@@ -360,32 +419,54 @@ export function exportResultAs(format: 'json' | 'markdown' | 'sql' | 'report', c
         q.isNPlusOne ? `N+1 (${q.duplicateCount}x)` : q.isDuplicate ? `dup (${q.duplicateCount}x)` : '',
         q.error ? `ERROR: ${q.error}` : '',
       ].filter(Boolean).join(', ')
-      return `${idx + 1}. \`${q.sql}\`${badges ? ` (${badges})` : ''}`
+      return `${idx + 1}. ${markdownInlineCode(q.sql)}${badges ? ` (${badges})` : ''}`
     })
     sections.push(`${header}\n${list.join('\n')}`)
   }
   return sections.join('\n\n')
 }
 
-const TEMPLATE_VAR_RE = /\{\{\s*([A-Za-z_][\w.-]*)\s*\}\}/g
+const TEMPLATE_VAR_RE = /\{\{\s*([A-Za-z_][\w.-]*)(?:\s*=\s*([^}]*))?\s*\}\}/g
+
+export interface TemplateVarSpec {
+  name: string
+  defaultValue?: string
+}
+
+/** Extract unique `{{var}}` and `{{var=default}}` parameter specs from a snippet in appearance order. */
+export function extractTemplateVarSpecs(code: string): TemplateVarSpec[] {
+  const specs: TemplateVarSpec[] = []
+  const byName = new Map<string, TemplateVarSpec>()
+  for (const match of code.matchAll(TEMPLATE_VAR_RE)) {
+    const name = match[1]!
+    const defaultValue = match[2] !== undefined ? match[2].trim() : undefined
+    const existing = byName.get(name)
+    if (!existing) {
+      const spec: TemplateVarSpec = defaultValue !== undefined ? { name, defaultValue } : { name }
+      byName.set(name, spec)
+      specs.push(spec)
+    }
+    else if (existing.defaultValue === undefined && defaultValue !== undefined) {
+      existing.defaultValue = defaultValue
+    }
+  }
+  return specs
+}
 
 /** Extract unique `{{var}}` parameter names from a snippet in appearance order. */
 export function extractTemplateVars(code: string): string[] {
-  const vars: string[] = []
-  const seen = new Set<string>()
-  for (const match of code.matchAll(TEMPLATE_VAR_RE)) {
-    const name = match[1]!
-    if (!seen.has(name)) {
-      seen.add(name)
-      vars.push(name)
-    }
-  }
-  return vars
+  return extractTemplateVarSpecs(code).map(s => s.name)
 }
 
-/** Substitute `{{var}}` placeholders in a snippet with user-supplied values. */
+/** Substitute `{{var}}` and `{{var=default}}` placeholders in a snippet with user-supplied values. */
 export function substituteTemplateVars(code: string, values: Record<string, string>): string {
-  return code.replace(TEMPLATE_VAR_RE, (full, name: string) => {
-    return Object.prototype.hasOwnProperty.call(values, name) ? values[name]! : full
+  return code.replace(TEMPLATE_VAR_RE, (full, name: string, fallback?: string) => {
+    if (Object.prototype.hasOwnProperty.call(values, name) && values[name] !== '')
+      return values[name]!
+    if (fallback !== undefined)
+      return fallback.trim()
+    if (Object.prototype.hasOwnProperty.call(values, name))
+      return values[name]!
+    return full
   })
 }

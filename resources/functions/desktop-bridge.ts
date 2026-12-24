@@ -44,13 +44,29 @@ export async function openSettingsWindow(pane?: string): Promise<void> {
 
 /** Run `listener` when Settings is chosen from the app menu. Returns what stops listening. */
 export function onSettingsRequested(listener: () => void): () => void {
-  const heard = (): void => listener()
+  let active = true
+  const heard = (): void => {
+    if (active)
+      listener()
+  }
   const craft = shell()
+  let unsubscribe: unknown
   if (craft?.settings?.onOpen)
-    craft.settings.onOpen(heard)
+    unsubscribe = craft.settings.onOpen(heard)
   else
     globalThis.addEventListener('craft:settings:open', heard)
-  return () => globalThis.removeEventListener('craft:settings:open', heard)
+  return () => {
+    active = false
+    if (typeof unsubscribe === 'function') {
+      try {
+        (unsubscribe as () => void)()
+      }
+      catch {
+        // Ignore bridge cleanup error.
+      }
+    }
+    globalThis.removeEventListener('craft:settings:open', heard)
+  }
 }
 
 /**
@@ -98,8 +114,8 @@ export function modifierKey(platform: string = globalThis.navigator?.platform ??
 export function shortcutKeys(keys: string[], platform: string = globalThis.navigator?.platform ?? ''): string[] {
   const mac = /mac|iphone|ipad/i.test(platform)
   const names: Record<string, string> = mac
-    ? { mod: '\u2318', alt: '\u2325', shift: '\u21E7', enter: '\u21A9', escape: 'esc', tab: '\u21E5' }
-    : { mod: 'Ctrl', alt: 'Alt', shift: 'Shift', enter: 'Enter', escape: 'Esc', tab: 'Tab' }
+    ? { mod: '\u2318', alt: '\u2325', shift: '\u21E7', enter: '\u21A9', escape: 'esc', tab: '\u21E5', backspace: '\u232B', delete: '\u2326' }
+    : { mod: 'Ctrl', alt: 'Alt', shift: 'Shift', enter: 'Enter', escape: 'Esc', tab: 'Tab', backspace: 'Backspace', delete: 'Del' }
   return keys.map(key => names[key.toLowerCase()] ?? key)
 }
 
@@ -130,12 +146,9 @@ export function onPreferences(listener: (preferences: unknown) => void): () => v
 
 /**
  * Let the parts of the page matching `selector` move the window, the way a
- * title bar does. The window has no title bar of its own, and the web view
- * ignores the CSS that would make a region draggable, so a press on an empty
- * part of the bar is handed to the shell, which runs a real window drag from
- * it. A double click zooms the window, as it does on a title bar.
+ * title bar does. Returns a cleanup function that detaches both listeners.
  */
-export function dragWindowFrom(selector: string): void {
+export function dragWindowFrom(selector: string): () => void {
   const isHandle = (target: EventTarget | null): boolean => {
     if (!(target instanceof Element))
       return false
@@ -144,12 +157,20 @@ export function dragWindowFrom(selector: string): void {
       return false
     return Boolean(target.closest(selector))
   }
-  globalThis.addEventListener('mousedown', (event) => {
-    if ((event as MouseEvent).button === 0 && isHandle(event.target))
+  const onMouseDown = (event: Event): void => {
+    const mouse = event as MouseEvent
+    // Only start a drag on single-click (detail === 1) so double-click to maximize does not race with startDrag.
+    if (mouse.button === 0 && mouse.detail === 1 && isHandle(mouse.target))
       void shell()?.window?.startDrag?.()
-  })
-  globalThis.addEventListener('dblclick', (event) => {
+  }
+  const onDblClick = (event: Event): void => {
     if (isHandle(event.target))
       void shell()?.window?.maximize?.()
-  })
+  }
+  globalThis.addEventListener('mousedown', onMouseDown)
+  globalThis.addEventListener('dblclick', onDblClick)
+  return () => {
+    globalThis.removeEventListener('mousedown', onMouseDown)
+    globalThis.removeEventListener('dblclick', onDblClick)
+  }
 }

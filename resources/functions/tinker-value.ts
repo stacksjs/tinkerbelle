@@ -5,7 +5,13 @@
 
 interface Described { t: string, [key: string]: unknown }
 
-export function renderTinkerValue(value: Described, indent = ''): string {
+const MAX_RENDER_DEPTH = 24
+
+export function renderTinkerValue(value: Described | null | undefined, indent = '', depth = 0): string {
+  if (!value || typeof value !== 'object')
+    return String(value)
+  if (depth >= MAX_RENDER_DEPTH)
+    return `[${String(value.ctor ?? value.t ?? 'Object')}]`
   const inner = `${indent}  `
   const list = (items: string[], more: unknown): string[] => more ? [...items, `${inner}... ${more} more`] : items
   switch (value.t) {
@@ -27,26 +33,32 @@ export function renderTinkerValue(value: Described, indent = ''): string {
     case 'error': return String(value.stack ?? `${value.name}: ${value.message}`)
     case 'array':
     case 'set': {
-      const items = (value.items as Described[]).map(item => `${inner}${renderTinkerValue(item, inner)}`)
-      const name = value.t === 'set' ? `Set(${value.size}) ` : value.ctor ? `${value.ctor} ` : ''
+      const rawItems = Array.isArray(value.items) ? (value.items as Described[]) : []
+      const items = rawItems.map(item => `${inner}${renderTinkerValue(item, inner, depth + 1)}`)
+      const name = value.t === 'set' ? `Set(${value.size ?? rawItems.length}) ` : value.ctor ? `${value.ctor} ` : ''
       const [open, close] = value.t === 'set' ? ['{', '}'] : ['[', ']']
       return items.length || value.more ? `${name}${open}\n${list(items, value.more).join(',\n')}\n${indent}${close}` : `${name}${open}${close}`
     }
     case 'map': {
-      const entries = (value.entries as Array<[Described, Described]>).map(([key, item]) => `${inner}${renderTinkerValue(key, inner)} => ${renderTinkerValue(item, inner)}`)
-      return entries.length ? `Map(${value.size}) {\n${list(entries, value.more).join(',\n')}\n${indent}}` : 'Map(0) {}'
+      const rawEntries = Array.isArray(value.entries) ? (value.entries as Array<[Described, Described]>) : []
+      const entries = rawEntries.map(([key, item]) => `${inner}${renderTinkerValue(key, inner, depth + 1)} => ${renderTinkerValue(item, inner, depth + 1)}`)
+      return entries.length || value.more ? `Map(${value.size ?? rawEntries.length}) {\n${list(entries, value.more).join(',\n')}\n${indent}}` : `Map(${value.size ?? 0}) {}`
     }
-    case 'html': return `[${value.kind}${value.title ? ` ${value.title}` : ''}: ${String(value.html).length} characters of markup]`
+    case 'html': return `[${value.kind}${value.title ? ` ${value.title}` : ''}: ${String(value.html ?? '').length} characters of markup]`
     case 'model': {
-      const entries = (value.attributes as Array<[string, Described]>).map(([key, item]) => `${inner}${key}: ${renderTinkerValue(item, inner)}`)
+      const attrs = Array.isArray(value.attributes) ? (value.attributes as Array<[string, Described]>) : []
+      const entries = attrs.map(([key, item]) => `${inner}${key}: ${renderTinkerValue(item, inner, depth + 1)}`)
       for (const name of (value.hidden as string[] | undefined) ?? [])
         entries.push(`${inner}${name}: [hidden]`)
       for (const [name, item] of (value.loaded as Array<[string, Described]> | undefined) ?? [])
-        entries.push(`${inner}${name}: ${renderTinkerValue(item, inner)}`)
-      return `${value.model} {\n${list(entries, value.more).join(',\n')}\n${indent}}`
+        entries.push(`${inner}${name}: ${renderTinkerValue(item, inner, depth + 1)}`)
+      return entries.length || value.more
+        ? `${value.model} {\n${list(entries, value.more).join(',\n')}\n${indent}}`
+        : `${value.model} {}`
     }
     case 'object': {
-      const entries = (value.entries as Array<[string, Described]>).map(([key, item]) => `${inner}${key}: ${renderTinkerValue(item, inner)}`)
+      const rawEntries = Array.isArray(value.entries) ? (value.entries as Array<[string, Described]>) : []
+      const entries = rawEntries.map(([key, item]) => `${inner}${key}: ${renderTinkerValue(item, inner, depth + 1)}`)
       const name = value.ctor ? `${value.ctor} ` : ''
       return entries.length || value.more ? `${name}{\n${list(entries, value.more).join(',\n')}\n${indent}}` : `${name}{}`
     }

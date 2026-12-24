@@ -3,16 +3,18 @@ import { fuzzyFilter } from '../functions/fuzzy'
 import { componentApi } from '@stacksjs/components/component-api'
 import { modelsIn, neighbourhood } from '../functions/relation-graph'
 import { DEFAULT_PREFERENCES, editorStyle as editorStyleOf } from '../../app/TinkerBelle/preferences'
-import { announcePreferences, dragWindowFrom, onPreferences, onSettingsRequested, openSettingsWindow, restartToFinishUpdate } from '../functions/desktop-bridge'
+import { announceChange, announcePreferences, dragWindowFrom, modifierKey, onPreferences, onSettingsRequested, openSettingsWindow, restartToFinishUpdate } from '../functions/desktop-bridge'
 import { trimHover } from '../functions/hover-text'
-import { analyzeQueries, computeLineDiff, exportResultAs, extractTemplateVars, substituteTemplateVars } from '../functions/power-tools'
+import { analyzeQueries, computeLineDiff, exportResultAs, extractTemplateVarSpecs, substituteTemplateVars } from '../functions/power-tools'
 import { gridOf } from '../functions/tinker-table'
 import { renderTinkerValue } from '../functions/tinker-value'
 
+const PRODUCTION_RE = /(?:^|[\W_])(prod|prd|production|live)\d*(?:$|[\W_])/i
+
 let csrfToken = ''
 
-async function ensureCsrfToken() {
-  if (csrfToken) return csrfToken
+async function ensureCsrfToken(force = false) {
+  if (csrfToken && !force) return csrfToken
   const response = await fetch('/__tinkerbelle/state').catch(() => null)
   if (response && response.ok) {
     csrfToken = response.headers.get('x-tinkerbelle-csrf') || ''
@@ -24,11 +26,11 @@ async function ensureCsrfToken() {
   return csrfToken
 }
 
-async function apiFetch(path, init = {}) {
+async function apiFetch(path, init = {}, retried = false) {
   const method = (init.method || 'GET').toUpperCase()
   const headers = { ...(init.headers || {}) }
   if (method !== 'GET' && method !== 'HEAD') {
-    const token = await ensureCsrfToken()
+    const token = await ensureCsrfToken(retried)
     if (token) headers['x-tinkerbelle-csrf'] = token
     if (!headers['content-type'] && !headers['Content-Type'])
       headers['content-type'] = 'application/json'
@@ -36,14 +38,20 @@ async function apiFetch(path, init = {}) {
   const response = await fetch(path, { ...init, method, headers })
   const hdrToken = response.headers.get('x-tinkerbelle-csrf')
   if (hdrToken) csrfToken = hdrToken
+  if (response.status === 403 && !retried && method !== 'GET' && method !== 'HEAD') {
+    csrfToken = ''
+    return apiFetch(path, init, true)
+  }
   return response
 }
 
 const code = state('const numbers = [1, 2, 3]\nnumbers.map(n => n * 2)\n')
 const connection = state(null)
+const sessionAlive = state(true)
 const projectPath = state('')
 const connecting = state(false)
 const running = state(false)
+const runningTabId = state('')
 const cancelling = state(false)
 const resetting = state(false)
 const notice = state('')
@@ -53,6 +61,9 @@ const failure = state('')
 const duration = state('')
 const queries = state([])
 const pendingTrust = state(null)
+let connectGen = 0
+let lastConnectionKey = ''
+let handledActivationKey = ''
 
 // Safety & productivity toggles
 const sandboxMode = state(false)
@@ -89,28 +100,38 @@ const paletteOpen = state(false)
 const paletteQuery = state('')
 const paletteActive = state(0)
 const paletteInput = useRef('paletteInput')
+const paletteList = useRef('paletteList')
+const logsBox = useRef('logsBox')
 const diagnostics = state([])
-const editorRef = ref()
+const editorRef = useRef('editorRef')
 let checkTimer = 0
 let checkSerial = 0
+let completeSerial = 0
+let hoverSerial = 0
+let signatureSerial = 0
+let completeAbort = null
+let hoverAbort = null
+let signatureAbort = null
 
 const view = state('result')
 // The window is the editor. The side pane opens when there is something to show in it.
 const paneOpen = state(false)
 const switcherOpen = state(false)
 const caretLabel = state('Ln 1, Col 1')
-const MOD = /Mac|iPhone|iPad/i.test(navigator.userAgent) ? 'Cmd' : 'Ctrl'
-const MOD_KEY = MOD === 'Cmd' ? '\u2318' : 'Ctrl'
+const MOD_KEY = modifierKey()
+const MOD = MOD_KEY === '\u2318' ? 'Cmd' : 'Ctrl'
 const RUN_KEYS = MOD === 'Cmd' ? '\u2318\u21B5' : 'Ctrl+Enter'
 const logLines = state([])
 const logLevel = state('all')
 const logSource = state('file')
 const logPaused = state(false)
+const logPausedCount = state(0)
 const logQuery = state('')
 const logFollowing = state(false)
 const logNote = state('')
 let logAbort = null
 let pendingLogBatch = []
+let pausedLogBuffer = []
 let logFlushRaf = 0
 
 const LOG_RANK = { debug: 0, info: 1, success: 1, warning: 2, error: 3 }
@@ -120,12 +141,33 @@ const shownLogs = derived(() => {
   return logLines().filter(line => LOG_RANK[line.level] >= floor && (!query || line.raw.toLowerCase().includes(query)))
 })
 
+function scrollLogsToBottom() {
+  void nextTick().then(() => {
+    const el = logsBox.value
+    if (el && !logPaused())
+      el.scrollTop = el.scrollHeight
+  })
+}
+
 function flushPendingLogs() {
   logFlushRaf = 0
   if (!pendingLogBatch.length) return
   const batch = pendingLogBatch
   pendingLogBatch = []
   logLines.set([...logLines(), ...batch].slice(-2000))
+  scrollLogsToBottom()
+}
+
+function toggleLogPause() {
+  const next = !logPaused()
+  logPaused.set(next)
+  if (!next && pausedLogBuffer.length) {
+    const buffered = pausedLogBuffer
+    pausedLogBuffer = []
+    logPausedCount.set(0)
+    logLines.set([...logLines(), ...buffered].slice(-2000))
+    scrollLogsToBottom()
+  }
 }
 
 function stopLogs() {
@@ -141,20 +183,29 @@ function stopLogs() {
 
 function setLogSource(next) {
   logSource.set(next)
+  logLines.set([])
+  pausedLogBuffer = []
+  logPausedCount.set(0)
   if (connected()) void followLogs()
 }
 
 // Lines are read from a response that stays open: each one is shown as the target writes it.
-async function followLogs() {
+async function followLogs(clearExisting = false) {
   stopLogs()
-  logLines.set([])
+  if (clearExisting) {
+    logLines.set([])
+    pausedLogBuffer = []
+    logPausedCount.set(0)
+  }
   logNote.set('')
   if (!connected()) return
+  const gen = connectGen
   logAbort = new AbortController()
   logFollowing.set(true)
   try {
     const qs = logSource() === 'runtime' ? '?from=runtime' : ''
     const response = await fetch(`/__tinkerbelle/logs${qs}`, { signal: logAbort.signal })
+    if (gen !== connectGen) return
     if (!response.ok || !response.body) {
       const body = await response.json().catch(() => ({}))
       logNote.set(body.error || 'The log could not be followed.')
@@ -164,11 +215,19 @@ async function followLogs() {
     const decoder = new TextDecoder()
     let pending = ''
     const appendLogLines = (lines) => {
-      if (logPaused()) return
+      if (gen !== connectGen) return
       for (const part of lines) {
         if (!part) continue
         try {
-          pendingLogBatch.push(JSON.parse(part))
+          const parsed = JSON.parse(part)
+          if (logPaused()) {
+            pausedLogBuffer.push(parsed)
+            if (pausedLogBuffer.length > 1000) pausedLogBuffer.shift()
+            logPausedCount.set(pausedLogBuffer.length)
+          }
+          else {
+            pendingLogBatch.push(parsed)
+          }
         }
         catch {
           // Ignore malformed log frame.
@@ -179,7 +238,7 @@ async function followLogs() {
     }
     for (;;) {
       const { value, done } = await reader.read()
-      if (done) break
+      if (done || gen !== connectGen) break
       pending += decoder.decode(value, { stream: true })
       const parts = pending.split('\n')
       pending = parts.pop() || ''
@@ -190,17 +249,17 @@ async function followLogs() {
     flushPendingLogs()
   }
   catch (cause) {
-    if (!(cause && cause.name === 'AbortError')) logNote.set(cause instanceof Error ? cause.message : 'The log stopped.')
+    if (gen === connectGen && !(cause && cause.name === 'AbortError')) logNote.set(cause instanceof Error ? cause.message : 'The log stopped.')
   }
   finally {
-    logFollowing.set(false)
+    if (gen === connectGen) logFollowing.set(false)
   }
 }
 
 function showView(name) {
   view.set(name)
   paneOpen.set(true)
-  if (name === 'logs' && !logFollowing()) void followLogs()
+  if (name === 'logs' && !logFollowing()) void followLogs(false)
   if (name === 'info') void loadInfoTab(infoTab())
   if (name === 'snippets') void loadSnippets()
   if (name === 'history') void loadHistory()
@@ -222,15 +281,26 @@ const chatNote = state('')
 const ghost = state('')
 let ghostTimer = 0
 let ghostAbort = null
+let ghostFailures = 0
+let chatAbort = null
 let caret = { line: 0, column: 0 }
 
 async function loadAi() {
-  const response = await fetch('/__tinkerbelle/ai')
-  if (response.ok) ai.set(await response.json())
+  const response = await fetch('/__tinkerbelle/ai').catch(() => null)
+  if (response && response.ok) {
+    ai.set(await response.json())
+    ghostFailures = 0
+  }
 }
 
-
-
+function abortGhost() {
+  clearTimeout(ghostTimer)
+  if (ghostAbort) {
+    ghostAbort.abort()
+    ghostAbort = null
+  }
+  ghost.set('')
+}
 
 function offsetOf(text, line, column) {
   const lines = text.split('\n')
@@ -240,8 +310,9 @@ function offsetOf(text, line, column) {
 }
 
 // A suggestion at the cursor. Asked for with Alt+Backslash, or after a pause when that is turned on.
-async function suggest() {
-  if (!ai().enabled || !ai().hasKey) return
+async function suggest(explicit = false) {
+  if (!ai().enabled || (!ai().hasKey && ai().provider !== 'ollama')) return
+  if (!explicit && ghostFailures >= 3) return
   if (ghostAbort) ghostAbort.abort()
   ghostAbort = new AbortController()
   const text = code()
@@ -252,57 +323,118 @@ async function suggest() {
       body: JSON.stringify({ before: text.slice(0, at), after: text.slice(at) }),
       signal: ghostAbort.signal,
     })
-    const body = await response.json()
-    ghost.set(response.ok ? (body.suggestion || '') : '')
-    if (!response.ok && body.error) notice.set(body.error)
+    const body = await response.json().catch(() => ({}))
+    if (response.ok) {
+      ghostFailures = 0
+      ghost.set(body.suggestion || '')
+    }
+    else {
+      ghostFailures++
+      ghost.set('')
+      if (response.status === 402 && body.needsPro) void openSettingsWindow('license')
+      else if (explicit && body.error) notice.set(body.error)
+    }
   }
   catch (cause) {
-    if (!(cause && cause.name === 'AbortError')) ghost.set('')
+    if (!(cause && cause.name === 'AbortError')) {
+      ghostFailures++
+      ghost.set('')
+    }
   }
 }
 
 function scheduleSuggest() {
-  clearTimeout(ghostTimer)
-  ghost.set('')
-  if (ai().enabled && ai().automatic && ai().hasKey) ghostTimer = setTimeout(suggest, 700)
+  abortGhost()
+  if (ai().enabled && ai().automatic && (ai().hasKey || ai().provider === 'ollama') && ghostFailures < 3)
+    ghostTimer = setTimeout(() => { void suggest(false) }, 700)
 }
 
 function onSelection(detail) {
   if (!detail) return
+  if (detail.line !== caret.line || detail.column !== caret.column)
+    abortGhost()
   caret = { line: detail.line, column: detail.column }
   caretLabel.set(`Ln ${detail.line + 1}, Col ${detail.column + 1}`)
 }
 
-async function ask() {
-  const text = question().trim()
-  if (!text || asking()) return
-  const messages = [...chat(), { role: 'user', content: text }]
-  chat.set(messages)
-  question.set('')
+function buildErrorContext() {
+  const parts = []
+  if (failure()) parts.push(`Runtime error:\n${failure()}`)
+  const errs = diagnostics().filter(d => d.severity === 'error').slice(0, 5)
+  if (errs.length) parts.push(`Type diagnostics:\n${errs.map(d => `Ln ${d.from.line + 1}: ${d.message}`).join('\n')}`)
+  return parts.join('\n\n')
+}
+
+function stopAsk() {
+  if (chatAbort) {
+    chatAbort.abort()
+    chatAbort = null
+  }
+  asking.set(false)
+}
+
+function clearChat() {
+  stopAsk()
+  chat.set([])
+  chatNote.set('')
+}
+
+function askToFixError() {
+  if (!failure()) return
+  question.set('Explain this error and fix the code in the buffer.')
+  showView('assistant')
+  void ask()
+}
+
+async function ask(retryMessages) {
+  let messages
+  if (Array.isArray(retryMessages) && retryMessages.length) {
+    if (asking()) return
+    messages = retryMessages
+  }
+  else {
+    const text = question().trim()
+    if (!text || asking()) return
+    messages = [...chat(), { role: 'user', content: text }]
+    chat.set(messages)
+    question.set('')
+  }
+  if (chatAbort) chatAbort.abort()
+  chatAbort = new AbortController()
   asking.set(true)
   chatNote.set('')
+  const errorContext = buildErrorContext()
   try {
     const response = await apiFetch('/__tinkerbelle/ai/ask', {
       method: 'POST',
-      body: JSON.stringify({ messages: messages.map(message => ({ role: message.role, content: message.content })), code: code() }),
+      signal: chatAbort.signal,
+      body: JSON.stringify({
+        messages: messages.map(message => ({ role: message.role, content: message.content })),
+        code: code(),
+        ...(errorContext ? { errorContext } : {}),
+      }),
     })
-    const body = await response.json()
+    const body = await response.json().catch(() => ({}))
     if (!response.ok) {
       chatNote.set(body.error || 'The assistant could not answer.')
-      if (body.notReady) void openSettingsWindow('ai')
+      if (response.status === 402 && body.needsPro) void openSettingsWindow('license')
+      else if (body.notReady) void openSettingsWindow('ai')
       return
     }
     chat.set([...messages, { role: 'assistant', content: body.answer, code: body.code }])
   }
   catch (cause) {
-    chatNote.set(cause instanceof Error ? cause.message : 'The assistant could not answer.')
+    if (!(cause && cause.name === 'AbortError'))
+      chatNote.set(cause instanceof Error ? cause.message : 'The assistant could not answer.')
   }
   finally {
+    chatAbort = null
     asking.set(false)
   }
 }
 
 function useCode(source) {
+  confirming.set('')
   code.set(source)
   scheduleCheck()
   scheduleSave()
@@ -310,6 +442,7 @@ function useCode(source) {
 }
 
 const panels = state([])
+const panelsLoading = state(false)
 const panelsNote = state('')
 const infoTab = state('overview')
 const INFO_TABS = [
@@ -400,7 +533,14 @@ const schemaTables = state([])
 const schemaFilter = state('')
 const schemaLoading = state(false)
 const schemaNote = state('')
-const expandedTable = state('')
+const expandedTables = state([])
+function isTableExpanded(name) {
+  return expandedTables().includes(name)
+}
+function toggleTableExpanded(name) {
+  const cur = expandedTables()
+  expandedTables.set(cur.includes(name) ? cur.filter(t => t !== name) : [...cur, name])
+}
 const filteredTables = derived(() => {
   const q = schemaFilter().trim().toLowerCase()
   if (!q) return schemaTables()
@@ -421,6 +561,7 @@ const formattedConfig = derived(() => {
 })
 
 const sqlQuery = state('')
+const sqlParams = state('')
 const sqlRunning = state(false)
 const sqlResult = state(null)
 const sqlError = state('')
@@ -431,18 +572,37 @@ const sqlGridColumns = derived(() => {
   return res.columns.map(col => ({ key: col, label: col }))
 })
 
+function isMysqlConnection() {
+  const explainDialect = (sqlExplain() && sqlExplain().dialect) || ''
+  if (/mysql|mariadb/i.test(explainDialect)) return true
+  for (const panel of panels()) {
+    for (const sec of (panel.sections || [])) {
+      for (const row of (sec.rows || [])) {
+        if (/driver|dialect|database/i.test(String(row[0] || '')) && /mysql|mariadb/i.test(String(row[1] || '')))
+          return true
+      }
+    }
+  }
+  return false
+}
+
 async function loadPanels() {
-  panels.set([])
+  const gen = connectGen
+  panelsLoading.set(true)
   panelsNote.set('')
-  if (!connected()) return
+  if (!connected()) { panels.set([]); panelsLoading.set(false); return }
   try {
     const response = await fetch('/__tinkerbelle/panels')
     const body = await response.json().catch(() => ({}))
+    if (gen !== connectGen) return
     panels.set(body.panels || [])
     if (body.error) panelsNote.set(body.error)
   }
   catch (cause) {
-    panelsNote.set(cause instanceof Error ? cause.message : 'Could not load panels.')
+    if (gen === connectGen) panelsNote.set(cause instanceof Error ? cause.message : 'Could not load panels.')
+  }
+  finally {
+    if (gen === connectGen) panelsLoading.set(false)
   }
 }
 
@@ -463,42 +623,47 @@ async function reloadDriver() {
 }
 
 async function loadRoutes() {
+  const gen = connectGen
   routesLoading.set(true)
   routesNote.set('')
   if (!connected()) { routesList.set([]); routesLoading.set(false); return }
   try {
     const response = await fetch('/__tinkerbelle/routes')
     const body = await response.json().catch(() => ({}))
+    if (gen !== connectGen) return
     routesList.set(body.routes || [])
     if (!response.ok || body.error) routesNote.set(body.error || 'Could not read routes.')
   }
   catch (cause) {
-    routesNote.set(cause instanceof Error ? cause.message : 'Could not read routes.')
+    if (gen === connectGen) routesNote.set(cause instanceof Error ? cause.message : 'Could not read routes.')
   }
   finally {
-    routesLoading.set(false)
+    if (gen === connectGen) routesLoading.set(false)
   }
 }
 
 async function loadSchema() {
+  const gen = connectGen
   schemaLoading.set(true)
   schemaNote.set('')
   if (!connected()) { schemaTables.set([]); schemaLoading.set(false); return }
   try {
     const response = await fetch('/__tinkerbelle/schema')
     const body = await response.json().catch(() => ({}))
+    if (gen !== connectGen) return
     schemaTables.set(body.tables || [])
     if (!response.ok || body.error) schemaNote.set(body.error || 'Could not read database schema.')
   }
   catch (cause) {
-    schemaNote.set(cause instanceof Error ? cause.message : 'Could not read database schema.')
+    if (gen === connectGen) schemaNote.set(cause instanceof Error ? cause.message : 'Could not read database schema.')
   }
   finally {
-    schemaLoading.set(false)
+    if (gen === connectGen) schemaLoading.set(false)
   }
 }
 
 async function loadConfig() {
+  const gen = connectGen
   configLoading.set(true)
   configNote.set('')
   if (!connected()) { configData.set(null); configLoading.set(false); return }
@@ -507,36 +672,40 @@ async function loadConfig() {
     const qs = sec ? `?section=${encodeURIComponent(sec)}` : ''
     const response = await fetch(`/__tinkerbelle/config${qs}`)
     const body = await response.json().catch(() => ({}))
+    if (gen !== connectGen) return
     configData.set(body.config ?? null)
     if (!response.ok || body.error) configNote.set(body.error || 'Could not read config.')
   }
   catch (cause) {
-    configNote.set(cause instanceof Error ? cause.message : 'Could not read config.')
+    if (gen === connectGen) configNote.set(cause instanceof Error ? cause.message : 'Could not read config.')
   }
   finally {
-    configLoading.set(false)
+    if (gen === connectGen) configLoading.set(false)
   }
 }
 
 async function loadQueue() {
+  const gen = connectGen
   queueLoading.set(true)
   queueNote.set('')
   if (!connected()) { queueStatus.set(null); queueLoading.set(false); return }
   try {
     const response = await fetch('/__tinkerbelle/queue?limit=25')
     const body = await response.json().catch(() => ({}))
+    if (gen !== connectGen) return
     queueStatus.set(body.status || null)
     if (!response.ok || body.error) queueNote.set(body.error || 'Could not read queue status.')
   }
   catch (cause) {
-    queueNote.set(cause instanceof Error ? cause.message : 'Could not read queue status.')
+    if (gen === connectGen) queueNote.set(cause instanceof Error ? cause.message : 'Could not read queue status.')
   }
   finally {
-    queueLoading.set(false)
+    if (gen === connectGen) queueLoading.set(false)
   }
 }
 
 async function loadCache() {
+  const gen = connectGen
   cacheLoading.set(true)
   cacheNote.set('')
   if (!connected()) { cacheResult.set(null); cacheLoading.set(false); return }
@@ -547,32 +716,35 @@ async function loadCache() {
     const qs = params.toString() ? `?${params.toString()}` : ''
     const response = await fetch(`/__tinkerbelle/cache${qs}`)
     const body = await response.json().catch(() => ({}))
+    if (gen !== connectGen) return
     cacheResult.set(body.result || null)
     if (!response.ok || body.error) cacheNote.set(body.error || 'Could not inspect cache.')
   }
   catch (cause) {
-    cacheNote.set(cause instanceof Error ? cause.message : 'Could not inspect cache.')
+    if (gen === connectGen) cacheNote.set(cause instanceof Error ? cause.message : 'Could not inspect cache.')
   }
   finally {
-    cacheLoading.set(false)
+    if (gen === connectGen) cacheLoading.set(false)
   }
 }
 
 async function loadFeatures() {
+  const gen = connectGen
   featuresLoading.set(true)
   featuresNote.set('')
   if (!connected()) { featuresList.set([]); featuresLoading.set(false); return }
   try {
     const response = await fetch('/__tinkerbelle/features')
     const body = await response.json().catch(() => ({}))
+    if (gen !== connectGen) return
     featuresList.set(body.features || [])
     if (!response.ok || body.error) featuresNote.set(body.error || 'Could not read feature flags.')
   }
   catch (cause) {
-    featuresNote.set(cause instanceof Error ? cause.message : 'Could not read feature flags.')
+    if (gen === connectGen) featuresNote.set(cause instanceof Error ? cause.message : 'Could not read feature flags.')
   }
   finally {
-    featuresLoading.set(false)
+    if (gen === connectGen) featuresLoading.set(false)
   }
 }
 
@@ -583,19 +755,45 @@ async function loadInfoTab(tab) {
   else if (tab === 'schema') await loadSchema()
   else if (tab === 'config') await loadConfig()
   else if (tab === 'queue') await loadQueue()
-  else if (tab === 'cache') await loadCache()
+  else if (tab === 'cache') {
+    // Avoid unsolicited full-keyspace cache scans on production until the user clicks Inspect.
+    if (!isProduction()) await loadCache()
+  }
   else if (tab === 'features') await loadFeatures()
 }
 
 function queryTable(name) {
-  const safe = String(name || '').replaceAll('"', '""')
-  sqlQuery.set(`SELECT * FROM "${safe}" LIMIT 50`)
+  const quoted = isMysqlConnection()
+    ? `\`${String(name || '').replaceAll('`', '``')}\``
+    : `"${String(name || '').replaceAll('"', '""')}"`
+  sqlQuery.set(`SELECT * FROM ${quoted} LIMIT 50`)
+  sqlParams.set('')
+  sqlExplain.set(null)
   showView('sql')
+}
+
+function parseSqlParamsInput(raw) {
+  const trimmed = String(raw || '').trim()
+  if (!trimmed) return { ok: true, params: undefined }
+  try {
+    const parsed = JSON.parse(trimmed)
+    if (!Array.isArray(parsed))
+      return { ok: false, error: 'SQL params must be a JSON array, e.g. [42, "active"].' }
+    return { ok: true, params: parsed }
+  }
+  catch {
+    return { ok: false, error: 'Invalid JSON in SQL params (expected an array like [42, "active"]).' }
+  }
 }
 
 async function executeSql(query) {
   const text = (query ?? sqlQuery()).trim()
   if (!text || sqlRunning() || !connected()) return
+  const parsedParams = parseSqlParamsInput(sqlParams())
+  if (!parsedParams.ok) {
+    sqlError.set(parsedParams.error)
+    return
+  }
   sqlRunning.set(true)
   sqlError.set('')
   sqlExplain.set(null)
@@ -604,6 +802,7 @@ async function executeSql(query) {
       method: 'POST',
       body: JSON.stringify({
         query: text,
+        ...(parsedParams.params ? { params: parsedParams.params } : {}),
         ...(sandboxMode() ? { sandbox: true } : {}),
         ...(readOnlyMode() ? { readOnly: true } : {}),
       }),
@@ -625,11 +824,19 @@ async function executeSql(query) {
   }
 }
 
-async function explainSql(query) {
+async function explainSql(query, params) {
   const text = (query ?? sqlQuery()).trim()
   if (!text || sqlExplaining() || !connected()) return
+  if (params !== undefined)
+    sqlParams.set(typeof params === 'string' ? params : JSON.stringify(params))
+  const parsedParams = parseSqlParamsInput(sqlParams())
+  if (!parsedParams.ok) {
+    sqlError.set(parsedParams.error)
+    return
+  }
   sqlExplaining.set(true)
   sqlError.set('')
+  sqlResult.set(null)
   sqlExplain.set(null)
   if (query) {
     sqlQuery.set(text)
@@ -638,7 +845,10 @@ async function explainSql(query) {
   try {
     const response = await apiFetch('/__tinkerbelle/explain', {
       method: 'POST',
-      body: JSON.stringify({ query: text }),
+      body: JSON.stringify({
+        query: text,
+        ...(parsedParams.params ? { params: parsedParams.params } : {}),
+      }),
     })
     const body = await response.json().catch(() => ({}))
     if (!response.ok) {
@@ -655,8 +865,9 @@ async function explainSql(query) {
   }
 }
 
-function openQueryInSql(sql) {
+function openQueryInSql(sql, params) {
   sqlQuery.set(String(sql || ''))
+  sqlParams.set(params !== undefined ? (typeof params === 'string' ? params : JSON.stringify(params)) : '')
   sqlExplain.set(null)
   showView('sql')
 }
@@ -711,16 +922,16 @@ async function loadBoxes() {
 }
 
 async function connectBox(target) {
-  await connect(target.connection)
-  if (connected()) connectOpen.set(false)
+  const ok = await connect(target.connection)
+  if (ok) connectOpen.set(false)
 }
 
 const license = state({ pro: false, source: 'none', standing: null, version: '', buildDate: '' })
 
 
 async function loadLicense() {
-  const response = await fetch('/__tinkerbelle/license')
-  if (response.ok) license.set(await response.json())
+  const response = await fetch('/__tinkerbelle/license').catch(() => null)
+  if (response && response.ok) license.set(await response.json())
 }
 
 
@@ -745,7 +956,7 @@ async function loadUpdate() {
 async function checkForUpdate() {
   updateBusy.set(true)
   try {
-    const response = await fetch('/__desktop/update', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ action: 'check' }) }).catch(() => null)
+    const response = await apiFetch('/__desktop/update', { method: 'POST', body: JSON.stringify({ action: 'check' }) }).catch(() => null)
     if (!response || !response.ok) {
       notice.set('Updates are checked by the installed app. This copy is running from source.')
       return
@@ -760,21 +971,23 @@ async function checkForUpdate() {
   }
 }
 
-let updateWarned = false
+let updateWarnedVersion = ''
 
 async function installUpdate() {
   const now = update()
-  // A warning (a license whose updates ended before this version, say) is shown once, and the second click goes ahead.
-  if (now.warning && !updateWarned) {
-    updateWarned = true
+  const targetVersion = String(now.version || '')
+  // A warning (a license whose updates ended before this version, say) is shown once per version.
+  if (now.warning && updateWarnedVersion !== targetVersion) {
+    updateWarnedVersion = targetVersion
     notice.set(`${now.warning} Choose the update again to install it anyway.`)
     return
   }
   updateBusy.set(true)
   try {
-    const response = await fetch('/__desktop/update', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ action: 'install', acknowledge: updateWarned }) })
+    const response = await apiFetch('/__desktop/update', { method: 'POST', body: JSON.stringify({ action: 'install', acknowledge: updateWarnedVersion === targetVersion }) })
     const body = await response.json().catch(() => ({}))
     update.set({ ...now, ...body })
+    announceChange()
     if (body.state === 'error' || body.state === 'refused') notice.set(body.error || body.message || 'The update could not be installed.')
     else if (body.message) notice.set(body.message)
   }
@@ -789,8 +1002,8 @@ async function installUpdate() {
 const mcp = state({ enabled: false, address: '', token: '' })
 
 async function loadMcp() {
-  const response = await fetch('/__tinkerbelle/mcp-settings')
-  if (response.ok) mcp.set({ token: '', ...(await response.json()) })
+  const response = await fetch('/__tinkerbelle/mcp-settings').catch(() => null)
+  if (response && response.ok) mcp.set({ token: '', ...(await response.json()) })
 }
 
 
@@ -802,6 +1015,7 @@ const resultView = state('text')
 const SCALARS = ['string', 'number', 'boolean', 'bigint', 'null', 'undefined', 'date', 'url', 'regexp', 'symbol']
 const inspectable = derived(() => Boolean(lastValue()) && !SCALARS.includes(lastValue().t) && lastValue().t !== 'html')
 const grid = derived(() => gridOf(lastValue()))
+const canExportSql = derived(() => Boolean(grid() || (lastValue() && (lastValue().t === 'object' || lastValue().t === 'model'))))
 const previewMarkup = derived(() => lastValue() && lastValue().t === 'html' ? lastValue().html : '')
 
 // The relation graph is drawn from the session's own list of models, asked for once per connection.
@@ -811,8 +1025,11 @@ const relations = derived(() => modelList() && resultModels().length ? neighbour
 
 async function loadModels() {
   if (modelList()) return
-  const response = await fetch('/__tinkerbelle/models')
-  modelList.set(response.ok ? (await response.json()).models || [] : [])
+  const gen = connectGen
+  const response = await fetch('/__tinkerbelle/models').catch(() => null)
+  if (gen !== connectGen || !response || !response.ok) return
+  const body = await response.json().catch(() => null)
+  if (gen === connectGen && body) modelList.set(body.models || [])
 }
 
 function showGraph() {
@@ -882,6 +1099,8 @@ function getTabState(id) {
   return entry
 }
 function saveActiveTabState() {
+  flushPendingOutput()
+  flushPendingQueries()
   const entry = getTabState(activeTab())
   entry.output = output()
   entry.result = result()
@@ -968,6 +1187,10 @@ function scheduleSave() {
 
 function selectTab(id) {
   if (id === activeTab()) return
+  clearTimeout(autoRunTimer)
+  clearTimeout(checkTimer)
+  abortGhost()
+  confirming.set('')
   saveActiveTabState()
   tabs.set(tabs().map(tab => tab.id === activeTab() ? { ...tab, code: code() } : tab))
   const next = tabs().find(tab => tab.id === id)
@@ -975,12 +1198,15 @@ function selectTab(id) {
   activeTab.set(id)
   code.set(next.code)
   restoreTabState(id)
-  ghost.set('')
   scheduleCheck()
   scheduleSave()
 }
 
 function newTab() {
+  clearTimeout(autoRunTimer)
+  clearTimeout(checkTimer)
+  abortGhost()
+  confirming.set('')
   saveActiveTabState()
   tabs.set(tabs().map(tab => tab.id === activeTab() ? { ...tab, code: code() } : tab))
   const id = `t${Date.now().toString(36)}${++tabCounter}`
@@ -993,6 +1219,12 @@ function newTab() {
 }
 
 function closeTab(id) {
+  clearTimeout(autoRunTimer)
+  clearTimeout(checkTimer)
+  abortGhost()
+  confirming.set('')
+  pendingOutputChunks.delete(id)
+  pendingQueryBatches.delete(id)
   if (tabs().length === 1) {
     code.set('')
     tabs.set([{ ...tabs()[0], code: '' }])
@@ -1044,6 +1276,10 @@ function clearPinnedBaseline() {
 }
 
 async function copyExport(format, overrideCtx) {
+  if (!navigator.clipboard || typeof navigator.clipboard.writeText !== 'function') {
+    notice.set('Clipboard access unavailable.')
+    return
+  }
   const ctx = overrideCtx || {
     code: code(),
     output: output(),
@@ -1055,11 +1291,10 @@ async function copyExport(format, overrideCtx) {
     sandboxed: lastRunMeta().sandboxed,
     readOnly: lastRunMeta().readOnly,
   }
-  const payload = exportResultAs(format, ctx)
+  const payload = format === 'text' ? (ctx.resultText || ctx.output || ctx.failure || '') : exportResultAs(format, ctx)
   try {
-    if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function')
-      await navigator.clipboard.writeText(payload)
-    notice.set(`Copied as ${format === 'report' ? 'Run Report' : format.toUpperCase()}.`)
+    await navigator.clipboard.writeText(payload)
+    notice.set(`Copied as ${format === 'report' ? 'Run Report' : format === 'text' ? 'Text' : format.toUpperCase()}.`)
   }
   catch {
     notice.set('Clipboard access unavailable.')
@@ -1131,11 +1366,12 @@ async function deleteSnippetItem(id) {
 }
 
 function applySnippet(snippet, shouldRun = false) {
-  const vars = extractTemplateVars(snippet.code || '')
-  if (vars.length > 0) {
+  confirming.set('')
+  const specs = extractTemplateVarSpecs(snippet.code || '')
+  if (specs.length > 0) {
     const values = {}
-    for (const v of vars) values[v] = ''
-    snippetPrompt.set({ title: snippet.title, code: snippet.code, vars, values, shouldRun })
+    for (const s of specs) values[s.name] = s.defaultValue ?? ''
+    snippetPrompt.set({ title: snippet.title, code: snippet.code, vars: specs.map(s => s.name), values, shouldRun })
     return
   }
   code.set(snippet.code)
@@ -1149,26 +1385,53 @@ function confirmSnippetVars() {
   if (!prompt) return
   const rendered = substituteTemplateVars(prompt.code, prompt.values)
   snippetPrompt.set(null)
+  confirming.set('')
   code.set(rendered)
   scheduleCheck()
   scheduleSave()
   if (prompt.shouldRun) guarded(rendered)
 }
 
+function snippetVarKeydown(event, idx) {
+  if (event.key !== 'Enter') return
+  const prompt = snippetPrompt()
+  if (!prompt) return
+  // Only submit on Enter from the last field (or when all fields are filled); otherwise advance focus.
+  const hasEmptyAfter = prompt.vars.slice(idx + 1).some(v => !String(prompt.values[v] || '').trim())
+  if (hasEmptyAfter) {
+    event.preventDefault()
+    const inputs = event.currentTarget?.closest?.('[data-tinkerbelle-snippet-vars]')?.querySelectorAll?.('input')
+    if (inputs && inputs[idx + 1]) inputs[idx + 1].focus()
+    return
+  }
+  event.preventDefault()
+  confirmSnippetVars()
+}
+
 // Searchable History Drawer
+let historyReqSerial = 0
+
 async function loadHistory() {
+  const serial = ++historyReqSerial
   historyLoading.set(true)
   try {
     const params = new URLSearchParams()
     if (historyScope() === 'all') params.set('scope', 'all')
     if (historySearch().trim()) params.set('search', historySearch().trim())
     const qs = params.toString() ? `?${params.toString()}` : ''
-    const response = await fetch(`/__tinkerbelle/history${qs}`)
-    if (response.ok) historyEntries.set((await response.json()).entries || [])
+    const response = await fetch(`/__tinkerbelle/history${qs}`).catch(() => null)
+    if (serial !== historyReqSerial) return
+    if (response && response.ok) historyEntries.set((await response.json()).entries || [])
   }
   finally {
-    historyLoading.set(false)
+    if (serial === historyReqSerial) historyLoading.set(false)
   }
+}
+
+function toggleHistoryScope() {
+  clearHistoryArmed.set(false)
+  historyScope.set(historyScope() === 'all' ? 'connection' : 'all')
+  void loadHistory()
 }
 
 function scheduleHistorySearch(val) {
@@ -1178,13 +1441,16 @@ function scheduleHistorySearch(val) {
 }
 
 const clearHistoryArmed = state(false)
+let clearHistoryTimer = 0
 
 async function clearHistoryEntries() {
   if (!clearHistoryArmed()) {
     clearHistoryArmed.set(true)
-    setTimeout(() => clearHistoryArmed.set(false), 3000)
+    clearTimeout(clearHistoryTimer)
+    clearHistoryTimer = setTimeout(() => clearHistoryArmed.set(false), 3000)
     return
   }
+  clearTimeout(clearHistoryTimer)
   clearHistoryArmed.set(false)
   const qs = historyScope() === 'all' ? '?scope=all' : ''
   const response = await apiFetch(`/__tinkerbelle/history${qs}`, { method: 'DELETE', body: '{}' })
@@ -1201,6 +1467,7 @@ async function deleteHistoryItem(id) {
 }
 
 function loadHistoryEntry(entry, shouldRun = false) {
+  confirming.set('')
   code.set(entry.code)
   scheduleCheck()
   scheduleSave()
@@ -1210,8 +1477,9 @@ function loadHistoryEntry(entry, shouldRun = false) {
 function scheduleAutoRun() {
   clearTimeout(autoRunTimer)
   if (!autoRun() || !connected() || isProduction()) return
+  const expectedTab = activeTab()
   autoRunTimer = setTimeout(() => {
-    if (autoRun() && connected() && !running() && !isProduction() && code().trim())
+    if (autoRun() && activeTab() === expectedTab && connected() && !running() && !isProduction() && code().trim())
       void run(code())
   }, 600)
 }
@@ -1233,40 +1501,73 @@ async function trustCurrentProject() {
 }
 
 async function loadPreferences() {
-  const response = await fetch('/__tinkerbelle/preferences')
-  if (response.ok) ui.set(await response.json())
+  const response = await fetch('/__tinkerbelle/preferences').catch(() => null)
+  if (response && response.ok) ui.set(await response.json())
 }
 
 async function loadWorkspace() {
-  const response = await fetch('/__tinkerbelle/workspace')
-  if (!response.ok) return
+  const response = await fetch('/__tinkerbelle/workspace').catch(() => null)
+  if (!response || !response.ok || saveDirty) return
   const body = await response.json()
-  if (Array.isArray(body.tabs) && body.tabs.length) {
+  if (Array.isArray(body.tabs) && body.tabs.length && !saveDirty) {
     tabs.set(body.tabs)
     const active = body.tabs.find(tab => tab.id === body.active) || body.tabs[0]
     activeTab.set(active.id)
     code.set(active.code)
+    restoreTabState(active.id)
+    scheduleCheck()
   }
 }
 
 const connectOpen = state(false)
 const connectKind = state('ssh')
+const remoteError = state('')
 const form = state({ host: '', user: '', port: '', identityFile: '', jump: '', directory: '', envFile: '.env', container: '', pod: '', namespace: '', context: '' })
 const found = state([])
 const finding = state(false)
 const confirming = state('')
 
-const isProduction = derived(() => /prod|live/i.test((connection() && connection().environment) || ''))
+const isProduction = derived(() => PRODUCTION_RE.test((connection() && connection().environment) || ''))
 const environmentLabel = derived(() => (connection() && connection().environment) || '')
 const whereLabel = derived(() => (connection() && connection().where) || '')
 const connected = derived(() => connection() !== null)
-const dotClass = derived(() => !connected() ? 'tb-dot-off' : isProduction() ? 'tb-dot-danger' : 'tb-dot-ok')
+const dotClass = derived(() => !connected() ? 'tb-dot-off' : !sessionAlive() ? 'tb-dot-warn' : isProduction() ? 'tb-dot-danger' : 'tb-dot-ok')
 const problems = derived(() => diagnostics().filter(item => item.severity !== 'info' && item.severity !== 'hint').length)
 const recentProjects = derived(() => recent().filter(item => item.kind === 'local' || (item.spec && item.kind !== 'sandbox')).slice(0, 6))
 
+function resetInspectorData() {
+  connectGen++
+  stopLogs()
+  logLines.set([])
+  pausedLogBuffer = []
+  logPausedCount.set(0)
+  stopAsk()
+  chat.set([])
+  chatNote.set('')
+  modelList.set(null)
+  panels.set([])
+  routesList.set([])
+  schemaTables.set([])
+  expandedTables.set([])
+  configData.set(null)
+  queueStatus.set(null)
+  cacheResult.set(null)
+  featuresList.set([])
+  sqlResult.set(null)
+  sqlExplain.set(null)
+  sqlError.set('')
+  confirming.set('')
+  sqlConfirming.set('')
+  diagnostics.set([])
+}
+
+function getEditorApi() {
+  return componentApi('tinkerbelle-editor') || (editorRef.value && editorRef.value.__stx_exposed) || null
+}
+
 function focusEditor() {
-  const editor = editorRef.value && editorRef.value.__stx_exposed
-  if (editor) editor.focus()
+  const editor = getEditorApi()
+  if (editor && typeof editor.focus === 'function') editor.focus()
 }
 
 function togglePane() {
@@ -1306,42 +1607,57 @@ async function forgetRecent(item, event) {
 
 async function disconnectCurrent() {
   switcherOpen.set(false)
-  stopLogs()
+  clearTimeout(autoRunTimer)
   const response = await apiFetch('/__tinkerbelle/disconnect', { method: 'POST', body: '{}' })
   if (response.ok) {
     connection.set(null)
+    sessionAlive.set(false)
+    lastConnectionKey = ''
     pendingTrust.set(null)
-    confirming.set('')
-    sqlConfirming.set('')
-    diagnostics.set([])
-    panels.set([])
-    routesList.set([])
-    schemaTables.set([])
-    configData.set(null)
-    queueStatus.set(null)
-    cacheResult.set(null)
-    featuresList.set([])
-    modelList.set(null)
+    resetInspectorData()
     notice.set('Disconnected.')
+  }
+}
+
+async function reconnectCurrent() {
+  const cur = connection()
+  if (!cur) return
+  if (cur.kind === 'sandbox') await connect({ kind: 'sandbox' })
+  else if (cur.kind === 'local' && cur.path) await connect({ kind: 'local', path: cur.path })
+  else {
+    const match = recent().find(item => item.key === cur.key && item.spec)
+    if (match && match.spec) await connect(match.spec)
+    else openRemote()
   }
 }
 
 function openRemote() {
   switcherOpen.set(false)
+  remoteError.set('')
   connectOpen.set(true)
 }
 const targetLabel = derived(() => connection() ? connection().label : 'Not connected')
 
+useHead(() => {
+  const cur = connection()
+  const env = environmentLabel()
+  const label = cur ? (env ? `${cur.label} (${env}) — TinkerBelle` : `${cur.label} — TinkerBelle`) : 'TinkerBelle'
+  return { title: label }
+})
+
 let firstState = true
 
 async function loadState() {
-  const response = await fetch('/__tinkerbelle/state')
-  if (!response.ok) return
+  const response = await fetch('/__tinkerbelle/state').catch(() => null)
+  if (!response || !response.ok) return
   const hdrToken = response.headers.get('x-tinkerbelle-csrf')
   const body = await response.json()
   if (hdrToken || body.csrfToken) csrfToken = hdrToken || body.csrfToken
   pendingTrust.set(body.pendingTrust || null)
-  if (body.pendingActivationKey) void openSettingsWindow('license')
+  if (body.pendingActivationKey && body.pendingActivationKey !== handledActivationKey) {
+    handledActivationKey = body.pendingActivationKey
+    void openSettingsWindow('license')
+  }
   const first = firstState
   firstState = false
   // With nothing open, the window connects to what Settings says it should: the sandbox unless told otherwise,
@@ -1351,7 +1667,16 @@ async function loadState() {
     if (ui().startup === 'last' && last) void connect(last.kind === 'local' ? { kind: 'local', path: last.path } : last.spec)
     else if (ui().startup !== 'nothing') void connect({ kind: 'sandbox' })
   }
+  const nextKey = (body.connection && body.connection.key) || ''
+  if (lastConnectionKey && nextKey && nextKey !== lastConnectionKey) {
+    resetInspectorData()
+    if (paneOpen() && ['info', 'snippets', 'history', 'logs'].includes(view()))
+      showView(view())
+    scheduleCheck()
+  }
+  lastConnectionKey = nextKey
   connection.set(body.connection)
+  sessionAlive.set(body.connection ? body.running !== false : false)
   recent.set(body.recent || [])
   if (body.note && !notice()) notice.set(body.note)
   if (body.connection && body.connection.path && !projectPath()) projectPath.set(body.connection.kind === 'local' ? body.connection.path : '')
@@ -1431,8 +1756,7 @@ async function openPalette() {
 
 function closePalette() {
   paletteOpen.set(false)
-  const editor = editorRef.value && editorRef.value.__stx_exposed
-  if (editor) editor.focus()
+  focusEditor()
 }
 
 async function choose(item) {
@@ -1523,7 +1847,7 @@ async function choose(item) {
     await openSettingsWindow('tools')
   }
   else if (item.id === 'suggest') {
-    await suggest()
+    await suggest(true)
   }
   else if (item.id === 'run') {
     runAll()
@@ -1540,13 +1864,14 @@ async function choose(item) {
     notice.set('Saved as a snippet.')
   }
   else if (item.id === 'clear-history') {
+    showView('history')
     await clearHistoryEntries()
   }
 }
 
 function scrollActivePaletteItem() {
   void nextTick().then(() => {
-    const list = globalThis.document?.getElementById('tinkerbelle-palette-list')
+    const list = paletteList.value
     const active = list?.children?.[paletteActive()]
     if (active && typeof active.scrollIntoView === 'function')
       active.scrollIntoView({ block: 'nearest' })
@@ -1561,14 +1886,21 @@ function paletteKey(event) {
   else if (event.key === 'Escape') { event.preventDefault(); closePalette() }
 }
 
+function isEditableTarget(target) {
+  if (!target || !(target instanceof Element)) return false
+  const tag = target.tagName
+  return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || Boolean(target.closest('[contenteditable="true"]'))
+}
+
 function appKey(event) {
   if (event.altKey && event.code === 'Backslash') {
     event.preventDefault()
-    void suggest()
+    void suggest(true)
     return
   }
   if (event.key === 'Escape') {
     if (snippetPrompt()) { event.preventDefault(); snippetPrompt.set(null); return }
+    if (snippetEditor()) { event.preventDefault(); snippetEditor.set(null); return }
     if (paletteOpen()) { event.preventDefault(); closePalette(); return }
     if (connectOpen()) { event.preventDefault(); connectOpen.set(false); return }
     if (switcherOpen()) { event.preventDefault(); closeSwitcher(); return }
@@ -1612,9 +1944,21 @@ function appKey(event) {
     event.preventDefault()
     sandboxMode.set(!sandboxMode())
   }
-  else if (event.shiftKey && event.key === 'Backspace') {
+  else if (event.shiftKey && event.key === 'Backspace' && !isEditableTarget(event.target)) {
     event.preventDefault()
     void resetSession()
+  }
+  else if ((key === '=' || key === '+') && !event.altKey) {
+    event.preventDefault()
+    void setUi('fontSize', Math.min(22, ui().fontSize + 1))
+  }
+  else if (key === '-' && !event.altKey) {
+    event.preventDefault()
+    void setUi('fontSize', Math.max(10, ui().fontSize - 1))
+  }
+  else if (key === '0' && !event.shiftKey && !event.altKey) {
+    event.preventDefault()
+    void setUi('fontSize', DEFAULT_PREFERENCES.fontSize)
   }
   else if (!event.shiftKey && key >= '1' && key <= '9') {
     const idx = Number(key) - 1
@@ -1627,39 +1971,31 @@ function appKey(event) {
 }
 
 async function connect(target) {
+  clearTimeout(autoRunTimer)
   connecting.set(true)
   notice.set('')
+  remoteError.set('')
   try {
     const response = await apiFetch('/__tinkerbelle/connect', {
       method: 'POST',
       body: JSON.stringify(target),
     })
-    const body = await response.json()
+    const body = await response.json().catch(() => ({}))
     if (!response.ok) {
       if (response.status === 402 && body.needsPro)
         void openSettingsWindow('license')
       throw new Error(body.error || 'Could not connect.')
     }
-    stopLogs()
+    resetInspectorData()
     connection.set(body.connection)
+    sessionAlive.set(true)
+    lastConnectionKey = (body.connection && body.connection.key) || ''
     if (Array.isArray(body.recent)) recent.set(body.recent)
     pendingTrust.set(body.trustRequired ? { path: body.untrustedPath, reasons: body.untrustedReasons || [] } : null)
-    confirming.set('')
-    sqlConfirming.set('')
-    diagnostics.set([])
-    if (/(?:^|[\W_])(prod|production|live)(?:$|[\W_])/i.test((body.connection && body.connection.environment) || ''))
+    if (PRODUCTION_RE.test((body.connection && body.connection.environment) || '')) {
       autoRun.set(false)
-    modelList.set(null)
-    panels.set([])
-    routesList.set([])
-    schemaTables.set([])
-    configData.set(null)
-    queueStatus.set(null)
-    cacheResult.set(null)
-    featuresList.set([])
-    sqlResult.set(null)
-    sqlExplain.set(null)
-    sqlError.set('')
+      readOnlyMode.set(true)
+    }
     if (body.connection && body.connection.kind === 'local')
       logSource.set('file')
     if (paneOpen() && ['info', 'snippets', 'history', 'logs'].includes(view()))
@@ -1667,9 +2003,13 @@ async function connect(target) {
     scheduleCheck()
     const warnings = body.session?.warnings || []
     notice.set(warnings.length ? warnings.join(' ') : '')
+    return true
   }
   catch (cause) {
-    notice.set(cause instanceof Error ? cause.message : 'Could not connect.')
+    const msg = cause instanceof Error ? cause.message : 'Could not connect.'
+    if (connectOpen()) remoteError.set(msg)
+    else notice.set(msg)
+    return false
   }
   finally {
     connecting.set(false)
@@ -1680,13 +2020,25 @@ function setField(name, value) {
   form.set({ ...form(), [name]: value })
 }
 
+function selectConnectKind(nextKind) {
+  connectKind.set(nextKind)
+  found.set([])
+  remoteError.set('')
+  // Clear container when switching from Docker to SSH so an unrelated local container name does not leak into SSH target.
+  if (nextKind === 'ssh')
+    setField('container', '')
+}
+
 function sshPart() {
   const f = form()
   if (!f.host.trim()) return undefined
+  const rawPort = f.port.trim()
+  const parsedPort = rawPort ? Number(rawPort) : undefined
+  const validPort = parsedPort !== undefined && Number.isInteger(parsedPort) && parsedPort >= 1 && parsedPort <= 65535 ? parsedPort : undefined
   return {
     host: f.host.trim(),
     ...(f.user.trim() ? { user: f.user.trim() } : {}),
-    ...(f.port.trim() ? { port: Number(f.port) } : {}),
+    ...(validPort !== undefined ? { port: validPort } : {}),
     ...(f.identityFile.trim() ? { identityFile: f.identityFile.trim() } : {}),
     ...(f.jump.trim() ? { jump: f.jump.trim() } : {}),
   }
@@ -1709,14 +2061,14 @@ function remoteTarget() {
 async function discover(what) {
   finding.set(true)
   found.set([])
-  notice.set('')
+  remoteError.set('')
   try {
     const f = form()
     const response = await apiFetch('/__tinkerbelle/discover', {
       method: 'POST',
       body: JSON.stringify({ what, ssh: connectKind() === 'ssh' ? sshPart() : undefined, context: f.context.trim() || undefined, namespace: f.namespace.trim() || undefined }),
     })
-    const body = await response.json()
+    const body = await response.json().catch(() => ({}))
     if (!response.ok) throw new Error(body.error || 'Nothing could be listed.')
     if (what === 'containers') found.set(body.containers.map(item => ({ field: 'container', value: item.name, hint: `${item.image} (${item.status})` })))
     else if (what === 'pods') found.set(body.pods.map(item => ({ field: 'pod', value: item.name, hint: item.phase })))
@@ -1724,7 +2076,7 @@ async function discover(what) {
     else if (what === 'namespaces') found.set(body.namespaces.map(item => ({ field: 'namespace', value: item, hint: '' })))
   }
   catch (cause) {
-    notice.set(cause instanceof Error ? cause.message : 'Nothing could be listed.')
+    remoteError.set(cause instanceof Error ? cause.message : 'Nothing could be listed.')
   }
   finally {
     finding.set(false)
@@ -1738,14 +2090,14 @@ async function pick(item) {
   const response = await apiFetch('/__tinkerbelle/discover', {
     method: 'POST',
     body: JSON.stringify({ what: 'workdir', container: item.value, ssh: connectKind() === 'ssh' ? sshPart() : undefined }),
-  })
-  const body = await response.json().catch(() => ({}))
+  }).catch(() => null)
+  const body = response ? await response.json().catch(() => ({})) : {}
   if (body.workdir) setField('directory', body.workdir)
 }
 
 async function connectRemote() {
-  await connect(remoteTarget())
-  if (connected() && connection().kind !== 'sandbox' && connection().kind !== 'local') connectOpen.set(false)
+  const ok = await connect(remoteTarget())
+  if (ok) connectOpen.set(false)
 }
 
 function connectProject() {
@@ -1756,14 +2108,15 @@ function connectProject() {
 }
 
 const UI_MAX_OUTPUT_CHARS = 512_000
+const UI_MAX_QUERIES = 500
 const pendingOutputChunks = new Map()
 let outputFlushRaf = 0
 
 function flushPendingOutput() {
   outputFlushRaf = 0
   for (const [tabId, chunk] of pendingOutputChunks.entries()) {
-    if (!chunk) continue
-    const tabState = getTabState(tabId)
+    if (!chunk || !tabStates.has(tabId)) continue
+    const tabState = tabStates.get(tabId)
     if (!tabState.outputTruncated) {
       const remaining = UI_MAX_OUTPUT_CHARS - tabState.output.length
       if (chunk.length > remaining) {
@@ -1781,6 +2134,7 @@ function flushPendingOutput() {
 }
 
 function enqueueTabOutput(tabId, text) {
+  if (!tabStates.has(tabId)) return
   const prev = pendingOutputChunks.get(tabId) || ''
   pendingOutputChunks.set(tabId, prev + text)
   if (!outputFlushRaf)
@@ -1793,16 +2147,20 @@ let queryFlushRaf = 0
 function flushPendingQueries() {
   queryFlushRaf = 0
   for (const [tabId, batch] of pendingQueryBatches) {
-    if (!batch.length) continue
-    const tabState = getTabState(tabId)
-    tabState.queries = [...tabState.queries, ...batch]
-    if (tabId === activeTab())
-      queries.set(tabState.queries)
+    if (!batch.length || !tabStates.has(tabId)) continue
+    const tabState = tabStates.get(tabId)
+    if (tabState.queries.length < UI_MAX_QUERIES) {
+      const room = UI_MAX_QUERIES - tabState.queries.length
+      tabState.queries = [...tabState.queries, ...batch.slice(0, room)]
+      if (tabId === activeTab())
+        queries.set(tabState.queries)
+    }
   }
   pendingQueryBatches.clear()
 }
 
 function enqueueTabQuery(tabId, frame) {
+  if (!tabStates.has(tabId)) return
   const list = pendingQueryBatches.get(tabId) || []
   list.push(frame)
   pendingQueryBatches.set(tabId, list)
@@ -1811,7 +2169,8 @@ function enqueueTabQuery(tabId, frame) {
 }
 
 function take(frame, runTabId) {
-  const tabState = getTabState(runTabId)
+  if (!tabStates.has(runTabId)) return
+  const tabState = tabStates.get(runTabId)
   const isCurrent = () => runTabId === activeTab()
   // Colour codes are for a terminal. Here they are noise.
   if (frame.type === 'stdout' || frame.type === 'stderr' || frame.type === 'stray') {
@@ -1840,8 +2199,9 @@ function take(frame, runTabId) {
     tabState.duration = `${frame.durationMs} ms`
     tabState.lastValue = frame.value
     tabState.lastRunMeta = { sandboxed: Boolean(frame.sandboxed), rolledBack: Boolean(frame.rolledBack), readOnly: Boolean(frame.readOnly) }
-    // Open on the view that suits the value: a page for markup, a table for a list of records.
-    tabState.resultView = frame.value.t === 'html' ? 'preview' : gridOf(frame.value) ? 'table' : SCALARS.includes(frame.value.t) ? 'text' : 'tree'
+    // Keep Diff view active across re-runs (especially Watch mode) when a baseline is pinned.
+    if (!(tabState.resultView === 'diff' && tabState.pinnedBaseline))
+      tabState.resultView = frame.value.t === 'html' ? 'preview' : gridOf(frame.value) ? 'table' : SCALARS.includes(frame.value.t) ? 'text' : 'tree'
     if (isCurrent()) {
       result.set(tabState.result)
       duration.set(tabState.duration)
@@ -1919,9 +2279,13 @@ async function resetSession() {
       notice.set(body.error || 'Could not reset the session.')
       return
     }
-    const fresh = emptyTabState()
-    fresh.pinnedBaseline = pinnedBaseline()
-    tabStates.set(activeTab(), fresh)
+    sessionAlive.set(true)
+    for (const tab of tabs()) {
+      const prev = getTabState(tab.id)
+      const fresh = emptyTabState()
+      fresh.pinnedBaseline = prev.pinnedBaseline
+      tabStates.set(tab.id, fresh)
+    }
     restoreTabState(activeTab())
     notice.set(body.restarted ? 'Session restarted.' : 'Session variables cleared.')
   }
@@ -1935,10 +2299,11 @@ async function resetSession() {
 
 async function run(source) {
   if (running() || !connected()) return
+  abortGhost()
   const runTabId = activeTab()
   const tabState = getTabState(runTabId)
   const keepPin = tabState.pinnedBaseline
-  const keepDiags = tabState.diagnostics
+  const keepView = tabState.resultView
   tabState.output = ''
   tabState.outputTruncated = false
   tabState.result = ''
@@ -1949,10 +2314,14 @@ async function run(source) {
   tabState.lastValue = null
   tabState.lastRunMeta = { sandboxed: sandboxMode(), rolledBack: false, readOnly: readOnlyMode() }
   tabState.pinnedBaseline = keepPin
-  tabState.diagnostics = keepDiags
+  tabState.resultView = keepView === 'diff' && keepPin ? 'diff' : 'text'
+  // Clear stale parse diagnostics before re-running.
+  tabState.diagnostics = []
   pendingOutputChunks.delete(runTabId)
+  pendingQueryBatches.delete(runTabId)
 
   running.set(true)
+  runningTabId.set(runTabId)
   view.set('result')
   if (ui().openPaneOnRun) paneOpen.set(true)
   stopLogs()
@@ -1993,6 +2362,7 @@ async function run(source) {
     pending += decoder.decode()
     if (pending.trim()) processLine(pending)
     flushPendingOutput()
+    flushPendingQueries()
   }
   catch (cause) {
     const msg = cause instanceof Error ? cause.message : 'The run failed.'
@@ -2001,29 +2371,37 @@ async function run(source) {
   }
   finally {
     flushPendingOutput()
+    flushPendingQueries()
     running.set(false)
+    runningTabId.set('')
   }
 }
 
-async function language(op, text, line, column) {
+async function language(op, text, line, column, signal) {
   const response = await apiFetch('/__tinkerbelle/language', {
     method: 'POST',
+    ...(signal ? { signal } : {}),
     body: JSON.stringify({ op, text, line, column }),
-  })
-  return response.ok ? response.json() : {}
+  }).catch(() => null)
+  return response && response.ok ? response.json().catch(() => ({})) : {}
 }
 
-// Completions come from the project's own TypeScript server, so a model's
+// Completions come from the project's Home language server, so a model's
 // columns and an action's parameters are what is offered.
 async function complete(detail) {
   if (!connected() || !detail) return
-  const body = await language('complete', code(), detail.line, detail.column)
-  // A ref on a component is its element; what the component exposes hangs off it.
-  const editor = editorRef.value && editorRef.value.__stx_exposed
+  if (completeAbort) completeAbort.abort()
+  completeAbort = new AbortController()
+  const serial = ++completeSerial
+  const gen = connectGen
+  const tabId = activeTab()
+  const body = await language('complete', code(), detail.line, detail.column, completeAbort.signal)
+  if (serial !== completeSerial || gen !== connectGen || tabId !== activeTab()) return
+  const editor = getEditorApi()
   if (!editor || !body.items) return
-  const query = (detail.query || '').toLowerCase()
-  const items = body.items
-    .filter(item => !query || item.label.toLowerCase().startsWith(query))
+  const query = (detail.query || '').trim()
+  const matched = query ? fuzzyFilter(query, body.items, item => item.label) : body.items
+  const items = matched
     .slice(0, 60)
     .map(item => ({ label: item.label, kind: item.kind, detail: item.detail, insert: item.insert }))
   if (items.length) editor.showCompletions(items, { from: detail.from })
@@ -2032,16 +2410,28 @@ async function complete(detail) {
 // What a word is: asked for when the pointer rests on it, or with Cmd/Ctrl+I at the caret.
 async function onHover(request) {
   if (!connected() || !request) return
-  const body = await language('hover', code(), request.line, request.column)
-  const editor = editorRef.value && editorRef.value.__stx_exposed
+  if (hoverAbort) hoverAbort.abort()
+  hoverAbort = new AbortController()
+  const serial = ++hoverSerial
+  const gen = connectGen
+  const tabId = activeTab()
+  const body = await language('hover', code(), request.line, request.column, hoverAbort.signal)
+  if (serial !== hoverSerial || gen !== connectGen || tabId !== activeTab()) return
+  const editor = getEditorApi()
   if (editor && editor.showHover && body.hover) editor.showHover(request.explicit ? body.hover : trimHover(body.hover), { line: request.line, column: request.column })
 }
 
 // The call being typed: its parameters, and which one the caret is on.
 async function onSignature(request) {
   if (!connected() || !request) return
-  const body = await language('signature', code(), request.line, request.column)
-  const editor = editorRef.value && editorRef.value.__stx_exposed
+  if (signatureAbort) signatureAbort.abort()
+  signatureAbort = new AbortController()
+  const serial = ++signatureSerial
+  const gen = connectGen
+  const tabId = activeTab()
+  const body = await language('signature', code(), request.line, request.column, signatureAbort.signal)
+  if (serial !== signatureSerial || gen !== connectGen || tabId !== activeTab()) return
+  const editor = getEditorApi()
   if (editor && editor.showSignature) editor.showSignature(body.signature || null)
 }
 
@@ -2049,15 +2439,27 @@ function scheduleCheck() {
   clearTimeout(checkTimer)
   if (!connected()) return
   const checkTabId = activeTab()
+  const gen = connectGen
   checkTimer = setTimeout(async () => {
     const serial = ++checkSerial
     const body = await language('diagnostics', code(), 0, 0)
-    if (serial === checkSerial) {
+    if (serial === checkSerial && gen === connectGen && tabStates.has(checkTabId)) {
       const items = body.diagnostics || []
-      getTabState(checkTabId).diagnostics = items
+      tabStates.get(checkTabId).diagnostics = items
       if (checkTabId === activeTab()) diagnostics.set(items)
     }
   }, 350)
+}
+
+function jumpToFirstProblem() {
+  const first = diagnostics().find(item => item.severity !== 'info' && item.severity !== 'hint')
+  if (!first) return
+  const editor = getEditorApi()
+  if (editor && typeof editor.focus === 'function') editor.focus()
+  if (editor && typeof editor.setCursor === 'function')
+    editor.setCursor({ line: first.from.line, column: first.from.column })
+  else
+    notice.set(`Ln ${first.from.line + 1}: ${first.message}`)
 }
 
 // On production a run is asked for twice: once to say what it will touch, once to do it.
@@ -2086,15 +2488,38 @@ useEventListener('beforeunload', flushSave)
 // Coming back to the window picks up what changed while it was away: a project opened by `tinkerbelle <path>`, for one.
 useEventListener('focus', () => { void loadState(); void loadUpdate(); void loadPreferences() })
 // Settings is its own window: what it changes is applied here as it changes.
-onPreferences((changed) => {
+const stopPrefsChannel = onPreferences((changed) => {
   if (!changed || typeof changed !== 'object') return
   // Not a preference: the AI settings, the MCP switch or the license changed in Settings.
   if (changed.changed) { void loadAi(); void loadMcp(); void loadLicense(); void loadUpdate() }
   else ui.set({ ...ui(), ...changed })
 })
-onSettingsRequested(() => { void openSettingsWindow() })
+const stopSettingsListener = onSettingsRequested(() => { void openSettingsWindow() })
 // The bar stands in for the title bar: pressing an empty part of it moves the window.
-dragWindowFrom('[data-window-drag]')
+let stopWindowDrag = null
+onMount(() => {
+  stopWindowDrag = dragWindowFrom('[data-window-drag]')
+})
+onDestroy(() => {
+  flushSave()
+  clearTimeout(autoRunTimer)
+  clearTimeout(checkTimer)
+  clearTimeout(ghostTimer)
+  clearTimeout(saveTimer)
+  clearTimeout(historyTimer)
+  clearTimeout(clearHistoryTimer)
+  if (outputFlushRaf) cancelAnimationFrame(outputFlushRaf)
+  if (queryFlushRaf) cancelAnimationFrame(queryFlushRaf)
+  stopLogs()
+  abortGhost()
+  stopAsk()
+  completeAbort?.abort()
+  hoverAbort?.abort()
+  signatureAbort?.abort()
+  stopPrefsChannel()
+  stopSettingsListener()
+  stopWindowDrag?.()
+})
 
 // Preferences first: what the window connects to at launch is one of them.
 void loadPreferences().then(loadState)
@@ -2124,10 +2549,10 @@ void loadUpdate()
         color-scheme: light;
         --tb-bg: #fbfbfa; --tb-raised: #f3f3f1; --tb-surface: #ffffff; --tb-fill: rgb(0 0 0 / 0.055);
         --tb-line: rgb(0 0 0 / 0.1); --tb-line-strong: rgb(0 0 0 / 0.24); --tb-hover: rgb(0 0 0 / 0.05);
-        --tb-fg: #1f2328; --tb-fg-2: #59606b; --tb-muted: #8a909b;
+        --tb-fg: #1f2328; --tb-fg-2: #4b525c; --tb-muted: #5c6370;
         --tb-primary: #1f2328; --tb-primary-fg: #ffffff;
         --tb-danger: #c2283c; --tb-danger-bg: rgb(194 40 60 / 0.07); --tb-danger-line: rgb(194 40 60 / 0.28); --tb-danger-solid: #c2283c;
-        --tb-warn: #8f5f00; --tb-ok: #1f9d57; --tb-info: #0b6bcb; --tb-off: #c4c7cc;
+        --tb-warn: #8f5f00; --tb-ok: #1a7f46; --tb-ok-bg: rgb(26 127 70 / 0.1); --tb-info: #0b6bcb; --tb-off: #9ea3ab;
         --tb-scrim: rgb(20 22 26 / 0.28); --tb-shadow: 0 16px 48px -16px rgb(0 0 0 / 0.28), 0 2px 6px -2px rgb(0 0 0 / 0.1);
         --tb-selection: rgb(185 125 13 / 0.22);
         --stx-accent: #9a6700;
@@ -2136,10 +2561,10 @@ void loadUpdate()
         color-scheme: dark;
         --tb-bg: #23262c; --tb-raised: #1e2126; --tb-surface: #2c3038; --tb-fill: rgb(255 255 255 / 0.075);
         --tb-line: rgb(255 255 255 / 0.09); --tb-line-strong: rgb(255 255 255 / 0.26); --tb-hover: rgb(255 255 255 / 0.065);
-        --tb-fg: #dcdfe4; --tb-fg-2: #a4aab5; --tb-muted: #7b828e;
+        --tb-fg: #dcdfe4; --tb-fg-2: #aeb4bf; --tb-muted: #9aa2b1;
         --tb-primary: #e4e6ea; --tb-primary-fg: #1b1d21;
         --tb-danger: #f08592; --tb-danger-bg: rgb(240 133 146 / 0.12); --tb-danger-line: rgb(240 133 146 / 0.32); --tb-danger-solid: #cf3d52;
-        --tb-warn: #e3b341; --tb-ok: #3fb97a; --tb-info: #6cb6ff; --tb-off: #555b66;
+        --tb-warn: #e3b341; --tb-ok: #3fb97a; --tb-ok-bg: rgb(63 185 122 / 0.14); --tb-info: #6cb6ff; --tb-off: #68707d;
         --tb-scrim: rgb(0 0 0 / 0.5); --tb-shadow: 0 18px 52px -14px rgb(0 0 0 / 0.7), 0 0 0 1px rgb(255 255 255 / 0.06);
         --tb-selection: rgb(224 165 38 / 0.26);
         --stx-accent: #e0a526;
@@ -2183,6 +2608,8 @@ void loadUpdate()
       .tb-primary:hover:not(:disabled) { background-color: color-mix(in srgb, var(--tb-primary) 88%, var(--tb-bg)); }
       .tb-danger-fg { color: var(--tb-danger); }
       .tb-warn-fg { color: var(--tb-warn); }
+      .tb-ok-fg { color: var(--tb-ok); }
+      .tb-ok-bg { background-color: var(--tb-ok-bg); }
       .tb-danger-bg { background-color: var(--tb-danger-bg); }
       .tb-danger-line { border-color: var(--tb-danger-line); }
       .tb-danger-solid { background-color: var(--tb-danger-solid); color: #ffffff; }
@@ -2213,8 +2640,8 @@ void loadUpdate()
       .tb-run:hover { background: var(--tb-hover); }
       .tb-run:disabled { opacity: 0.4; }
 
-      .tb-status { height: 26px; padding: 0 6px; border-top: 1px solid var(--tb-line); color: var(--tb-muted); font-size: 11px; }
-      .tb-icon { display: inline-flex; align-items: center; justify-content: center; width: 22px; height: 20px; border-radius: 4px; color: var(--tb-muted); }
+      .tb-status { height: 28px; padding: 0 6px; border-top: 1px solid var(--tb-line); color: var(--tb-muted); font-size: 11px; }
+      .tb-icon { display: inline-flex; align-items: center; justify-content: center; width: 24px; height: 24px; border-radius: 4px; color: var(--tb-muted); }
       .tb-icon:hover, .tb-status-action:hover { background: var(--tb-hover); color: var(--tb-fg); }
       .tb-icon-on { color: var(--tb-fg); background: var(--tb-hover); }
       .tb-status-action { padding: 0 6px; height: 20px; border-radius: 4px; color: var(--tb-fg); }
@@ -2285,17 +2712,26 @@ void loadUpdate()
           @endif
         </div>
 
-        <div class="flex overflow-x-auto flex-1 gap-0.5 items-center px-1 min-w-0" role="tablist" aria-label="Buffers" data-tinkerbelle-tabs>
-          @foreach(tabs() as tab)
-            <span :class="tab.id === activeTab() ? 'flex items-center shrink-0 pl-2.5 pr-1 h-7 text-[12px] tb-fg tb-fill rounded-md' : 'flex items-center shrink-0 pl-2.5 pr-1 h-7 text-[12px] tb-fg-2 tb-hover-fg rounded-md'">
-              <button type="button" role="tab" :aria-selected="tab.id === activeTab() ? 'true' : 'false'" class="max-w-[14rem] font-mono truncate" @click="selectTab(tab.id)">{{ tab.id === activeTab() ? tabTitle({ code: code() }) : tabTitle(tab) }}</button>
-              @if(tabs().length > 1)
-                <button type="button" class="flex items-center justify-center ml-1 h-5 w-5 rounded tb-fg-3 tb-hover-fg" :aria-label="'Close ' + (tab.id === activeTab() ? tabTitle({ code: code() }) : tabTitle(tab))" @click="closeTab(tab.id)"><span class="inline-block h-3 w-3 i-hugeicons-cancel-01" aria-hidden="true"></span></button>
-              @endif
-            </span>
-          @endforeach
+        <div class="flex overflow-x-auto flex-1 gap-0.5 items-center px-1 min-w-0">
+          <div class="flex gap-0.5 items-center min-w-0" role="tablist" aria-label="Buffers" data-tinkerbelle-tabs>
+            @foreach(tabs() as tab)
+              <span :class="tab.id === activeTab() ? 'flex items-center shrink-0 pl-2.5 pr-1 h-7 text-[12px] tb-fg tb-fill rounded-md' : 'flex items-center shrink-0 pl-2.5 pr-1 h-7 text-[12px] tb-fg-2 tb-hover-fg rounded-md'">
+                @if(running() && tab.id === runningTabId())
+                  <span class="shrink-0 mr-1.5 h-1.5 w-1.5 rounded-full tb-dot-info" aria-label="Running"></span>
+                @endif
+                <button type="button" role="tab" :aria-selected="tab.id === activeTab() ? 'true' : 'false'" class="max-w-[14rem] font-mono truncate" @click="selectTab(tab.id)">{{ tab.id === activeTab() ? tabTitle({ code: code() }) : tabTitle(tab) }}</button>
+                @if(tabs().length > 1)
+                  <button type="button" class="flex items-center justify-center ml-1 h-5 w-5 rounded tb-fg-3 tb-hover-fg" :aria-label="'Close ' + (tab.id === activeTab() ? tabTitle({ code: code() }) : tabTitle(tab))" @click="closeTab(tab.id)"><span class="inline-block h-3 w-3 i-hugeicons-cancel-01" aria-hidden="true"></span></button>
+                @endif
+              </span>
+            @endforeach
+          </div>
           <button type="button" class="flex items-center justify-center shrink-0 h-7 w-7 rounded-md tb-fg-2 tb-hover tb-hover-fg" aria-label="New buffer" :title="'New buffer (' + MOD + '+T)'" @click="newTab()" data-tinkerbelle-new-tab><span class="inline-block h-3.5 w-3.5 i-hugeicons-add-01" aria-hidden="true"></span></button>
         </div>
+
+        @if(connected() && !sessionAlive())
+          <button type="button" class="shrink-0 px-2 h-6 font-medium text-[11px] rounded-md tb-danger-bg tb-danger-fg" :disabled="connecting()" @click="reconnectCurrent()" data-tinkerbelle-reconnect>Session stopped · Reconnect</button>
+        @endif
 
         <button type="button" :class="sandboxMode() ? 'px-2 h-6 text-[11px] font-medium rounded-md tb-fill tb-warn-fg shrink-0' : 'px-2 h-6 text-[11px] rounded-md tb-fg-3 tb-hover tb-hover-fg shrink-0'" :aria-pressed="sandboxMode() ? 'true' : 'false'" title="Dry Run: wrap DB execution in an always-rollback transaction" @click="sandboxMode.set(!sandboxMode())" data-tinkerbelle-sandbox-toggle>Dry Run</button>
         <button type="button" :class="readOnlyMode() ? 'px-2 h-6 text-[11px] font-medium rounded-md tb-fill tb-fg shrink-0' : 'px-2 h-6 text-[11px] rounded-md tb-fg-3 tb-hover tb-hover-fg shrink-0'" :aria-pressed="readOnlyMode() ? 'true' : 'false'" title="Read-Only: reject write SQL and enforce DB query_only" @click="readOnlyMode.set(!readOnlyMode())" data-tinkerbelle-readonly-toggle>Read-Only</button>
@@ -2318,7 +2754,7 @@ void loadUpdate()
 
       @if(confirming())
         <div class="flex gap-3 items-center px-3 py-2 text-xs border-b tb-danger-bg tb-danger-fg tb-danger-line" role="alert" data-tinkerbelle-confirm>
-          <span class="flex-1">This will run on <strong>{{ environmentLabel() }}</strong> at {{ whereLabel() || targetLabel() }}.{{ sandboxMode() ? ' Dry Run is on (DB transaction will roll back).' : readOnlyMode() ? ' Read-Only mode is on.' : ' Anything it writes is written for real.' }}</span>
+          <span class="flex-1">This will run on <strong>{{ environmentLabel() }}</strong> at {{ whereLabel() || targetLabel() }}.{{ sandboxMode() ? ' Dry Run rolls back DB transactions only — HTTP, mail, queue, and filesystem side effects still run.' : readOnlyMode() ? ' Read-Only mode guards SQL writes only.' : ' Anything it writes is written for real.' }}</span>
           <button type="button" class="px-2.5 h-6 text-xs border rounded tb-danger-line tb-surface" @click="confirming.set('')">Cancel</button>
           <button type="button" class="px-2.5 h-6 font-medium text-xs rounded tb-danger-solid" @click="guarded(confirming())" data-tinkerbelle-confirm-run>Run on {{ environmentLabel() }}</button>
         </div>
@@ -2327,6 +2763,7 @@ void loadUpdate()
       <main class="flex flex-1 min-h-0">
         <section class="flex-1 min-h-0 min-w-0" aria-label="Code" :style="editorStyle()" data-tinkerbelle-editor>
           <CodeEditor
+            id="tinkerbelle-editor"
             language="typescript"
             height="100%"
             :theme="editorTheme()"
@@ -2344,7 +2781,7 @@ void loadUpdate()
             :lineNumbers="ui().lineNumbers"
             :ghostText="ghost()"
             @selection="onSelection($event)"
-            @input="scheduleCheck(); scheduleSuggest(); scheduleSave(); scheduleAutoRun()"
+            @input="confirming.set(''); scheduleCheck(); scheduleSuggest(); scheduleSave(); scheduleAutoRun()"
             @complete="complete($event)"
             @hover="onHover($event)"
             @signature="onSignature($event)"
@@ -2375,19 +2812,34 @@ void loadUpdate()
                 <option value="error">Errors</option>
               </select>
               <input type="text" :value="logQuery()" @input="logQuery.set($event.target.value)" placeholder="Filter" aria-label="Filter log lines" class="px-2 h-6 w-24 text-[11px] rounded focus:outline-none tb-fill">
-              <button type="button" class="px-1.5 h-6 text-[10px] rounded tb-fg-2 tb-fill tb-hover-fg" @click="logPaused.set(!logPaused())">{{ logPaused() ? 'Resume' : 'Pause' }}</button>
-              <button type="button" class="px-1.5 h-6 text-[10px] rounded tb-fg-2 tb-fill tb-hover-fg" @click="logLines.set([])">Clear</button>
+              <button type="button" class="px-1.5 h-6 text-[10px] rounded tb-fg-2 tb-fill tb-hover-fg" @click="toggleLogPause()">{{ logPaused() ? (logPausedCount() ? 'Resume (' + logPausedCount() + ')' : 'Resume') : 'Pause' }}</button>
+              @if(!logFollowing() && connected())
+                <button type="button" class="px-1.5 h-6 text-[10px] rounded tb-fg-2 tb-fill tb-hover-fg" @click="followLogs(false)">Reconnect</button>
+              @endif
+              <button type="button" class="px-1.5 h-6 text-[10px] rounded tb-fg-2 tb-fill tb-hover-fg" @click="logLines.set([]); pausedLogBuffer = []; logPausedCount.set(0)">Clear</button>
               <span :class="logFollowing() && !logPaused() ? 'tb-dot-ok' : 'tb-dot-off '" class="h-1.5 w-1.5 rounded-full" :title="logPaused() ? 'Paused' : logFollowing() ? 'Following' : 'Stopped'" data-tinkerbelle-log-state></span>
             @endif
           </div>
 
           @if(view() === 'logs')
-            <div class="overflow-y-auto flex-1 p-2 min-h-0 font-mono leading-5 text-[11px]" data-tinkerbelle-logs>
+            <div ref="logsBox" class="overflow-y-auto flex-1 p-2 min-h-0 font-mono leading-5 text-[11px]" data-tinkerbelle-logs>
               @if(logNote())
                 <p class="px-1 tb-danger-fg" role="alert">{{ logNote() }}</p>
               @endif
               @foreach(shownLogs() as line)
-                <div :class="logClass(line.level)" class="flex gap-2 px-1"><span class="shrink-0 tb-fg-3">{{ line.time ? line.time.slice(11, 19) : '' }}</span><span class="shrink-0 w-12 uppercase">{{ line.level }}</span><span class="min-w-0 break-words whitespace-pre-wrap">{{ line.message }}</span></div>
+                <div :class="logClass(line.level)" class="px-1 py-0.5">
+                  <div class="flex gap-2">
+                    <span class="shrink-0 tb-fg-3">{{ line.time ? line.time.slice(11, 19) : '' }}</span>
+                    <span class="shrink-0 w-12 uppercase">{{ line.level }}</span>
+                    @if(line.channel)
+                      <span class="shrink-0 px-1 rounded tb-fg-2 tb-fill">{{ line.channel }}</span>
+                    @endif
+                    <span class="min-w-0 break-words whitespace-pre-wrap">{{ line.message }}</span>
+                  </div>
+                  @if(line.context && Object.keys(line.context).length)
+                    <pre class="mt-0.5 pl-16 break-all text-[10px] whitespace-pre-wrap tb-fg-3">{{ JSON.stringify(line.context) }}</pre>
+                  @endif
+                </div>
               @endforeach
               @if(!logNote() && shownLogs().length === 0)
                 <p class="px-1 tb-fg-2">{{ connected() ? 'No lines yet.' : 'Open a project to follow its log.' }}</p>
@@ -2409,6 +2861,17 @@ void loadUpdate()
                   class="p-2 w-full font-mono text-xs border rounded-md focus:outline-none resize-y tb-fg tb-focus tb-line tb-surface"
                   data-tinkerbelle-sql-input
                 ></textarea>
+                <input
+                  type="text"
+                  :value="sqlParams()"
+                  @input="sqlParams.set($event.target.value)"
+                  @keydown="sqlKeydown($event)"
+                  placeholder="Params JSON array (optional), e.g. [42, &quot;active&quot;]"
+                  aria-label="SQL parameters JSON array"
+                  spellcheck="false"
+                  class="px-2 h-7 w-full font-mono text-[11px] border rounded-md focus:outline-none tb-fg tb-focus tb-line tb-surface"
+                  data-tinkerbelle-sql-params
+                >
                 @if(sqlConfirming())
                   <div class="flex gap-2 items-center px-2.5 py-1.5 text-xs border rounded tb-danger-bg tb-danger-fg tb-danger-line" role="alert">
                     <span class="flex-1">Run SQL on <strong>{{ environmentLabel() }}</strong>?{{ sandboxMode() ? ' (Dry Run: rolled back)' : readOnlyMode() ? ' (Read-Only)' : '' }}</span>
@@ -2420,7 +2883,7 @@ void loadUpdate()
                   <button type="button" class="px-2.5 h-7 font-medium text-xs rounded-md disabled:opacity-40 tb-primary" :disabled="sqlRunning() || !connected() || !sqlQuery().trim()" @click="runSqlGuarded()" data-tinkerbelle-sql-run>{{ sqlRunning() ? 'Running' : (sandboxMode() ? 'Dry Run SQL' : 'Run SQL') }}</button>
                   <button type="button" class="px-2.5 h-7 text-xs border rounded-md disabled:opacity-40 tb-hover tb-line" :disabled="sqlExplaining() || !connected() || !sqlQuery().trim()" @click="explainSql()" data-tinkerbelle-sql-explain>{{ sqlExplaining() ? 'Explaining' : 'Explain' }}</button>
                   <span class="text-[11px] tb-fg-3">{{ RUN_KEYS }}</span>
-                  @if(sqlResult())
+                  @if(sqlResult() && !sqlExplain())
                     <span class="ml-auto font-mono text-[11px] tb-fg-3">
                       {{ sqlResult().rows.length }} {{ sqlResult().rows.length === 1 ? 'row' : 'rows' }} · {{ sqlResult().durationMs }} ms{{ sqlResult().rolledBack ? ' · rolled back' : '' }}{{ sqlResult().readOnly ? ' · read-only' : '' }}
                     </span>
@@ -2514,7 +2977,7 @@ void loadUpdate()
             <div class="flex flex-1 flex-col min-h-0" data-tinkerbelle-history>
               <div class="flex gap-2 items-center p-2.5 border-b tb-line">
                 <input type="text" :value="historySearch()" @input="scheduleHistorySearch($event.target.value)" placeholder="Search run history" aria-label="Search run history" class="flex-1 px-2.5 h-7 text-xs border rounded-md focus:outline-none tb-focus tb-line tb-surface">
-                <button type="button" class="px-2 h-7 text-[11px] border rounded-md tb-hover tb-line" @click="historyScope.set(historyScope() === 'all' ? 'connection' : 'all'); loadHistory()">{{ historyScope() === 'all' ? 'All' : 'Current' }}</button>
+                <button type="button" class="px-2 h-7 text-[11px] border rounded-md tb-hover tb-line" @click="toggleHistoryScope()">{{ historyScope() === 'all' ? 'All' : 'Current' }}</button>
                 <button type="button" class="px-2 h-7 text-[11px] border rounded-md tb-danger-fg tb-hover tb-line" @click="clearHistoryEntries()">{{ clearHistoryArmed() ? 'Confirm clear?' : 'Clear' }}</button>
               </div>
               <div class="overflow-y-auto flex-1 p-2.5 space-y-2 min-h-0">
@@ -2527,6 +2990,9 @@ void loadUpdate()
                     <article class="p-2.5 space-y-1.5 border rounded-lg tb-line tb-surface">
                       <div class="flex gap-2 items-center text-[11px]">
                         <span :class="entry.ok ? 'h-1.5 w-1.5 rounded-full tb-dot-ok' : 'h-1.5 w-1.5 rounded-full tb-dot-danger'" aria-hidden="true"></span>
+                        @if(historyScope() === 'all' && entry.connection)
+                          <span class="px-1 py-0.5 max-w-[10rem] font-mono text-[10px] truncate rounded tb-fg-2 tb-fill" :title="entry.connection">{{ entry.connection }}</span>
+                        @endif
                         <span class="font-mono tb-fg-3">{{ entry.durationMs !== null && entry.durationMs !== undefined ? entry.durationMs + ' ms' : '' }}</span>
                         <span class="tb-fg-3">{{ entry.createdAt ? entry.createdAt.slice(0, 19).replace('T', ' ') : '' }}</span>
                         <div class="flex gap-1 shrink-0 ml-auto">
@@ -2572,6 +3038,9 @@ void loadUpdate()
                 @elseif(infoTab() === 'overview')
                   @if(panelsNote())
                     <p class="text-xs tb-danger-fg" role="alert">{{ panelsNote() }}</p>
+                  @endif
+                  @if(panelsLoading() && panels().length === 0)
+                    <p class="text-xs tb-fg-2">Inspecting connection...</p>
                   @endif
                   @foreach(panels() as panel)
                     <article class="border rounded-lg tb-line tb-surface">
@@ -2629,13 +3098,13 @@ void loadUpdate()
                       @foreach(filteredTables() as table)
                         <article class="border rounded-lg tb-line tb-surface">
                           <div class="flex gap-2 items-center px-3 py-1.5">
-                            <button type="button" class="flex flex-1 gap-2 items-baseline min-w-0 font-medium font-mono text-left text-xs tb-fg" @click="expandedTable.set(expandedTable() === table.name ? '' : table.name)">
+                            <button type="button" :aria-expanded="isTableExpanded(table.name) ? 'true' : 'false'" class="flex flex-1 gap-2 items-baseline min-w-0 font-medium font-mono text-left text-xs tb-fg" @click="toggleTableExpanded(table.name)">
                               <span class="truncate">{{ table.name }}</span>
                               <span class="shrink-0 font-normal text-[10px] tb-fg-3">{{ table.columns.length }} cols{{ table.rowCount !== undefined ? ' · ' + table.rowCount + ' rows' : '' }}</span>
                             </button>
                             <button type="button" class="shrink-0 px-1.5 h-5 text-[10px] rounded tb-fg-2 tb-fill tb-hover-fg" @click="queryTable(table.name)">Query</button>
                           </div>
-                          @if(expandedTable() === table.name)
+                          @if(isTableExpanded(table.name))
                             <ul class="px-3 py-1.5 border-t divide-y tb-divide tb-line">
                               @foreach(table.columns as col)
                                 <li class="flex gap-2 items-baseline py-1 font-mono text-[11px]">
@@ -2643,7 +3112,7 @@ void loadUpdate()
                                   @if(col.primaryKey)
                                     <span class="px-1 text-[9px] rounded tb-fill tb-warn-fg">PK</span>
                                   @endif
-                                  <span class="ml-auto tb-fg-3">{{ col.type }}{{ col.nullable ? '?' : '' }}</span>
+                                  <span class="ml-auto tb-fg-3">{{ col.type }}{{ col.nullable ? '?' : '' }}{{ col.defaultValue !== undefined && col.defaultValue !== null ? ' = ' + col.defaultValue : '' }}</span>
                                 </li>
                               @endforeach
                             </ul>
@@ -2680,14 +3149,29 @@ void loadUpdate()
                         <div class="p-2 border rounded-lg tb-line tb-surface"><div class="text-[10px] uppercase tb-fg-3">Failed</div><div :class="queueStatus().failed > 0 ? 'font-mono text-base font-medium tb-danger-fg' : 'font-mono text-base font-medium'">{{ queueStatus().failed }}</div></div>
                         <div class="p-2 border rounded-lg tb-line tb-surface"><div class="text-[10px] uppercase tb-fg-3">DLQ</div><div class="font-medium font-mono text-base">{{ queueStatus().deadLetter ?? 0 }}</div></div>
                       </div>
-                      <p class="text-[11px] tb-fg-3">Driver: <span class="font-mono tb-fg">{{ queueStatus().driver }}</span></p>
+                      <p class="text-[11px] tb-fg-3">
+                        Driver: <span class="font-mono tb-fg">{{ queueStatus().driver }}</span>
+                        @if(queueStatus().processing !== undefined)
+                          · Processing: <span class="font-mono tb-fg">{{ queueStatus().processing }}</span>
+                        @endif
+                        @if(queueStatus().delayed !== undefined)
+                          · Delayed: <span class="font-mono tb-fg">{{ queueStatus().delayed }}</span>
+                        @endif
+                      </p>
+                      @if(queueStatus().queues && queueStatus().queues.length)
+                        <div class="flex flex-wrap gap-1.5">
+                          @foreach(queueStatus().queues as q)
+                            <span class="px-2 py-0.5 font-mono text-[10px] border rounded tb-line tb-surface">{{ q.name }}: {{ q.pending }}</span>
+                          @endforeach
+                        </div>
+                      @endif
                       @if(queueStatus().recentFailed && queueStatus().recentFailed.length)
                         <article class="border rounded-lg tb-line tb-surface">
                           <h3 class="px-3 py-1.5 font-medium text-[11px] border-b tb-line">Recent Failed Jobs</h3>
                           <ul class="divide-y tb-divide">
                             @foreach(queueStatus().recentFailed as job)
                               <li class="p-2.5 space-y-1 font-mono text-[11px]">
-                                <div class="flex gap-2 items-center"><span class="font-medium">#{{ job.id }}</span><span class="tb-fg-3">{{ job.queue || 'default' }}</span><span class="ml-auto tb-fg-3">{{ job.failedAt || '' }}</span></div>
+                                <div class="flex gap-2 items-center"><span class="font-medium">{{ job.name || ('#' + job.id) }}</span><span class="tb-fg-3">{{ job.queue || 'default' }}</span><span class="ml-auto tb-fg-3">{{ job.failedAt || '' }}</span></div>
                                 @if(job.error)
                                   <p class="break-words tb-danger-fg">{{ job.error }}</p>
                                 @endif
@@ -2712,6 +3196,7 @@ void loadUpdate()
                   @if(cacheLoading())
                     <p class="text-xs tb-fg-2">Inspecting cache...</p>
                   @elseif(cacheResult() && cacheResult().entries && cacheResult().entries.length)
+                    <p class="text-[11px] tb-fg-3">Driver: <span class="font-mono tb-fg">{{ cacheResult().driver || 'unknown' }}</span> · {{ cacheResult().entries.length }} {{ cacheResult().entries.length === 1 ? 'entry' : 'entries' }}{{ cacheResult().truncated ? ' (truncated)' : '' }}</p>
                     <ul class="border divide-y rounded-lg tb-divide tb-line tb-surface" data-tinkerbelle-cache>
                       @foreach(cacheResult().entries as entry)
                         <li class="p-2.5 space-y-1 font-mono text-[11px]">
@@ -2728,6 +3213,8 @@ void loadUpdate()
                         </li>
                       @endforeach
                     </ul>
+                  @elseif(isProduction() && !cacheResult())
+                    <p class="text-xs tb-fg-2">Auto-scan is paused on production. Enter a key or prefix and click Inspect.</p>
                   @else
                     <p class="text-xs tb-fg-2">No cache entries matched.</p>
                   @endif
@@ -2743,11 +3230,19 @@ void loadUpdate()
                   @else
                     <ul class="border divide-y rounded-lg tb-divide tb-line tb-surface" data-tinkerbelle-features>
                       @foreach(filteredFeatures() as flag)
-                        <li class="flex gap-2 items-center px-3 py-1.5 font-mono text-xs">
-                          <span :class="flag.enabled ? 'h-2 w-2 rounded-full tb-dot-ok' : 'h-2 w-2 rounded-full tb-dot-off'" aria-hidden="true"></span>
-                          <span class="min-w-0 truncate tb-fg">{{ flag.name }}</span>
-                          <span class="ml-auto px-1.5 py-0.5 text-[10px] rounded tb-fg-3 tb-fill">{{ flag.source }}</span>
-                          <span :class="flag.enabled ? 'text-[10px] font-medium tb-fg' : 'text-[10px] tb-fg-3'">{{ flag.enabled ? 'ON' : 'OFF' }}</span>
+                        <li class="px-3 py-1.5 font-mono text-xs">
+                          <div class="flex gap-2 items-center">
+                            <span :class="flag.enabled ? 'h-2 w-2 rounded-full tb-dot-ok' : 'h-2 w-2 rounded-full tb-dot-off'" aria-hidden="true"></span>
+                            <span class="min-w-0 truncate tb-fg">{{ flag.name }}</span>
+                            @if(flag.value !== undefined && typeof flag.value !== 'boolean')
+                              <span class="text-[10px] tb-fg-3">= {{ typeof flag.value === 'string' ? flag.value : JSON.stringify(flag.value) }}</span>
+                            @endif
+                            <span class="ml-auto px-1.5 py-0.5 text-[10px] rounded tb-fg-3 tb-fill">{{ flag.source }}</span>
+                            <span :class="flag.enabled ? 'text-[10px] font-medium tb-fg' : 'text-[10px] tb-fg-3'">{{ flag.enabled ? 'ON' : 'OFF' }}</span>
+                          </div>
+                          @if(flag.description)
+                            <p class="mt-0.5 pl-4 font-sans text-[11px] tb-fg-3">{{ flag.description }}</p>
+                          @endif
                         </li>
                       @endforeach
                     </ul>
@@ -2759,10 +3254,16 @@ void loadUpdate()
 
           @if(view() === 'assistant')
             <div class="flex flex-1 flex-col min-h-0" data-tinkerbelle-assistant>
+              @if(chat().length)
+                <div class="flex gap-2 items-center px-3 py-1.5 border-b tb-line">
+                  <span class="text-[11px] tb-fg-3">{{ chat().length }} {{ chat().length === 1 ? 'message' : 'messages' }}</span>
+                  <button type="button" class="ml-auto px-2 h-5 text-[10px] rounded tb-fg-2 tb-fill tb-hover-fg" @click="clearChat()">Clear</button>
+                </div>
+              @endif
               <div class="overflow-y-auto flex-1 p-3 space-y-3 min-h-0">
-                @if(!ai().enabled || !ai().hasKey)
+                @if(!ai().enabled || (!ai().hasKey && ai().provider !== 'ollama'))
                   <div class="p-3 text-sm border rounded-lg tb-fg-2 tb-line tb-surface">
-                    <p>The assistant uses your own API key. It is kept in this computer's keychain. Only your code, your question and the names of your models and columns are sent, never rows of data.</p>
+                    <p>The assistant uses your own API key (or local Ollama). Keys stay in this computer's keychain. Only your code, your question and the names of your models and columns are sent, never rows of data.</p>
                     <button type="button" class="mt-3 px-3 h-7 font-medium text-xs rounded-md tb-primary" @click="openSettingsWindow('ai')">Set up AI</button>
                   </div>
                 @endif
@@ -2770,15 +3271,26 @@ void loadUpdate()
                   <div :class="message.role === 'user' ? 'ml-8 p-2.5 text-sm tb-fill rounded-lg' : 'mr-8 p-2.5 text-sm tb-surface border tb-line rounded-lg'">
                     <pre class="break-words font-sans whitespace-pre-wrap">{{ message.content }}</pre>
                     @if(message.code)
-                      <button type="button" class="mt-2 px-2.5 h-6 text-xs border rounded tb-line" @click="useCode(message.code)">Put this code in the editor</button>
+                      <div class="flex gap-1.5 mt-2">
+                        <button type="button" class="px-2.5 h-6 text-xs border rounded tb-hover tb-line" @click="useCode(message.code)">Put in editor</button>
+                        <button type="button" class="px-2.5 h-6 text-xs rounded tb-primary" @click="useCode(message.code); guarded(message.code)">Insert & Run</button>
+                      </div>
                     @endif
                   </div>
                 @endforeach
                 @if(asking())
-                  <p class="text-xs tb-fg-2">Thinking</p>
+                  <div class="flex gap-2 items-center text-xs tb-fg-2">
+                    <span>Thinking...</span>
+                    <button type="button" class="px-2 h-5 text-[10px] border rounded tb-line" @click="stopAsk()">Stop</button>
+                  </div>
                 @endif
                 @if(chatNote())
-                  <p class="text-xs tb-danger-fg" role="alert">{{ chatNote() }}</p>
+                  <div class="flex gap-2 items-center text-xs tb-danger-fg" role="alert">
+                    <span class="flex-1">{{ chatNote() }}</span>
+                    @if(chat().length && !asking())
+                      <button type="button" class="px-2 h-5 text-[10px] border rounded tb-fg tb-line" @click="ask(chat())">Retry</button>
+                    @endif
+                  </div>
                 @endif
               </div>
               <div class="flex gap-2 p-2 border-t tb-line">
@@ -2788,7 +3300,7 @@ void loadUpdate()
             </div>
           @endif
 
-          <div :class="view() === 'result' ? 'flex flex-col flex-1 min-h-0 overflow-y-auto' : 'hidden'" aria-live="polite">
+          <div :class="view() === 'result' ? 'flex flex-col flex-1 min-h-0 overflow-y-auto' : 'hidden'">
           @if(!running() && !output() && !result() && !failure() && !queries().length)
             <p class="m-auto px-6 text-[13px] text-center tb-fg-3">Run with <span class="font-mono">{{ RUN_KEYS }}</span> to see the result here.</p>
           @endif
@@ -2800,7 +3312,7 @@ void loadUpdate()
             </article>
           @endif
 
-          @if(result() || pinnedBaseline())
+          @if(result() || output() || failure() || pinnedBaseline())
             <article class="border-b tb-line" data-tinkerbelle-result>
               <h2 class="flex flex-wrap gap-1 items-center pb-1 pt-2 px-3 text-[11px] tb-fg-2">
                 @if(inspectable())
@@ -2815,7 +3327,9 @@ void loadUpdate()
                 @if(previewMarkup())
                   <button type="button" :class="resultView() === 'preview' ? VIEW_ON : VIEW_OFF" @click="resultView.set('preview')" data-tinkerbelle-view-preview>Preview</button>
                 @endif
-                <button type="button" :class="resultView() === 'text' ? VIEW_ON : VIEW_OFF" @click="resultView.set('text')" data-tinkerbelle-view-text>Text</button>
+                @if(result())
+                  <button type="button" :class="resultView() === 'text' ? VIEW_ON : VIEW_OFF" @click="resultView.set('text')" data-tinkerbelle-view-text>Text</button>
+                @endif
                 @if(pinnedBaseline())
                   <button type="button" :class="resultView() === 'diff' ? VIEW_ON : VIEW_OFF" @click="resultView.set('diff')" data-tinkerbelle-view-diff>Diff (+{{ resultDiff() ? resultDiff().added : 0 }}/-{{ resultDiff() ? resultDiff().removed : 0 }})</button>
                 @endif
@@ -2830,9 +3344,12 @@ void loadUpdate()
                   @if(pinnedBaseline())
                     <button type="button" class="px-1.5 h-5 text-[10px] rounded tb-fg-3 tb-fill tb-hover-fg" @click="clearPinnedBaseline()" title="Clear diff baseline">Unpin</button>
                   @endif
+                  <button type="button" class="px-1.5 h-5 text-[10px] rounded tb-fg-2 tb-fill tb-hover-fg" @click="copyExport('text')" title="Copy plain text">Copy</button>
                   <button type="button" class="px-1.5 h-5 text-[10px] rounded tb-fg-2 tb-fill tb-hover-fg" @click="copyExport('json')" title="Copy as JSON">JSON</button>
-                  <button type="button" class="px-1.5 h-5 text-[10px] rounded tb-fg-2 tb-fill tb-hover-fg" @click="copyExport('markdown')" title="Copy as Markdown table">MD</button>
-                  <button type="button" class="px-1.5 h-5 text-[10px] rounded tb-fg-2 tb-fill tb-hover-fg" @click="copyExport('sql')" title="Copy as SQL INSERT">SQL</button>
+                  @if(canExportSql())
+                    <button type="button" class="px-1.5 h-5 text-[10px] rounded tb-fg-2 tb-fill tb-hover-fg" @click="copyExport('markdown')" title="Copy as Markdown table">MD</button>
+                    <button type="button" class="px-1.5 h-5 text-[10px] rounded tb-fg-2 tb-fill tb-hover-fg" @click="copyExport('sql')" title="Copy as SQL INSERT">SQL</button>
+                  @endif
                   <button type="button" class="px-1.5 h-5 text-[10px] rounded tb-fg-2 tb-fill tb-hover-fg" @click="copyExport('report')" title="Copy full Markdown Run Report">Report</button>
                 </span>
               </h2>
@@ -2845,8 +3362,10 @@ void loadUpdate()
                   </div>
                   <div class="overflow-x-auto font-mono text-[11px] border rounded-md tb-line tb-surface">
                     @foreach(resultDiff().lines as line)
-                      <div :class="line.kind === 'add' ? 'px-2 py-0.5 tb-fill tb-fg' : line.kind === 'del' ? 'px-2 py-0.5 tb-danger-bg tb-danger-fg' : 'px-2 py-0.5 tb-fg-2'">
-                        <span class="inline-block w-4 select-none">{{ line.kind === 'add' ? '+' : line.kind === 'del' ? '-' : ' ' }}</span>{{ line.text }}
+                      <div :class="line.kind === 'add' ? 'flex gap-2 px-2 py-0.5 tb-ok-bg tb-ok-fg' : line.kind === 'del' ? 'flex gap-2 px-2 py-0.5 tb-danger-bg tb-danger-fg' : 'flex gap-2 px-2 py-0.5 tb-fg-2'">
+                        <span class="shrink-0 w-7 text-right select-none tb-fg-3">{{ line.kind === 'del' ? (line.oldLine ?? '') : (line.newLine ?? '') }}</span>
+                        <span class="shrink-0 w-3 select-none">{{ line.kind === 'add' ? '+' : line.kind === 'del' ? '-' : ' ' }}</span>
+                        <span class="min-w-0 whitespace-pre">{{ line.text }}</span>
                       </div>
                     @endforeach
                   </div>
@@ -2892,7 +3411,12 @@ void loadUpdate()
 
           @if(failure())
             <article class="border-b tb-danger-bg tb-danger-line" data-tinkerbelle-error>
-              <h2 class="pt-2.5 px-3 text-[10px] tracking-wide uppercase tb-danger-fg">Error{{ lastRunMeta().sandboxed ? (lastRunMeta().rolledBack ? ' (Rolled back)' : ' (Sandbox)') : '' }}</h2>
+              <h2 class="flex gap-2 items-center pt-2.5 px-3 text-[10px] tracking-wide uppercase tb-danger-fg">
+                <span>Error{{ lastRunMeta().sandboxed ? (lastRunMeta().rolledBack ? ' (Rolled back)' : ' (Sandbox)') : '' }}</span>
+                @if(ai().enabled)
+                  <button type="button" class="ml-auto px-2 h-5 normal-case text-[10px] tracking-normal border rounded tb-danger-line tb-fg tb-surface" @click="askToFixError()">Ask AI to fix</button>
+                @endif
+              </h2>
               <pre class="overflow-x-auto p-3 font-mono text-xs whitespace-pre-wrap tb-danger-fg">{{ failure() }}</pre>
             </article>
           @endif
@@ -2927,8 +3451,8 @@ void loadUpdate()
                         <span class="px-1 text-[9px] rounded tb-fill tb-warn-fg">{{ query.duplicateCount }}x</span>
                       @endif
                       <span class="flex gap-1 shrink-0 ml-auto">
-                        <button type="button" class="px-1.5 h-5 text-[10px] rounded tb-fg-2 tb-fill tb-hover-fg" @click="explainSql(query.sql)">Explain</button>
-                        <button type="button" class="px-1.5 h-5 text-[10px] rounded tb-fg-2 tb-fill tb-hover-fg" @click="openQueryInSql(query.sql)">SQL</button>
+                        <button type="button" class="px-1.5 h-5 text-[10px] rounded tb-fg-2 tb-fill tb-hover-fg" @click="explainSql(query.sql, query.params)">Explain</button>
+                        <button type="button" class="px-1.5 h-5 text-[10px] rounded tb-fg-2 tb-fill tb-hover-fg" @click="openQueryInSql(query.sql, query.params)">SQL</button>
                       </span>
                     </div>
                     <div class="min-w-0 break-words tb-fg">{{ query.sql }}</div>
@@ -2958,7 +3482,7 @@ void loadUpdate()
         @elseif(updateReady())
           <button type="button" class="flex gap-1.5 items-center shrink-0 tb-status-action" :disabled="updateBusy()" @click="installUpdate()" data-tinkerbelle-update><span class="h-1.5 w-1.5 rounded-full tb-dot-info" aria-hidden="true"></span>{{ updateBusy() ? 'Updating' : 'Update to ' + update().version }}</button>
         @endif
-        <span class="shrink-0 px-1.5" :class="problems() ? 'tb-problems' : ''" data-tinkerbelle-problems>{{ problems() === 0 ? 'No problems' : problems() === 1 ? '1 problem' : problems() + ' problems' }}</span>
+        <button type="button" class="shrink-0 px-1.5 tb-status-action" :class="problems() ? 'tb-problems' : ''" :disabled="problems() === 0" @click="jumpToFirstProblem()" data-tinkerbelle-problems>{{ problems() === 0 ? 'No problems' : problems() === 1 ? '1 problem' : problems() + ' problems' }}</button>
         <span class="shrink-0 px-1.5 font-mono">{{ caretLabel() }}</span>
         <span class="shrink-0 px-1.5">TypeScript</span>
       </footer>
@@ -2967,10 +3491,13 @@ void loadUpdate()
         <div class="flex fixed inset-0 z-40 items-start justify-center pt-16 tb-scrim" @click.self="connectOpen.set(false)" data-tinkerbelle-connect>
           <div class="max-w-lg w-full border rounded-xl tb-line tb-surface tinkerbelle-float" role="dialog" aria-modal="true" aria-label="Connect to a remote target">
             <div class="flex gap-1 p-2 border-b tb-line" role="tablist">
-              <button type="button" role="tab" :aria-selected="connectKind() === 'ssh' ? 'true' : 'false'" :class="connectKind() === 'ssh' ? 'px-3 h-7 text-xs font-medium tb-fill rounded-md' : 'px-3 h-7 text-xs tb-fg-2 rounded-md'" @click="connectKind.set('ssh'); found.set([])">SSH</button>
-              <button type="button" role="tab" :aria-selected="connectKind() === 'docker' ? 'true' : 'false'" :class="connectKind() === 'docker' ? 'px-3 h-7 text-xs font-medium tb-fill rounded-md' : 'px-3 h-7 text-xs tb-fg-2 rounded-md'" @click="connectKind.set('docker'); found.set([])">Docker</button>
-              <button type="button" role="tab" :aria-selected="connectKind() === 'kube' ? 'true' : 'false'" :class="connectKind() === 'kube' ? 'px-3 h-7 text-xs font-medium tb-fill rounded-md' : 'px-3 h-7 text-xs tb-fg-2 rounded-md'" @click="connectKind.set('kube'); found.set([])">Kubernetes</button>
+              <button type="button" role="tab" :aria-selected="connectKind() === 'ssh' ? 'true' : 'false'" :class="connectKind() === 'ssh' ? 'px-3 h-7 text-xs font-medium tb-fill rounded-md' : 'px-3 h-7 text-xs tb-fg-2 rounded-md'" @click="selectConnectKind('ssh')">SSH</button>
+              <button type="button" role="tab" :aria-selected="connectKind() === 'docker' ? 'true' : 'false'" :class="connectKind() === 'docker' ? 'px-3 h-7 text-xs font-medium tb-fill rounded-md' : 'px-3 h-7 text-xs tb-fg-2 rounded-md'" @click="selectConnectKind('docker')">Docker</button>
+              <button type="button" role="tab" :aria-selected="connectKind() === 'kube' ? 'true' : 'false'" :class="connectKind() === 'kube' ? 'px-3 h-7 text-xs font-medium tb-fill rounded-md' : 'px-3 h-7 text-xs tb-fg-2 rounded-md'" @click="selectConnectKind('kube')">Kubernetes</button>
             </div>
+            @if(remoteError())
+              <p class="mt-3 mx-4 px-3 py-2 text-xs border rounded-md tb-danger-bg tb-danger-fg tb-danger-line" role="alert">{{ remoteError() }}</p>
+            @endif
             <div class="pt-3 px-4" data-tinkerbelle-boxes>
               <div class="flex gap-2 items-center">
                 <input type="text" :value="boxesEnv()" @input="boxesEnv.set($event.target.value)" placeholder="production" aria-label="Deploy environment" class="px-2 h-7 w-28 font-mono text-xs border rounded-md focus:outline-none tb-fg tb-focus tb-line tb-surface">
@@ -2980,7 +3507,7 @@ void loadUpdate()
               @if(boxes().length)
                 <ul class="mt-2 border divide-y rounded-md tb-divide tb-line">
                   @foreach(boxes() as box)
-                    <li class="flex gap-3 items-baseline px-3 py-1.5 text-xs cursor-default tb-hover" @click="connectBox(box)"><span class="font-medium">{{ box.title }}</span><span class="ml-auto min-w-0 font-mono text-[11px] truncate tb-fg-3">{{ box.connection.directory }}</span></li>
+                    <li><button type="button" class="flex gap-3 items-baseline px-3 py-1.5 w-full text-left text-xs tb-hover" @click="connectBox(box)"><span class="font-medium">{{ box.title }}</span><span class="ml-auto min-w-0 font-mono text-[11px] truncate tb-fg-3">{{ box.connection.directory }}</span></button></li>
                   @endforeach
                 </ul>
               @endif
@@ -3039,7 +3566,7 @@ void loadUpdate()
             @if(found().length)
               <ul class="overflow-y-auto mb-3 mx-4 max-h-40 border divide-y rounded-md tb-divide tb-line" data-tinkerbelle-found>
                 @foreach(found() as item)
-                  <li class="flex gap-3 px-3 py-1.5 font-mono text-xs cursor-default tb-hover" @click="pick(item)"><span>{{ item.value }}</span><span class="ml-auto truncate tb-fg-3">{{ item.hint }}</span></li>
+                  <li><button type="button" class="flex gap-3 px-3 py-1.5 w-full font-mono text-left text-xs tb-hover" @click="pick(item)"><span>{{ item.value }}</span><span class="ml-auto truncate tb-fg-3">{{ item.hint }}</span></button></li>
                 @endforeach
               </ul>
             @endif
@@ -3057,14 +3584,14 @@ void loadUpdate()
           <div class="max-w-md w-full border rounded-xl tb-line tb-surface tinkerbelle-float" role="dialog" aria-modal="true" aria-label="Snippet parameters">
             <h2 class="px-4 py-3 font-medium text-sm border-b tb-line">{{ snippetPrompt().title }} — Parameters</h2>
             <div class="p-4 space-y-3">
-              @foreach(snippetPrompt().vars as varName)
+              @foreach(snippetPrompt().vars as varName, varIdx)
                 <label class="flex flex-col gap-1 text-xs tb-fg-2">
                   <span class="font-mono">{{ varName }}</span>
                   <input
                     type="text"
                     :value="snippetPrompt().values[varName] || ''"
                     @input="snippetPrompt.set({ ...snippetPrompt(), values: { ...snippetPrompt().values, [varName]: $event.target.value } })"
-                    @keydown.enter="confirmSnippetVars()"
+                    @keydown="snippetVarKeydown($event, varIdx)"
                     autocomplete="off"
                     class="px-2.5 h-8 font-mono text-xs border rounded-md tb-fg tb-focus tb-line tb-surface"
                   >
@@ -3087,7 +3614,9 @@ void loadUpdate()
               type="text"
               role="combobox"
               aria-expanded="true"
+              aria-autocomplete="list"
               aria-controls="tinkerbelle-palette-list"
+              :aria-activedescendant="paletteItems().length ? 'tb-pal-' + paletteActive() : undefined"
               aria-label="Search commands, projects, snippets and history"
               placeholder="Search commands, projects, snippets and history"
               :value="paletteQuery()"
@@ -3095,9 +3624,10 @@ void loadUpdate()
               @keydown="paletteKey($event)"
               class="px-4 h-12 w-full text-sm bg-transparent border-b focus:outline-none tb-line"
             >
-            <ul id="tinkerbelle-palette-list" role="listbox" class="overflow-y-auto py-1 max-h-96">
+            <ul id="tinkerbelle-palette-list" ref="paletteList" role="listbox" class="overflow-y-auto py-1 max-h-96">
               @foreach(paletteItems() as item, index)
                 <li
+                  :id="'tb-pal-' + index"
                   role="option"
                   :aria-selected="index === paletteActive() ? 'true' : 'false'"
                   :class="index === paletteActive() ? 'flex gap-3 items-baseline px-4 py-2 cursor-default tb-fill ' : 'flex gap-3 items-baseline px-4 py-2 cursor-default'"
