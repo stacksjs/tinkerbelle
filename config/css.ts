@@ -14,9 +14,8 @@ import process from 'node:process'
 export default {
   content: [
     './resources/views/**/*.{stx,html}',
-    './resources/**/*.{stx,html}',
-    './storage/framework/defaults/resources/views/**/*.{stx,html}',
-    './storage/framework/defaults/resources/components/**/*.{stx,html}',
+    './resources/components/**/*.{stx,html}',
+    './resources/partials/**/*.{stx,html}',
     './node_modules/@stacksjs/error-handling/dist/views/**/*.{stx,html}',
   ],
   /*

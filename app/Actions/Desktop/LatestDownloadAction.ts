@@ -2,6 +2,7 @@ import process from 'node:process'
 import { Action } from '@stacksjs/actions/runtime'
 import { Storage } from '@stacksjs/storage'
 import { productionHost } from '../../../config/address'
+import desktopConfig from '../../../config/desktop'
 
 /** What `buddy release:desktop` or `.github/workflows/release.yml` writes beside the manifests: every build of the newest release. */
 export interface ReleaseFile { name?: string, url: string }
@@ -25,8 +26,11 @@ const ALLOWED_REDIRECT_HOSTS = new Set([
 ])
 
 export function isSafeRedirectUrl(url: string): boolean {
-  if (url.startsWith('/api/updates/files/') && !url.includes('..'))
-    return true
+  if (url.startsWith('/api/updates/files/')) {
+    if (url.startsWith('//') || url.includes('..') || url.includes('\\') || /[\r\n\0]/.test(url))
+      return false
+    return /^\/api\/updates\/files\/[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._%+ -]+){3}$/.test(url)
+  }
   try {
     const parsed = new URL(url)
     if (parsed.protocol !== 'https:' || parsed.username || parsed.password)
@@ -191,8 +195,11 @@ async function readLocalRelease(): Promise<ReleaseRecord | null> {
   if (cachedLocalRelease && now - cachedLocalRelease.at < 60_000)
     return cachedLocalRelease.record
   try {
-    const disk = Storage.disk()
-    const key = 'desktop-updates/stable/release.json'
+    const updates = (desktopConfig?.webview?.updates ?? {}) as { disk?: string, prefix?: string, channel?: string }
+    const disk = Storage.disk(updates.disk)
+    const prefix = (updates.prefix ?? 'desktop-updates').replace(/^\/+|\/+$/g, '')
+    const channel = updates.channel || 'stable'
+    const key = `${prefix}/${channel}/release.json`
     const stored = await disk.fileExists(key) ? await disk.readToString(key) : null
     const record = stored ? JSON.parse(stored) as ReleaseRecord : null
     cachedLocalRelease = { at: now, record }
@@ -236,10 +243,10 @@ export default new Action({
 
     let url: string | null = null
     const localRecord = await readLocalRelease()
-    if (localRecord)
+    if (localRecord) {
       url = latestDownload(localRecord, platform, arch, format)
-
-    if (!url) {
+    }
+    else {
       const fallback = await fetchLatestGitHubRelease()
       if (fallback)
         url = latestDownload(fallback, platform, arch, format)

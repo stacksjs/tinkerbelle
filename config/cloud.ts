@@ -35,7 +35,9 @@ const runtime = {
   // Desktop builds live on the local disk under ${data}/storage/app/desktop-updates.
   STORAGE_DRIVER: 'local',
   STORAGE_ROOT: data,
-  MAIL_MAILER: 'log',
+  // No dedicated queue worker is deployed on this single-box tenant, so run
+  // notifications/jobs synchronously rather than letting them stall in SQLite.
+  QUEUE_DRIVER: 'sync',
 }
 
 /** A tenant on the shared Stacks box. It owns only what its slug names; the host never checks out this source. */

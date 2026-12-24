@@ -132,7 +132,7 @@ export function changelogEntries(): ChangelogEntry[] {
   const entries = readdirSync(directory)
     .filter(file => file.endsWith('.md'))
     .map(file => parse(file.slice(0, -3), readFileSync(join(directory, file), 'utf8')))
-    .sort((a, b) => b.date.localeCompare(a.date))
+    .sort((a, b) => b.date.localeCompare(a.date) || b.slug.localeCompare(a.slug))
   if (isProd)
     cachedEntries = entries
   return entries

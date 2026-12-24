@@ -55,7 +55,7 @@ useEventListener('pointerdown', (event) => {
   {{-- No binding on this element: it holds a server loop, and a binding would
        hand the whole subtree to the client. The style block below opens it
        from the button's own aria-expanded. --}}
-  <div id="site-menu" class="md:hidden pb-5 pt-2 px-4 bg-page border-line border-t site-menu">
+  <nav id="site-menu" aria-label="Mobile" class="md:hidden pb-5 pt-2 px-4 bg-page border-line border-t site-menu" @click="closeMenu(false)">
     <div class="flex flex-col">
       @foreach(links as link)
         @if(link.current)
@@ -65,7 +65,7 @@ useEventListener('pointerdown', (event) => {
         @endif
       @endforeach
     </div>
-  </div>
+  </nav>
 </header>
 
 <style>

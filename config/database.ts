@@ -248,7 +248,7 @@ export default {
      * `gift_cards`, and matches a `code` written without its table wherever
      * the statement names `gift_cards`.
      */
-    sensitiveColumns: [],
+    sensitiveColumns: ['license_keys.key', 'license_activations.device_hash'],
 
     /**
      * The threshold in milliseconds to mark a query as slow

@@ -8,7 +8,7 @@ import { footerLinks, site } from '~/resources/data/site'
         <span class="text-accent-ink"><BrandMark size="24" /></span>
         {{ site.name }}
       </a>
-      <p class="mt-3 leading-relaxed text-muted text-sm">A desktop app that runs TypeScript against your Stacks app. In early beta, built with <a href="https://stacksjs.com" class="link" rel="noopener">Stacks</a>.</p>
+      <p class="mt-3 leading-relaxed text-muted text-sm">A desktop app that runs TypeScript against your Stacks app. In early beta, built with <a href="https://stacksjs.com" class="link" rel="noopener">Stacks</a>. Support &amp; license help: <a href="mailto:hello@tinkerbelle.app" class="link">hello@tinkerbelle.app</a>.</p>
     </div>
     <nav class="grid gap-x-10 gap-y-3 grid-cols-2 sm:grid-cols-4 md:grid-cols-2 lg:grid-cols-4 text-sm" aria-label="Footer">
       @foreach(footerLinks as link)

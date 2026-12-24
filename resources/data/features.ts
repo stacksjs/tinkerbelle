@@ -80,5 +80,5 @@ export const more: Feature[] = [
   { title: 'History', body: 'Every run, ready to open again.', icon: 'i-hugeicons-clock-01' },
   { title: 'Themes', body: 'Change how the editor looks.', icon: 'i-hugeicons-paint-board' },
   { title: 'Drivers', body: 'Tell TinkerBelle how to boot a project.', icon: 'i-hugeicons-plug-01' },
-  { title: 'MCP server', body: 'Let Claude Code, Cursor or any MCP client evaluate snippets and inspect your booted app.', icon: 'i-hugeicons-plug-01', pro: true },
+  { title: 'MCP server', body: 'Let Claude Code, Cursor or any MCP client evaluate snippets and inspect your booted app.', icon: 'i-hugeicons-cpu', pro: true },
 ]

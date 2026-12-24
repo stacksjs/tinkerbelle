@@ -29,6 +29,7 @@ declare global {
   const computeLineDiff: typeof autoImports.computeLineDiff
   const tinkerValueToPlain: typeof autoImports.tinkerValueToPlain
   const exportResultAs: typeof autoImports.exportResultAs
+  const extractTemplateVarSpecs: typeof autoImports.extractTemplateVarSpecs
   const extractTemplateVars: typeof autoImports.extractTemplateVars
   const substituteTemplateVars: typeof autoImports.substituteTemplateVars
   const modelsIn: typeof autoImports.modelsIn

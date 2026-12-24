@@ -17,7 +17,47 @@ import { schema } from '@stacksjs/validation/runtime'
 const envSchema = defineEnv({
   APP_NAME: {
     validation: schema.string(),
-    default: 'Stacks',
+    default: 'TinkerBelle',
+  },
+
+  APP_URL: {
+    validation: schema.string(),
+    default: 'http://localhost:3000',
+  },
+
+  APP_DOMAIN: {
+    validation: schema.string(),
+    default: 'tinkerbelle.app',
+  },
+
+  APP_FORMER_DOMAINS: {
+    validation: schema.string(),
+    default: '',
+  },
+
+  ADMIN_EMAILS: {
+    validation: schema.string(),
+    default: '',
+  },
+
+  LICENSE_SIGNING_KEY: {
+    validation: schema.string(),
+    default: '',
+  },
+
+  LICENSE_SIGNING_KEY_ID: {
+    validation: schema.string(),
+    default: 'license-1',
+  },
+
+  DESKTOP_UPDATE_PRIVATE_KEY: {
+    validation: schema.string(),
+    default: '',
+  },
+
+  QUEUE_DRIVER: {
+    validation: schema.enum(['sync', 'database', 'redis', 'sqs']),
+    default: 'sync',
   },
 
   APP_ENV: {
@@ -77,46 +117,46 @@ const envSchema = defineEnv({
 
   PORT_BACKEND: {
     validation: schema.number(),
-    default: 3000,
+    default: 3001,
   },
 
   PORT_ADMIN: {
     validation: schema.number(),
-    default: 3000,
+    default: 3002,
   },
 
   PORT_LIBRARY: {
     validation: schema.number(),
-    default: 3000,
+    default: 3003,
   },
 
   PORT_DESKTOP: {
     validation: schema.number(),
-    default: 3000,
+    default: 3004,
   },
 
   PORT_EMAIL: {
     validation: schema.number(),
-    default: 3000,
+    default: 3005,
   },
   PORT_DOCS: {
     validation: schema.number(),
-    default: 3000,
+    default: 3006,
   },
 
   PORT_INSPECT: {
     validation: schema.number(),
-    default: 3000,
+    default: 3007,
   },
 
   PORT_API: {
     validation: schema.number(),
-    default: 3000,
+    default: 3008,
   },
 
   PORT_SYSTEM_TRAY: {
     validation: schema.number(),
-    default: 3000,
+    default: 3009,
   },
 
   APP_MAINTENANCE: {
@@ -156,7 +196,12 @@ const envSchema = defineEnv({
 
   DB_CONNECTION: {
     validation: schema.enum(['mysql', 'sqlite', 'postgres', 'singlestore', 'vitess', 'turso', 'libsql']),
-    default: 'mysql',
+    default: 'sqlite',
+  },
+
+  DB_DATABASE_PATH: {
+    validation: schema.string(),
+    default: 'database/stacks.sqlite',
   },
 
   // Where `buddy db:backup` copies each dump: `s3://bucket/prefix` or

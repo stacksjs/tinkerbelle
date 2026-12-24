@@ -35,24 +35,24 @@ onMount(() => {
 </script>
 @if(released)
   <span class="inline-flex download-button">
-    <a href="{{ asStatus ? '#platforms' : '/download' }}" class="btn btn-primary" :hidden="os() !== ''">
+    <a href="{{ asStatus ? '#platforms' : '/download' }}" class="btn btn-primary download-cta" :hidden="os() !== ''">
       <span class="size-5 i-hugeicons-download-04" aria-hidden="true"></span>
       {{ asStatus ? 'Choose your platform' : 'Download the beta' }}
     </a>
     @if(mac.url)
-      <a href="{{ mac.url }}" class="btn btn-primary" :hidden="os() !== 'macos'" hidden>
+      <a href="{{ asStatus ? mac.url : '/download#platforms' }}" class="btn btn-primary download-cta" :hidden="os() !== 'macos'" hidden>
         <span class="size-5 i-hugeicons-apple" aria-hidden="true"></span>
-        Download for macOS (Apple silicon)
+        {{ asStatus ? 'Download for macOS (Apple silicon)' : 'Download for macOS' }}
       </a>
     @endif
     @if(windows.url)
-      <a href="{{ windows.url }}" class="btn btn-primary" :hidden="os() !== 'windows'" hidden>
+      <a href="{{ windows.url }}" class="btn btn-primary download-cta" :hidden="os() !== 'windows'" hidden>
         <span class="size-5 i-hugeicons-windows-new" aria-hidden="true"></span>
         Download for Windows
       </a>
     @endif
     @if(linux.url)
-      <a href="{{ linux.url }}" class="btn btn-primary" :hidden="os() !== 'linux'" hidden>
+      <a href="{{ linux.url }}" class="btn btn-primary download-cta" :hidden="os() !== 'linux'" hidden>
         <span class="size-5 i-hugeicons-computer-terminal-02" aria-hidden="true"></span>
         Download for Linux
       </a>
@@ -80,4 +80,6 @@ onMount(() => {
 <style>
   /* A utility's display would otherwise beat the hidden attribute. */
   .tinkerbelle .download-button [hidden] { display: none !important; }
+  /* Reserve stable horizontal space across hydration so sibling buttons do not shift (CLS). */
+  .tinkerbelle .download-button .download-cta { min-width: 14.5rem; }
 </style>

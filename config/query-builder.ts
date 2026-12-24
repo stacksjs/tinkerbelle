@@ -1,5 +1,8 @@
 import type { QueryBuilderConfig, SupportedDialect } from 'bun-query-builder'
+import process from 'node:process'
 import { env } from '@stacksjs/env'
+
+const isProduction = ['production', 'prod'].includes(env.APP_ENV || '') || process.env.NODE_ENV === 'production'
 
 // Turso / libSQL speaks SQLite's SQL, so its dialect is `sqlite`; the libSQL
 // URL is what selects the network transport.
@@ -21,7 +24,7 @@ const databaseConfig = libsql
     }
 
 export default {
-  verbose: true,
+  verbose: !isProduction,
   dialect,
   database: databaseConfig,
   snapshotDir: 'storage/framework/database',
@@ -63,7 +66,7 @@ export default {
     distinctOn: true,
   },
   debug: {
-    captureText: true,
+    captureText: !isProduction,
   },
   hooks: {},
   softDeletes: {

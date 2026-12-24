@@ -6,6 +6,7 @@
 const canonicalPath = '/404'
 const pageTitle = 'Not found - TinkerBelle'
 const noindex = true
+setResponseHeader('Cache-Control', 'no-store')
 notFound()
 </script>
 <section class="flex flex-col justify-center mx-auto px-4 py-24 md:px-8 md:py-32 max-w-3xl">

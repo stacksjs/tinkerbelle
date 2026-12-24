@@ -11,8 +11,13 @@ const lines = snippet.map((tokens, index) => ({ number: index + 1, tokens }))
 // query behind it. Someone who asked for less motion gets no replay.
 const reduceMotion = usePreferredReducedMotion()
 const run = state('idle')
+const runCount = state(0)
+const runStatus = state('')
 
 function runSnippet() {
+  const next = runCount() + 1
+  runCount.set(next)
+  runStatus.set(`Example ran (${next}): returned 1 User row in 1.4 ms.`)
   if (reduceMotion()) {
     run.set('still')
     return
@@ -81,7 +86,7 @@ function runSnippet() {
             <span class="shrink-0 mt-1 size-4 text-muted i-hugeicons-database-01" aria-hidden="true"></span>
             <div class="min-w-0">
               <p class="break-words text-ink text-xs code">{{ query.sql }}</p>
-              <p class="mt-1 text-muted text-xs num">{{ query.rows }} row, {{ query.duration }}</p>
+              <p class="mt-1 text-muted text-xs num">{{ query.rows }} row, {{ query.duration }}<span role="status" aria-live="polite" class="ml-2 text-accent-ink">{{ runStatus() }}</span></p>
             </div>
           </div>
         </div>

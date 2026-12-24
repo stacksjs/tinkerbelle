@@ -28,6 +28,6 @@ export default {
    */
   tracking: {
     enabled: true,
-    body: true,
+    body: false,
   },
 } satisfies NotificationConfig

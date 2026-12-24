@@ -1,32 +1,20 @@
+import process from 'node:process'
 import { Action } from '@stacksjs/actions/runtime'
 import { buildPurchaseCookie, siteOrigin, startCheckout } from '../../Billing/checkout'
-
-const RATE_WINDOW_MS = 60_000
-const RATE_MAX_PER_IP = 10
-const rateBuckets = new Map<string, number[]>()
-
-function isRateLimited(ip: string): boolean {
-  const now = Date.now()
-  const recent = (rateBuckets.get(ip) ?? []).filter(ts => now - ts < RATE_WINDOW_MS)
-  if (recent.length >= RATE_MAX_PER_IP) {
-    rateBuckets.set(ip, recent)
-    return true
-  }
-  recent.push(now)
-  rateBuckets.set(ip, recent)
-  if (rateBuckets.size > 2000) {
-    for (const [key, list] of rateBuckets) {
-      if (!list.some(ts => now - ts < RATE_WINDOW_MS))
-        rateBuckets.delete(key)
-    }
-  }
-  return false
-}
 
 function isSameOriginPost(request: Request): boolean {
   const reqOrigin = new URL(request.url).origin
   const configured = siteOrigin()
-  const allowed = new Set([reqOrigin, ...(configured ? [configured] : [])])
+  const frontend = siteOrigin(process.env.FRONTEND_APP_URL ?? '')
+  const allowed = new Set([
+    reqOrigin,
+    ...(configured ? [configured] : []),
+    ...(frontend ? [frontend] : []),
+  ])
+  if (process.env.NODE_ENV !== 'production' && process.env.APP_ENV !== 'production') {
+    allowed.add('http://localhost:3000')
+    allowed.add('http://127.0.0.1:3000')
+  }
   const fetchSite = request.headers.get('sec-fetch-site')
   if (fetchSite !== null && fetchSite !== 'same-origin' && fetchSite !== 'none')
     return false
@@ -63,54 +51,45 @@ async function readPlanFromRequest(request: Request): Promise<unknown> {
   return undefined
 }
 
-function clientIpForRateLimit(request: Request): string {
-  // Never trust spoofable CF-Connecting-IP unless an explicit trusted proxy header is configured.
-  const forwarded = request.headers.get('x-forwarded-for')
-  if (forwarded) {
-    // Take the rightmost non-loopback address added by the fronting proxy (rpx/ALB),
-    // falling back to the last entry so a client cannot bypass limits by prepending fake IPs.
-    const hops = forwarded.split(',').map(part => part.trim()).filter(Boolean)
-    for (let i = hops.length - 1; i >= 0; i--) {
-      const hop = hops[i]!
-      if (hop !== '127.0.0.1' && hop !== '::1' && hop !== '::ffff:127.0.0.1')
-        return hop
-    }
-    if (hops.length)
-      return hops[hops.length - 1]!
+function wantsJsonResponse(request: Request): boolean {
+  const accept = (request.headers.get('accept') ?? '').toLowerCase()
+  const ct = (request.headers.get('content-type') ?? '').split(';')[0]!.trim().toLowerCase()
+  if (accept.includes('application/json') && !accept.includes('text/html'))
+    return true
+  return ct === 'application/json' && !accept.includes('text/html')
+}
+
+function errorResponse(request: Request, status: number, message: string, redirectPath?: string): Response {
+  if (!wantsJsonResponse(request) && redirectPath) {
+    const target = `${redirectPath}${redirectPath.includes('?') ? '&' : '?'}error=${encodeURIComponent(message)}`
+    return new Response(null, {
+      status: 303,
+      headers: { 'location': target, 'cache-control': 'no-store' },
+    })
   }
-  const realIp = request.headers.get('x-real-ip')?.trim()
-  if (realIp)
-    return realIp
-  return 'unknown'
+  return new Response(JSON.stringify({ error: message }), {
+    status,
+    headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' },
+  })
 }
 
 export async function handleCheckoutRequest(request: Request): Promise<Response> {
   if (!isSameOriginPost(request)) {
-    return new Response(JSON.stringify({ error: 'Forbidden: cross-origin checkout request rejected.' }), {
-      status: 403,
-      headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' },
-    })
-  }
-
-  const ip = clientIpForRateLimit(request)
-  if (isRateLimited(ip)) {
-    return new Response(JSON.stringify({ error: 'Too many checkout attempts. Please wait a minute and try again.' }), {
-      status: 429,
-      headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store', 'retry-after': '60' },
-    })
+    return errorResponse(request, 403, 'Forbidden: cross-origin checkout request rejected.')
   }
 
   const plan = await readPlanFromRequest(request)
+  const planSlug = typeof plan === 'string' && /^[a-z0-9-]+$/i.test(plan) ? plan : ''
   const outcome = await startCheckout(plan)
-  const wantsJson = (request.headers.get('accept') ?? '').includes('application/json')
+  const wantsJson = wantsJsonResponse(request)
 
   if (outcome.kind === 'unknown-plan')
-    return new Response(JSON.stringify({ error: 'Unknown plan.' }), { status: 404, headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' } })
+    return errorResponse(request, 404, 'Unknown plan.', '/pricing')
   if (outcome.kind === 'closed')
-    return new Response(JSON.stringify({ error: 'Checkout is not open yet.' }), { status: 409, headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' } })
+    return errorResponse(request, 409, 'Checkout is not open yet.', planSlug ? `/checkout/${encodeURIComponent(planSlug)}` : '/pricing')
   if (outcome.kind === 'unavailable') {
     console.error(`[checkout] ${String(plan)}: ${outcome.reason}`)
-    return new Response(JSON.stringify({ error: 'Checkout is not available right now. Nothing was charged.' }), { status: 503, headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' } })
+    return errorResponse(request, 503, 'Checkout is not available right now. Nothing was charged.', planSlug ? `/checkout/${encodeURIComponent(planSlug)}` : '/pricing')
   }
 
   const forwardedProto = request.headers.get('x-forwarded-proto')?.split(',')[0]?.trim().toLowerCase()

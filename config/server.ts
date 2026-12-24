@@ -38,7 +38,7 @@ export default {
    * unreachable.
    */
   proxy: {
-    prefixes: [],
+    prefixes: ['/licenses/', '/webhooks/'],
     paths: [],
   },
 
@@ -137,5 +137,6 @@ export default {
    */
   security: {
     embeddable: [],
+    csp: true,
   },
 } satisfies ServerConfig

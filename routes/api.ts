@@ -1,5 +1,4 @@
 import { route } from '@stacksjs/router'
-import { handleCheckoutRequest } from '../app/Actions/Billing/CheckoutAction'
 
 /**
  * This file is the entry point for your application's API routes.
@@ -31,10 +30,10 @@ import { handleCheckoutRequest } from '../app/Actions/Billing/CheckoutAction'
 
 // The desktop app's update feed. Mounted here by name so it is served whatever
 // STACKS_DEFAULT_ROUTES says: production runs with the default bundles off.
-route.get('/updates/{platform}/{arch}', 'Actions/Desktop/UpdateFeedAction')
+route.get('/updates/{platform}/{arch}', 'Actions/Desktop/UpdateFeedAction').rateLimit(60, 'minute')
 // A published build, streamed from the updates disk: what the feed's manifests and the download page link to.
-route.get('/updates/files/{channel}/{target}/{version}/{file}', 'Actions/Desktop/UpdateArtifactAction')
+route.get('/updates/files/{channel}/{target}/{version}/{file}', 'Actions/Desktop/UpdateArtifactAction').rateLimit(60, 'minute')
 // The newest build for a platform, as a redirect. The site's download button points here.
-route.get('/download/{platform}', 'Actions/Desktop/LatestDownloadAction')
-// Start a Pro checkout session on POST only (never on GET).
-route.post('/checkout', request => handleCheckoutRequest(request))
+route.get('/download/{platform}', 'Actions/Desktop/LatestDownloadAction').rateLimit(60, 'minute')
+// Start a Pro checkout session on POST only (never on GET), protected by Stacks CSRF & rate limiting.
+route.post('/checkout', 'Actions/Billing/CheckoutAction').rateLimit(10, 'minute')

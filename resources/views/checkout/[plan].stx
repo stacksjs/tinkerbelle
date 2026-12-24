@@ -11,14 +11,14 @@
 import { saleOf } from '../../../app/Billing/checkout'
 import { CHECKOUT_OPEN, formatCents, planById } from '../../../app/Billing/plans'
 
-const canonicalPath = '/pricing'
+const canonicalPath = '/checkout'
 const pageTitle = 'Checkout - TinkerBelle'
 const noindex = true
 
 setResponseHeader('Cache-Control', 'no-store')
 setResponseHeader('Referrer-Policy', 'no-referrer')
 
-const plan = planById(params?.plan)
+const plan = planById(typeof params !== 'undefined' ? params?.plan : undefined)
 const sale = saleOf(plan)
 if (!plan || !sale)
   notFound()
@@ -29,12 +29,25 @@ const planName = sale?.name ?? ''
 const planPrice = sale ? formatCents(sale.unitAmount) : ''
 const planTerms = plan?.terms ?? ''
 const maxDevices = plan?.maxDevices ?? 2
+const rawError = typeof query !== 'undefined' && typeof query?.error === 'string' ? query.error.trim().slice(0, 200) : ''
+const checkoutError = rawError
 </script>
 <section class="flex flex-col justify-center mx-auto px-4 py-24 md:px-8 md:py-32 max-w-3xl">
-  @if(checkoutOpen && planId)
+  @if(!planId)
+    <h1 class="font-semibold text-4xl text-ink tracking-tight">Plan not found.</h1>
+    <p class="mt-4 text-lg text-muted">That plan does not exist or does not require checkout.</p>
+    <div class="flex flex-wrap gap-3 mt-8">
+      <a href="/pricing" class="btn btn-primary">View pricing</a>
+      <a href="/download" class="btn btn-ghost">Download TinkerBelle</a>
+    </div>
+  @elseif(checkoutOpen)
     <h1 class="font-semibold text-4xl text-ink tracking-tight">{{ planName }}</h1>
     <p class="mt-4 text-lg text-muted">{{ planPrice }} once · Activates on {{ maxDevices }} devices. {{ planTerms }}</p>
+    @if(checkoutError)
+      <p class="mt-6 px-4 py-3 text-sm text-ink bg-tint border border-line rounded-lg" role="alert">{{ checkoutError }}</p>
+    @endif
     <form method="POST" action="/api/checkout" class="flex flex-wrap gap-3 mt-8">
+      @csrf
       <input type="hidden" name="plan" value="{{ planId }}">
       <button type="submit" class="btn btn-primary">Continue to payment</button>
       <a href="/pricing" class="btn btn-ghost">Back to pricing</a>
@@ -42,6 +55,9 @@ const maxDevices = plan?.maxDevices ?? 2
   @else
     <h1 class="font-semibold text-4xl text-ink tracking-tight">Checkout is not open yet.</h1>
     <p class="mt-4 text-lg text-muted">TinkerBelle is in beta and every feature is open while it is. Licenses go on sale with the first stable release.</p>
+    @if(checkoutError)
+      <p class="mt-6 px-4 py-3 text-sm text-ink bg-tint border border-line rounded-lg" role="alert">{{ checkoutError }}</p>
+    @endif
     <div class="flex flex-wrap gap-3 mt-8">
       <a href="/pricing" class="btn btn-primary">Back to pricing</a>
       <a href="/download" class="btn btn-ghost">Get the beta</a>

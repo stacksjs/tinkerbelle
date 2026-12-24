@@ -203,6 +203,33 @@ export interface ThanksDeps {
 
 const DEFAULT_THANKS_MAX_AGE_MS = 24 * 60 * 60 * 1000
 
+async function findLiveLicenseWithTimestamp(reference: string): Promise<{ key: string, tier: string, email?: string | null, status?: string, createdAt?: string | number | Date } | null> {
+  const { licensing } = await import('@stacksjs/commerce')
+  const license = await licensing.findLicenseByPurchase(reference)
+  if (!license)
+    return null
+  let createdAt: string | undefined
+  try {
+    const { db } = await import('@stacksjs/database/runtime')
+    const row = await db.selectFrom('license_keys' as never)
+      .where('id' as never, '=' as never, license.rowId as never)
+      .select(['created_at'] as never)
+      .executeTakeFirst() as { created_at?: string } | undefined
+    if (row?.created_at)
+      createdAt = row.created_at
+  }
+  catch {
+    // If the timestamp column cannot be read, fail closed below.
+  }
+  return {
+    key: license.key,
+    tier: license.tier,
+    email: license.email,
+    status: license.status,
+    createdAt,
+  }
+}
+
 /**
  * What the thank-you page may say for a purchase reference. Null until the
  * provider has confirmed the payment: the page then says the key is on its
@@ -212,17 +239,22 @@ export async function thanksFor(reference: unknown, deps?: ThanksDeps): Promise<
   if (typeof reference !== 'string' || !reference || reference.length > 200)
     return null
   try {
-    const find = deps?.find ?? (async (ref: string) => (await import('@stacksjs/commerce')).licensing.findLicenseByPurchase(ref) as never)
+    const usingLive = !deps?.find
+    const find = deps?.find ?? findLiveLicenseWithTimestamp
     const license = await find(reference)
     if (!license?.key || (license.status && license.status !== 'active' && license.status !== 'unassigned'))
       return null
+    const maxAge = deps?.maxAgeMs ?? DEFAULT_THANKS_MAX_AGE_MS
     if (license.createdAt !== undefined) {
       const issuedAt = typeof license.createdAt === 'number'
         ? license.createdAt
         : new Date(license.createdAt).getTime()
-      const maxAge = deps?.maxAgeMs ?? DEFAULT_THANKS_MAX_AGE_MS
-      if (Number.isFinite(issuedAt) && Date.now() - issuedAt > maxAge)
+      if (!Number.isFinite(issuedAt) || Date.now() - issuedAt > maxAge)
         return null
+    }
+    else if (usingLive) {
+      // Fail closed in live mode when issuance timestamp cannot be verified.
+      return null
     }
     return {
       licenseKey: license.key,

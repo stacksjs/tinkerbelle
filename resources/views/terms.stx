@@ -40,6 +40,9 @@ const maxDevices = planById('standard')!.maxDevices ?? 2
     <ul>
       <li>Tinkerwell is a product of Beyond Code. It is named on this site only to compare the two tools, and TinkerBelle is not affiliated with it.</li>
     </ul>
+
+    <h2>Contact</h2>
+    <p>Questions about licensing, billing, or these terms can be sent to <a href="mailto:hello@tinkerbelle.app">hello@tinkerbelle.app</a>.</p>
   </div>
 </article>
 @endsection

@@ -7,8 +7,16 @@
  * ahead instead of leaving the reader to work it out.
  */
 
+import { formatCents, planById } from '~/app/Billing/plans'
+
 export const checked = '2026-12-09'
 export const checkedLabel = 'December 9, 2026'
+
+const standardPlan = planById('standard')!
+const lifetimePlan = planById('lifetime')!
+const standardPrice = formatCents(standardPlan.priceCents)
+const lifetimePrice = formatCents(lifetimePlan.priceCents)
+const maxDevices = standardPlan.maxDevices ?? 2
 
 export type Edge = 'tinkerbelle' | 'tinkerwell' | 'even' | 'different'
 
@@ -66,14 +74,14 @@ export const groups: CompareGroup[] = [
     rows: [
       {
         topic: 'Standard license',
-        tinkerbelle: '$39. One year of updates, a perpetual fallback license, 2 devices.',
+        tinkerbelle: `${standardPrice}. One year of updates, a perpetual fallback license, ${maxDevices} devices.`,
         tinkerwell: '$49. One year of updates, a perpetual fallback license, 2 devices. Sold through Paddle.',
         edge: 'tinkerbelle',
         source: `${T}/checkout`,
       },
       {
         topic: 'Lifetime license',
-        tinkerbelle: '$149.',
+        tinkerbelle: `${lifetimePrice}.`,
         tinkerwell: '$199.',
         edge: 'tinkerbelle',
         source: `${T}/checkout?lifetime=1`,

@@ -17,7 +17,7 @@ const noindex = true
 setResponseHeader('Cache-Control', 'no-store')
 setResponseHeader('Referrer-Policy', 'no-referrer')
 
-const purchaseRef = typeof query?.purchase === 'string' ? query.purchase : ''
+const purchaseRef = typeof query !== 'undefined' && typeof query?.purchase === 'string' ? query.purchase : ''
 const rawCookieHeader = (typeof request !== 'undefined' && request?.headers?.get?.('cookie'))
   || (typeof cookies !== 'undefined' && cookies && typeof cookies[PURCHASE_COOKIE] === 'string'
     ? `${PURCHASE_COOKIE}=${encodeURIComponent(cookies[PURCHASE_COOKIE])}`
@@ -37,10 +37,11 @@ const maxDevices = tierPlan?.maxDevices ?? 2
 <script client>
 const copied = state(false)
 const copyError = state('')
-const licenseKeyEl = useRef('licenseKeyEl')
-const pollRoot = useRef('pollRoot')
-let pollTimer = null
-let copyTimer = null
+const pollsExhausted = state(false)
+const licenseKeyEl = useRef<HTMLElement>('licenseKeyEl')
+const pollRoot = useRef<HTMLElement>('pollRoot')
+let pollTimer: ReturnType<typeof setTimeout> | null = null
+let copyTimer: ReturnType<typeof setTimeout> | null = null
 
 async function copyLicenseKey() {
   copyError.set('')
@@ -66,11 +67,15 @@ function reloadPage() {
 
 onMount(() => {
   if (!pollRoot.value) return
-  const key = 'tb_thanks_polls'
+  const refAttr = pollRoot.value.getAttribute('data-purchase-ref') || ''
+  const key = refAttr ? `tb_thanks_polls:${refAttr}` : 'tb_thanks_polls'
   let count = 0
   try {
     count = Number(globalThis.sessionStorage?.getItem(key) || '0')
-    if (count >= 5) return
+    if (count >= 5) {
+      pollsExhausted.set(true)
+      return
+    }
     globalThis.sessionStorage?.setItem(key, String(count + 1))
   }
   catch {
@@ -108,9 +113,12 @@ onDestroy(() => {
   @else
     <h1 class="mt-6 font-semibold text-4xl text-ink tracking-tight">Thank you.</h1>
     @if(waitingForWebhook)
-      <p ref="pollRoot" class="mt-4 text-lg text-muted" data-thanks-pending>Confirming your payment with the provider. Your license key will appear here shortly and arrive by email.</p>
+      <p ref="pollRoot" class="mt-4 text-lg text-muted" data-thanks-pending data-purchase-ref="{{ purchaseRef }}">Confirming your payment with the provider. Your license key will appear here shortly and arrive by email.</p>
+      @if(pollsExhausted())
+        <p class="mt-3 text-sm text-muted" role="status">Payment confirmation is taking longer than usual. Check your inbox (including spam) or email <a href="mailto:hello@tinkerbelle.app" class="link">hello@tinkerbelle.app</a> with your receipt and we will send your key right away.</p>
+      @endif
     @else
-      <p class="mt-4 text-lg text-muted">Once the payment is confirmed, your license key arrives by email. That usually takes a minute or two. Reload this page from the browser you checked out in to see it here.</p>
+      <p class="mt-4 text-lg text-muted">Once the payment is confirmed, your license key arrives by email. That usually takes a minute or two. Reload this page from the browser you checked out in to see it here, or email <a href="mailto:hello@tinkerbelle.app" class="link">hello@tinkerbelle.app</a> if you need help recovering a key.</p>
     @endif
     <div class="flex flex-wrap gap-3 mt-8">
       <button type="button" class="btn btn-primary" @click="reloadPage()">Check again</button>

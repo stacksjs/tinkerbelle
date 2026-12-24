@@ -1,5 +1,31 @@
 import type { GateUser } from '@stacksjs/auth'
+import process from 'node:process'
 import { defineGates } from '@stacksjs/auth'
+
+type VerifiedAdminUser = GateUser & {
+  email_verified_at?: string | Date | null
+  emailVerifiedAt?: string | Date | null
+  role?: string | null
+}
+
+function isVerifiedAdmin(user: GateUser | null): boolean {
+  if (!user?.email)
+    return false
+  const candidate = user as VerifiedAdminUser
+  const verified = Boolean(candidate.email_verified_at ?? candidate.emailVerifiedAt)
+  if (!verified)
+    return false
+  const email = user.email.trim().toLowerCase()
+  const allowlist = (process.env.ADMIN_EMAILS ?? '')
+    .split(',')
+    .map(entry => entry.trim().toLowerCase())
+    .filter(Boolean)
+  if (allowlist.length > 0)
+    return allowlist.includes(email)
+  return (candidate.role === 'admin' || candidate.role === 'super-admin') && email.endsWith('@stacksjs.com')
+}
+
+export { isVerifiedAdmin }
 
 /**
  * Authorization Gates Configuration
@@ -29,19 +55,13 @@ export default defineGates({
    */
   gates: {
     /** Check if user can access admin area */
-    'access-admin': (user: GateUser | null) => {
-      return user?.email?.endsWith('@stacksjs.com') ?? false
-    },
+    'access-admin': (user: GateUser | null) => isVerifiedAdmin(user),
 
     /** Check if user can edit application settings */
-    'edit-settings': (user: GateUser | null) => {
-      return user?.email?.endsWith('@stacksjs.com') ?? false
-    },
+    'edit-settings': (user: GateUser | null) => isVerifiedAdmin(user),
 
     /** Check if user can view dashboard */
-    'view-dashboard': (user: GateUser | null) => {
-      return user?.email?.endsWith('@stacksjs.com') ?? false
-    },
+    'view-dashboard': (user: GateUser | null) => isVerifiedAdmin(user),
 
     /**
      * Whether a user may run a configured operation on a configured host

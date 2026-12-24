@@ -1,4 +1,5 @@
 <script server>
+import { PLANS } from '~/app/Billing/plans'
 import { release, site } from '~/resources/data/site'
 
 // A page names itself by declaring these in its own server script. A page
@@ -12,12 +13,12 @@ declare const noindex: boolean | undefined
 const headTitle = typeof pageTitle !== 'undefined' && pageTitle ? pageTitle : site.title
 const headDescription = typeof pageDescription !== 'undefined' && pageDescription ? pageDescription : site.description
 const headPath = typeof canonicalPath !== 'undefined' && canonicalPath ? canonicalPath : '/'
-const isPublicOrigin = Boolean(site.url) && !/^https?:\/\/(?:localhost|127\.0\.0\.1)(?::|\/|$)/i.test(site.url)
+const isPublicOrigin = Boolean(site.url) && !/^https?:\/\/(?:(?:[\w-]+\.)*localhost|127\.0\.0\.1)(?::|\/|$)/i.test(site.url)
 const headUrl = isPublicOrigin ? `${site.url}${headPath}` : ''
 const ogImage = isPublicOrigin ? `${site.url}/brand/og.png` : '/brand/og.png'
 const isNoindex = typeof noindex !== 'undefined' && Boolean(noindex)
 const headRobots = isNoindex ? 'noindex, nofollow' : 'index, follow'
-const structuredData = !isNoindex && isPublicOrigin
+const structuredData = !isNoindex && isPublicOrigin && headPath === '/'
   ? JSON.stringify({
       '@context': 'https://schema.org',
       '@type': 'SoftwareApplication',
@@ -27,8 +28,13 @@ const structuredData = !isNoindex && isPublicOrigin
       'softwareVersion': release.version,
       'url': site.url,
       'description': site.description,
-      'offers': { '@type': 'Offer', 'price': '0', 'priceCurrency': 'USD' },
-    })
+      'offers': PLANS.map(plan => ({
+        '@type': 'Offer',
+        'name': plan.name,
+        'price': (plan.priceCents / 100).toFixed(plan.priceCents % 100 === 0 ? 0 : 2),
+        'priceCurrency': 'USD',
+      })),
+    }).replaceAll('<', '\\u003c')
   : ''
 </script>
 <meta charset="utf-8">
@@ -52,7 +58,7 @@ const structuredData = !isNoindex && isPublicOrigin
 <meta property="og:site_name" content="{{ site.name }}">
 <meta property="og:title" content="{{ headTitle }}">
 <meta property="og:description" content="{{ headDescription }}">
-@if(headUrl)
+@if(!isNoindex && headUrl)
 <meta property="og:url" content="{{ headUrl }}">
 @endif
 <meta name="twitter:card" content="summary_large_image">

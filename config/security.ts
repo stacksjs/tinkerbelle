@@ -35,10 +35,10 @@ export default {
     scale: 1,
   },
 
-  // Proxies whose forwarding headers name the client. Unset trusts loopback
-  // and private networks; list your load balancer's ranges instead when other
-  // hosts share that network, or [] when nothing sits in front of the app.
-  // trustedProxies: ['10.0.0.0/8'],
+  // Proxies whose forwarding headers name the client. Trust loopback only
+  // (the local rpx reverse proxy on the Stacks box) so clients cannot spoof
+  // X-Forwarded-For directly.
+  trustedProxies: ['127.0.0.1', '::1'],
 
   firewall: {
     enabled: true,

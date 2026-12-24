@@ -31,6 +31,9 @@ const updated = 'December 23, 2026'
     <ul>
       <li>Buying a Pro license will involve a payment provider and an email address for license delivery and device activation. This page will name the payment processor and retention details before checkout opens.</li>
     </ul>
+
+    <h2>Contact</h2>
+    <p>Questions about privacy, data requests, or lost license keys can be sent to <a href="mailto:hello@tinkerbelle.app">hello@tinkerbelle.app</a>.</p>
   </div>
 </article>
 @endsection

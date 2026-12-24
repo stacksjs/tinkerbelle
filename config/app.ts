@@ -43,7 +43,7 @@ export default {
     },
     robots: {
       // Added to the default '/api/'.
-      disallow: ['/checkout/', '/thanks'],
+      disallow: ['/checkout/', '/thanks', '/404', '/500', '/503'],
     },
   },
 } satisfies AppConfig
