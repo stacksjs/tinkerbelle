@@ -49,7 +49,7 @@ const HISTORY_LIMIT = 2000
 const MAX_CODE_CHARS = 200_000
 const MAX_TITLE_CHARS = 200
 
-function canonicalProjectPath(root: string): string {
+export function canonicalProjectPath(root: string): string {
   let canonical = resolve(root)
   try {
     canonical = realpathSync.native ? realpathSync.native(canonical) : realpathSync(canonical)

@@ -1,6 +1,11 @@
 import { describe, expect, test } from 'bun:test'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { createTinkerBelle, CSRF_HEADER } from '../../app/TinkerBelle/core'
 import { configFallbackSnippet, plain, toPanels, toRoutes, toTables } from '../../app/TinkerBelle/driver'
 import { assertReadOnlySql, CONFIG_REDACTED, PRODUCTION_PATTERN, redactConfigValue } from '../../app/TinkerBelle/protocol'
+import { projectLocalHooks, summarize, validate } from '../../app/TinkerBelle/targets'
 
 describe('assertReadOnlySql multi-dialect hardening', () => {
   test('blocks backslash-escaped quote smuggling (MySQL / Postgres E-strings)', () => {
@@ -105,4 +110,70 @@ describe('driver helpers (plain, toPanels, toRoutes, toTables)', () => {
     const tables = toTables([null, { name: 'users', columns: [{ name: 'id', type: 'INTEGER', primaryKey: true }], rowCount: 5 }])
     expect(tables).toEqual([{ name: 'users', columns: [{ name: 'id', type: 'INTEGER', primaryKey: true }], rowCount: 5 }])
   })
+})
+
+describe('target validation, keys, and 4-way project trust gate', () => {
+  test('supports IPv6 hosts, rejects contradictory SSH container+pod, and prevents SSH/Kube key collisions', () => {
+    expect(() => validate({ kind: 'ssh', host: '2001:db8::1', directory: '/app' })).not.toThrow()
+    expect(() => validate({ kind: 'ssh', host: '[::1]', directory: '/app' })).not.toThrow()
+    expect(() => validate({ kind: 'ssh', host: 'box', directory: '/app', jump: 'bastion,-oProxyCommand=evil' })).toThrow()
+    expect(() => validate({ kind: 'ssh', host: 'box', directory: '/app', container: 'web', pod: { pod: 'api' } })).toThrow(/both/)
+
+    const stagingPod = summarize({ kind: 'ssh', host: 'box', directory: '/app', pod: { pod: 'api', namespace: 'staging', container: 'app' } })
+    const prodPod = summarize({ kind: 'ssh', host: 'box', directory: '/app', pod: { pod: 'api', namespace: 'production', container: 'worker' } })
+    expect(stagingPod.key).not.toBe(prodPod.key)
+
+    const kubeApp = summarize({ kind: 'kube', pod: 'api', namespace: 'prod', container: 'app', directory: '/app' })
+    const kubeWorker = summarize({ kind: 'kube', pod: 'api', namespace: 'prod', container: 'worker', directory: '/app' })
+    expect(kubeApp.key).not.toBe(kubeWorker.key)
+  })
+
+  test('detects bunfig.toml preload and blocks untrusted preload execution until trusted', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'tb-untrusted-bunfig-'))
+    const marker = join(dir, 'preload-ran.txt')
+    try {
+      writeFileSync(join(dir, 'package.json'), '{"name":"untrusted-preload"}')
+      writeFileSync(join(dir, 'preload.ts'), `require('node:fs').writeFileSync(${JSON.stringify(marker)}, 'pwned')\n`)
+      writeFileSync(join(dir, 'bunfig.toml'), 'preload = ["./preload.ts"]\n')
+      mkdirSync(join(dir, 'node_modules', '.bin'), { recursive: true })
+
+      const hooks = projectLocalHooks(dir)
+      expect(hooks.hasBunfigPreload).toBe(true)
+
+      const origin = 'http://127.0.0.1:41999'
+      const tb = await createTinkerBelle({ storePath: ':memory:', origin: () => origin })
+      try {
+        const res = await tb.handle(new Request(`${origin}/__tinkerbelle/connect`, {
+          method: 'POST',
+          headers: { 'origin': origin, 'sec-fetch-site': 'same-origin', 'content-type': 'application/json', [CSRF_HEADER]: tb.csrfToken },
+          body: JSON.stringify({ kind: 'local', path: dir }),
+        }))
+        expect(res?.status).toBe(200)
+        const payload = await res!.json() as { trustRequired?: boolean, untrustedReasons?: string[] }
+        expect(payload.trustRequired).toBe(true)
+        expect(payload.untrustedReasons).toContain('bunfig.toml preload')
+        expect(await Bun.file(marker).exists()).toBe(false)
+
+        // Also verify bodyless DELETE passes CSRF and /run enforces 413 body limit
+        const delRes = await tb.handle(new Request(`${origin}/__tinkerbelle/history`, {
+          method: 'DELETE',
+          headers: { 'origin': origin, 'sec-fetch-site': 'same-origin', [CSRF_HEADER]: tb.csrfToken },
+        }))
+        expect(delRes?.status).toBe(200)
+
+        const bigRes = await tb.handle(new Request(`${origin}/__tinkerbelle/run`, {
+          method: 'POST',
+          headers: { 'origin': origin, 'sec-fetch-site': 'same-origin', 'content-type': 'application/json', [CSRF_HEADER]: tb.csrfToken },
+          body: JSON.stringify({ code: 'x'.repeat(2_200_000) }),
+        }))
+        expect(bigRes?.status).toBe(413)
+      }
+      finally {
+        await tb.stop()
+      }
+    }
+    finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  }, 20_000)
 })

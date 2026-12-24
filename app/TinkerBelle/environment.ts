@@ -12,9 +12,36 @@ import process from 'node:process'
  * TinkerBelle's APP_NAME, database and keys instead of its own.
  */
 
-const ENV_FILES = ['.env', '.env.local', '.env.development', '.env.development.local', '.env.production', '.env.test']
+const ENV_FILES = [
+  '.env',
+  '.env.local',
+  '.env.development',
+  '.env.development.local',
+  '.env.staging',
+  '.env.staging.local',
+  '.env.production',
+  '.env.production.local',
+  '.env.test',
+  '.env.test.local',
+]
 
 const INTERNAL_SECRET_ENV = /^(?:DOTENV_PRIVATE_KEY|DESKTOP_SIGNING_|DESKTOP_UPDATE_PRIVATE_KEY|TINKERBELLE_)/
+
+let cachedOwnKeys: Set<string> | undefined
+
+/** Variable names declared by TinkerBelle itself, cached once and safe in compiled binaries. */
+export function ownEnvKeys(): Set<string> {
+  if (!cachedOwnKeys) {
+    try {
+      const appRoot = join(import.meta.dir, '../..')
+      cachedOwnKeys = existsSync(appRoot) ? declaredEnvKeys(appRoot) : new Set()
+    }
+    catch {
+      cachedOwnKeys = new Set()
+    }
+  }
+  return cachedOwnKeys
+}
 
 /** The variable names declared in an app's env files. Names only: values are never read into anything. */
 export function declaredEnvKeys(root: string): Set<string> {
@@ -42,9 +69,15 @@ export function declaredEnvKeys(root: string): Set<string> {
 /** `base` without the variables an app declared for itself, plus `extra`. */
 export function sessionEnvironment(ownKeys: Set<string>, extra: Record<string, string | undefined> = {}, base: Record<string, string | undefined> = process.env): Record<string, string | undefined> {
   const environment: Record<string, string | undefined> = {}
+  const extraLower = process.platform === 'win32'
+    ? new Set(Object.keys(extra).map(k => k.toLowerCase()))
+    : undefined
   for (const [key, value] of Object.entries(base)) {
-    if (!ownKeys.has(key) && !INTERNAL_SECRET_ENV.test(key))
-      environment[key] = value
+    if (ownKeys.has(key) || INTERNAL_SECRET_ENV.test(key))
+      continue
+    if (extraLower?.has(key.toLowerCase()))
+      continue
+    environment[key] = value
   }
   return { ...environment, ...extra }
 }

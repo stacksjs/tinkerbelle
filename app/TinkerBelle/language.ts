@@ -126,11 +126,12 @@ function platformPackages(): string[] {
   ]
 }
 
-/** The TypeScript 7 binary to use: the project's own if it has one, else the one that ships with TinkerBelle or is on PATH. */
-export function findLanguageServer(root: string, fallbackRoot: string): string | undefined {
+/** The language server binary to use: the project's own only when trusted, else TinkerBelle's or PATH. */
+export function findLanguageServer(root: string, fallbackRoot: string, options: { allowProjectLsp?: boolean } = {}): string | undefined {
   const binaries = process.platform === 'win32' ? ['tsc.exe', 'tsgo.exe'] : ['tsc', 'tsgo']
   const binNames = process.platform === 'win32' ? ['tsgo.exe', 'tsgo.cmd'] : ['tsgo']
-  for (const base of [root, fallbackRoot]) {
+  const bases = options.allowProjectLsp === false ? [fallbackRoot] : [root, fallbackRoot]
+  for (const base of bases) {
     for (const modules of ['node_modules', 'pantry']) {
       for (const pkg of platformPackages()) {
         for (const binary of binaries) {

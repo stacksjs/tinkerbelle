@@ -1,6 +1,6 @@
 import type { KubeLocator } from './remote'
 import type { RunnerCommand } from './runner'
-import { existsSync, mkdirSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, readFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { basename, isAbsolute, join, resolve } from 'node:path'
 import process from 'node:process'
@@ -15,6 +15,8 @@ interface RemoteProject {
   directory: string
   /** A file of KEY=value lines to export first. A deployed Stacks app keeps its in `.env`. */
   envFile?: string
+  /** Boot the framework on the remote target. False gives a bare Bun session. */
+  boot?: boolean
 }
 
 export type Connection =
@@ -40,13 +42,21 @@ export class ConnectionError extends Error {}
 
 export function sandboxDirectory(): string {
   const directory = join(homedir(), '.tinkerbelle', 'sandbox')
-  mkdirSync(directory, { recursive: true })
+  mkdirSync(directory, { recursive: true, mode: 0o700 })
+  if (process.platform !== 'win32') {
+    try {
+      chmodSync(directory, 0o700)
+    }
+    catch {
+      // Ignore chmod errors on non-standard filesystems.
+    }
+  }
   return directory
 }
 
-const HOSTNAME = /^[\w.-]+$/
+const HOSTNAME = /^(?:\[[0-9a-fA-F:.%]+\]|[0-9a-fA-F:]+|[\w.-]+)$/
 const SIMPLE_NAME = /^[\w.-]+$/
-const JUMP = /^[\w.@:,-]+$/
+const JUMP = /^[\w.@:,\[\]-]+$/
 // eslint-disable-next-line no-control-regex
 const HAS_CONTROL = /[\x00-\x1F\x7F]/
 const UNSAFE_SHELL_CHARS = /[`$;|&<>\\]/
@@ -103,15 +113,22 @@ export function validate(connection: Connection): void {
 
   if (connection.kind === 'ssh') {
     if (typeof connection.host !== 'string' || !HOSTNAME.test(connection.host) || connection.host.startsWith('-'))
-      fail('The host may only contain letters, digits, dots, dashes and underscores.')
+      fail('The host may only contain letters, digits, dots, dashes, underscores, or IPv6 addresses.')
     name(connection.user, 'The user')
     if (connection.port !== undefined && (!Number.isInteger(connection.port) || connection.port < 1 || connection.port > 65535))
       fail('The port must be between 1 and 65535.')
-    if (connection.jump !== undefined && (typeof connection.jump !== 'string' || !JUMP.test(connection.jump) || connection.jump.startsWith('-')))
-      fail('The jump host is not valid.')
+    if (connection.jump !== undefined) {
+      if (typeof connection.jump !== 'string' || !JUMP.test(connection.jump) || connection.jump.startsWith('-'))
+        fail('The jump host is not valid.')
+      const hops = connection.jump.split(',')
+      if (hops.some(hop => !hop || hop.startsWith('-')))
+        fail('Each jump host hop must be non-empty and must not start with a dash.')
+    }
     if (connection.identityFile !== undefined && (typeof connection.identityFile !== 'string' || !isSafeLocalFilePath(connection.identityFile)))
       fail('Give the identity file as a safe absolute path.')
     name(connection.container, 'The container')
+    if (connection.container && connection.pod)
+      fail('An SSH target cannot specify both a Docker container and a Kubernetes pod.')
   }
   if (connection.kind === 'docker')
     requiredName(connection.container, 'The container')
@@ -140,29 +157,51 @@ export function summarize(connection: Connection): ConnectionSummary {
     return { kind: 'sandbox', label: 'Sandbox', key: 'sandbox' }
   if (connection.kind === 'local') {
     const path = resolve(connection.path)
-    return { kind: 'local', label: basename(path) || path, path, key: `local:${path}`, driver: existsSync(path) ? projectKind(path) : undefined }
+    const keyPath = process.platform === 'win32' ? path.toLowerCase() : path
+    return { kind: 'local', label: basename(path) || path, path, key: `local:${keyPath}`, driver: existsSync(path) ? projectKind(path) : undefined }
   }
 
   const label = connection.directory.replace(/\/(current|releases\/[^/]+)\/?$/, '').split('/').filter(Boolean).pop() ?? connection.directory
   if (connection.kind === 'ssh') {
     const host = `${connection.user ? `${connection.user}@` : ''}${connection.host}${connection.port ? `:${connection.port}` : ''}`
-    const inside = connection.container ? ` in ${connection.container}` : connection.pod ? ` in pod ${connection.pod.pod}` : ''
+    let inside = ''
+    if (connection.container) {
+      inside = ` in ${connection.container}`
+    }
+    else if (connection.pod) {
+      const podWhere = `${connection.pod.context ? `${connection.pod.context}/` : ''}${connection.pod.namespace ?? 'default'}/${connection.pod.pod}${connection.pod.container ? `/${connection.pod.container}` : ''}`
+      inside = ` in pod ${podWhere}`
+    }
     return { kind: 'ssh', label, path: connection.directory, where: `${host}${inside}`, key: `ssh:${host}${inside}:${connection.directory}` }
   }
   if (connection.kind === 'docker')
     return { kind: 'docker', label, path: connection.directory, where: connection.container, key: `docker:${connection.container}:${connection.directory}` }
-  const where = `${connection.context ? `${connection.context}/` : ''}${connection.namespace ?? 'default'}/${connection.pod}`
+  const where = `${connection.context ? `${connection.context}/` : ''}${connection.namespace ?? 'default'}/${connection.pod}${connection.container ? `/${connection.container}` : ''}`
   return { kind: 'kube', label, path: connection.directory, where, key: `kube:${where}:${connection.directory}` }
 }
 
-export function projectLocalHooks(root: string): { hasPinnedBun: boolean, hasDriver: boolean } {
+export function projectLocalHooks(root: string): { hasPinnedBun: boolean, hasDriver: boolean, hasBunfigPreload: boolean, isStacks: boolean } {
   const canonical = resolve(root)
   const pinned = join(canonical, 'pantry/.bin', process.platform === 'win32' ? 'bun.exe' : 'bun')
   const hasDriver = existsSync(join(canonical, '.tinkerbelle/driver.ts')) || existsSync(join(canonical, '.tinkerbelle/driver.js'))
-  return { hasPinnedBun: existsSync(pinned), hasDriver }
+  let hasBunfigPreload = false
+  const bunfigPath = join(canonical, 'bunfig.toml')
+  if (existsSync(bunfigPath)) {
+    try {
+      const content = readFileSync(bunfigPath, 'utf8')
+      hasBunfigPreload = /^\s*preload\s*=/m.test(content)
+    }
+    catch {
+      hasBunfigPreload = true
+    }
+  }
+  return { hasPinnedBun: existsSync(pinned), hasDriver, hasBunfigPreload, isStacks: projectKind(canonical) === 'stacks' }
 }
 
-export async function commandFor(connection: Connection, options: { allowProjectBun?: boolean } = {}): Promise<RunnerCommand> {
+export async function commandFor(
+  connection: Connection,
+  options: { allowProjectBun?: boolean, allowProjectBoot?: boolean, isolateBunConfig?: boolean } = {},
+): Promise<RunnerCommand> {
   validate(connection)
   if (connection.kind === 'ssh')
     return sshCommand(connection)
@@ -181,7 +220,8 @@ export async function commandFor(connection: Connection, options: { allowProject
   if (!existsSync(join(root, 'package.json')))
     throw new ConnectionError(`${root} is not a project: it has no package.json.`)
   const bun = options.allowProjectBun === false ? resolveBunExecutable() : projectBun(root)
-  return localCommand({ directory: root, boot: projectKind(root) === 'stacks', bun })
+  const boot = options.allowProjectBoot === false ? false : projectKind(root) === 'stacks'
+  return localCommand({ directory: root, boot, bun, isolateConfig: options.isolateBunConfig === true })
 }
 
 /** Whether the current host executable is itself Bun (dev/test) rather than the slim `home-app` desktop binary. */

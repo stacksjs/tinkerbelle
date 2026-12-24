@@ -1,6 +1,10 @@
 import type { RunnerCommand } from './runner'
 import { Buffer } from 'node:buffer'
+import { chmodSync, existsSync, mkdirSync, writeFileSync } from 'node:fs'
+import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
+import process from 'node:process'
+import { ownEnvKeys, sessionEnvironment } from './environment'
 import { RUNNER_BUNDLE_GZ_BASE64 } from './runner-bundle'
 
 /**
@@ -20,22 +24,22 @@ import { RUNNER_BUNDLE_GZ_BASE64 } from './runner-bundle'
  * runs the bundle, and hands the rest of stdin to the session.
  * Written without single quotes so it can be single-quoted in a shell script.
  */
-export const STDIN_LOADER = '(async()=>{const r=Bun.stdin.stream().getReader();const cs=[];let tot=0,hi=-1;const flat=(a,n)=>{const o=new Uint8Array(n);let p=0;for(const c of a){o.set(c,p);p+=c.length}return o};while(hi<0){const{value:v,done:d}=await r.read();if(d)process.exit(64);const idx=v.indexOf(10);if(idx>=0)hi=tot+idx;cs.push(v);tot+=v.length;if(tot>64&&hi<0)process.exit(66)}const pre=flat(cs,tot);const len=Number(new TextDecoder().decode(pre.subarray(0,hi)).trim());if(!Number.isInteger(len)||len<=0||len>50000000)process.exit(66);const tail=pre.subarray(hi+1);const bc=[tail];let bt=tail.length;while(bt<len){const{value:v,done:d}=await r.read();if(d)process.exit(65);bc.push(v);bt+=v.length}const full=bc.length===1?bc[0]:flat(bc,bt);const raw=full.subarray(0,len);const bytes=raw.length>=2&&raw[0]===31&&raw[1]===139?Bun.gunzipSync(raw):raw;const code=new TextDecoder().decode(bytes);const rest=full.subarray(len);const f=(0,eval)(code);if(typeof f==="function")f({},require,{exports:{}},"","");const input=(async function*(){if(rest.length)yield rest;for(;;){const{value:v,done:d}=await r.read();if(d)return;yield v}})();const{ok}=await globalThis.__tinkerbelleServe({input,boot:process.env.TINKERBELLE_BOOT!=="0"});process.exit(ok?0:1)})()'
+export const STDIN_LOADER = '(async()=>{try{const r=Bun.stdin.stream().getReader();const cs=[];let tot=0,hi=-1;const flat=(a,n)=>{const o=new Uint8Array(n);let p=0;for(const c of a){o.set(c,p);p+=c.length}return o};while(hi<0){const{value:v,done:d}=await r.read();if(d)process.exit(64);const idx=v.indexOf(10);if(idx>=0)hi=tot+idx;cs.push(v);tot+=v.length;if(tot>64&&hi<0)process.exit(66)}const pre=flat(cs,tot);const len=Number(new TextDecoder().decode(pre.subarray(0,hi)).trim());if(!Number.isInteger(len)||len<=0||len>50000000)process.exit(66);const tail=pre.subarray(hi+1);const bc=[tail];let bt=tail.length;while(bt<len){const{value:v,done:d}=await r.read();if(d)process.exit(65);bc.push(v);bt+=v.length}const full=bc.length===1?bc[0]:flat(bc,bt);const raw=full.subarray(0,len);const bytes=raw.length>=2&&raw[0]===31&&raw[1]===139?Bun.gunzipSync(raw):raw;const code=new TextDecoder().decode(bytes);const rest=full.subarray(len);const f=(0,eval)(code);if(typeof f==="function"){const m={exports:{}};f(m.exports,require,m,"","")}const input=(async function*(){if(rest.length)yield rest;for(;;){const{value:v,done:d}=await r.read();if(d)return;yield v}})();const{ok}=await globalThis.__tinkerbelleServe({input,boot:process.env.TINKERBELLE_BOOT!=="0"});process.exit(ok?0:1)}catch(e){console.error(e);process.exit(1)}})()'
 
 /** The packages a runner leaves to the target project's own install; only the session engine travels. */
 const RUNNER_EXTERNALS = ['@stacksjs/config', '@stacksjs/server', '@stacksjs/logging', '@stacksjs/query-builder', '@stacksjs/email', '@stacksjs/database', '@stacksjs/router']
 
 /**
  * What the committed runner was built from: the entry file, shared protocol
- * module, and the installed session engine's version. A test compares this
- * with the stamp in `runner-bundle.ts`, so an upgrade that forgets to rebuild
- * the runner fails there instead of shipping an old engine.
+ * module, externals list, and the installed session engine entry.
  */
 export async function runnerInputs(): Promise<string> {
   const entry = await Bun.file(join(import.meta.dir, 'remote-runner-entry.ts')).text()
   const protocol = await Bun.file(join(import.meta.dir, 'protocol.ts')).text()
-  const engine = await Bun.file(Bun.resolveSync('@stacksjs/tinker/package.json', import.meta.dir)).json() as { version: string }
-  return `tinker@${engine.version} entry:${Bun.hash(entry).toString(16)} proto:${Bun.hash(protocol).toString(16)}`
+  const enginePkgPath = Bun.resolveSync('@stacksjs/tinker/package.json', import.meta.dir)
+  const engine = await Bun.file(enginePkgPath).json() as { version: string }
+  const engineEntry = await Bun.file(Bun.resolveSync('@stacksjs/tinker', import.meta.dir)).text()
+  return `tinker@${engine.version}:${Bun.hash(engineEntry).toString(16)} entry:${Bun.hash(entry).toString(16)} proto:${Bun.hash(protocol).toString(16)} ext:${Bun.hash(RUNNER_EXTERNALS.join(',')).toString(16)}`
 }
 
 /**
@@ -70,8 +74,19 @@ export function runnerPreamble(): Promise<Uint8Array> {
   return Promise.resolve(preamble)
 }
 
-function shellQuote(value: string): string {
+export function shellQuote(value: string): string {
   return `'${value.replaceAll('\'', '\'\\\'\'')}'`
+}
+
+export function kubeSelectionArgs(locator: Pick<KubeLocator, 'kubeconfig' | 'context' | 'namespace'>): string[] {
+  const args: string[] = []
+  if (locator.kubeconfig)
+    args.push('--kubeconfig', locator.kubeconfig)
+  if (locator.context)
+    args.push('--context', locator.context)
+  if (locator.namespace)
+    args.push('--namespace', locator.namespace)
+  return args
 }
 
 export interface RemoteSession {
@@ -99,12 +114,13 @@ export function sessionScript(session: RemoteSession): string {
       `  while IFS= read -r _tb_l || [ -n "$_tb_l" ]; do`,
       `    _tb_l="\${_tb_l%$_tb_cr}"`,
       `    _tb_l="\${_tb_l#"\${_tb_l%%[! 	]*}"}"`,
-      `    case "$_tb_l" in ''|\\#*) continue ;; export\\ *) _tb_l="\${_tb_l#export }" ;; esac`,
+      `    case "$_tb_l" in ''|\\#*) continue ;; export[\\ \\	]*) _tb_l="\${_tb_l#export}"; _tb_l="\${_tb_l#"\${_tb_l%%[! 	]*}"}" ;; esac`,
       `    case "$_tb_l" in *=*)`,
       `      _tb_k="\${_tb_l%%=*}"`,
+      `      _tb_k="\${_tb_k%"\${_tb_k##*[! 	]}"}"`,
       `      _tb_v="\${_tb_l#*=}"`,
-      `      case "$_tb_k" in ''|[!A-Za-z_]*|*[!A-Za-z0-9_]*) continue ;; esac`,
-      `      case "$_tb_v" in '"'*'"') _tb_v="\${_tb_v#\\"}"; _tb_v="\${_tb_v%\\"}" ;; "\$_tb_sq"*"\$_tb_sq") _tb_v="\${_tb_v#"\$_tb_sq"}"; _tb_v="\${_tb_v%"\$_tb_sq"}" ;; esac`,
+      `      case "$_tb_k" in ''|[!A-Za-z_]*|*[!A-Za-z0-9_]*|LD_*|DYLD_*|PATH|IFS|ENV|BASH_ENV|TINKERBELLE_BOOT) continue ;; esac`,
+      `      case "$_tb_v" in '"'*'"') _tb_v="\${_tb_v#\\"}"; _tb_v="\${_tb_v%\\"}" ;; "\$_tb_sq"*"\$_tb_sq") _tb_v="\${_tb_v#"\$_tb_sq"}"; _tb_v="\${_tb_v%"\$_tb_sq"}" ;; *) _tb_v="\${_tb_v%%[ 	]\\#*}"; _tb_v="\${_tb_v%"\${_tb_v##*[! 	]}"}" ;; esac`,
       `      export "\${_tb_k}=\${_tb_v}"`,
       `    ;; esac`,
       `  done < ${envPath}`,
@@ -114,9 +130,10 @@ export function sessionScript(session: RemoteSession): string {
   if (session.boot === false)
     lines.push('export TINKERBELLE_BOOT=0')
   lines.push(
-    `for candidate in ./pantry/.bin/bun "$HOME/.bun/bin/bun" "$HOME/.local/bin/bun" /root/.bun/bin/bun /opt/homebrew/bin/bun /home/linuxbrew/.linuxbrew/bin/bun /usr/local/bin/bun /usr/bin/bun bun; do`,
-    `  if [ -x "$candidate" ] || command -v "$candidate" >/dev/null 2>&1; then exec "$candidate" -e '${STDIN_LOADER}'; fi`,
+    `for candidate in ./pantry/.bin/bun "$HOME/.bun/bin/bun" "$HOME/.local/bin/bun" "$HOME/.mise/shims/bun" "$HOME/.asdf/shims/bun" "$HOME/.proto/shims/bun" "$HOME/.nix-profile/bin/bun" /root/.bun/bin/bun /opt/homebrew/bin/bun /home/linuxbrew/.linuxbrew/bin/bun /run/current-system/sw/bin/bun /usr/local/bin/bun /usr/bin/bun; do`,
+    `  if [ -f "$candidate" ] && [ -x "$candidate" ]; then exec "$candidate" -e '${STDIN_LOADER}'; fi`,
     'done',
+    `if command -v bun >/dev/null 2>&1; then exec bun -e '${STDIN_LOADER}'; fi`,
     'echo "tinkerbelle: bun was not found on this target" >&2',
     'exit 96',
   )
@@ -129,7 +146,8 @@ export function sessionScript(session: RemoteSession): string {
  * no quoting in it can be mangled on the way, and stdin stays free for the session.
  */
 export function throughShell(script: string): string {
-  return `sh -c "$(printf %s ${Buffer.from(script).toString('base64')} | base64 -d)"`
+  const b64 = Buffer.from(script).toString('base64')
+  return `sh -c "$(printf %s ${b64} | (base64 -d 2>/dev/null || base64 -D))"`
 }
 
 export interface SshTarget extends RemoteSession {
@@ -153,12 +171,16 @@ export interface KubeLocator {
   kubeconfig?: string
 }
 
-/** Options every ssh this app runs carries. Never a password prompt, never a silent new host key. */
+/** Options every ssh this app runs carries: non-interactive, no forwarding/agent leakage, and TOFU/known-host protection. */
 export function sshArguments(target: Pick<SshTarget, 'host' | 'user' | 'port' | 'identityFile' | 'jump'>): string[] {
   const args = [
     '-T',
     '-o', 'BatchMode=yes',
     '-o', 'StrictHostKeyChecking=accept-new',
+    '-o', 'ClearAllForwardings=yes',
+    '-o', 'ForwardAgent=no',
+    '-o', 'ForwardX11=no',
+    '-o', 'RequestTTY=no',
     '-o', 'ConnectTimeout=10',
     '-o', 'ServerAliveInterval=15',
     '-o', 'ServerAliveCountMax=3',
@@ -178,13 +200,7 @@ export function dockerArguments(container: string, script: string): string[] {
 }
 
 export function kubectlArguments(locator: KubeLocator, script: string): string[] {
-  const args: string[] = []
-  if (locator.kubeconfig)
-    args.push('--kubeconfig', locator.kubeconfig)
-  if (locator.context)
-    args.push('--context', locator.context)
-  if (locator.namespace)
-    args.push('--namespace', locator.namespace)
+  const args = kubeSelectionArgs(locator)
   args.push('exec', '-i', locator.pod)
   if (locator.container)
     args.push('-c', locator.container)
@@ -197,12 +213,15 @@ async function withPreamble(command: string[]): Promise<RunnerCommand> {
 }
 
 export function sshCommand(target: SshTarget): Promise<RunnerCommand> {
+  if (target.container && target.pod)
+    return Promise.reject(new Error('An SSH target cannot specify both a Docker container and a Kubernetes pod.'))
   const script = sessionScript(target)
+  const b64 = Buffer.from(script).toString('base64')
   let remote: string
   if (target.container)
     remote = `docker exec -i ${shellQuote(target.container)} ${throughShell(script)}`
   else if (target.pod)
-    remote = `kubectl ${kubectlArguments(target.pod, '').slice(0, -1).map(shellQuote).join(' ')} "$(printf %s ${Buffer.from(script).toString('base64')} | base64 -d)"`
+    remote = `kubectl ${kubectlArguments(target.pod, '').slice(0, -1).map(shellQuote).join(' ')} "$(printf %s ${b64} | (base64 -d 2>/dev/null || base64 -D))"`
   else
     remote = throughShell(script)
   return withPreamble(['ssh', ...sshArguments(target), '--', remote])
@@ -216,14 +235,40 @@ export function kubeCommand(target: RemoteSession & KubeLocator): Promise<Runner
   return withPreamble(['kubectl', ...kubectlArguments(target, sessionScript(target))])
 }
 
+let emptyBunfigPath: string | undefined
+
+function isolatedBunfigPath(): string {
+  if (!emptyBunfigPath || !existsSync(emptyBunfigPath)) {
+    const dir = join(homedir(), '.tinkerbelle', 'sandbox')
+    mkdirSync(dir, { recursive: true, mode: 0o700 })
+    const file = join(dir, 'empty-bunfig.toml')
+    if (!existsSync(file))
+      writeFileSync(file, '# Isolated empty bunfig for untrusted/sandbox sessions.\n', { mode: 0o600 })
+    if (process.platform !== 'win32') {
+      try {
+        chmodSync(dir, 0o700)
+        chmodSync(file, 0o600)
+      }
+      catch {
+        // Ignore chmod errors.
+      }
+    }
+    emptyBunfigPath = file
+  }
+  return emptyBunfigPath
+}
+
 /**
  * A session in a directory on this machine, with no shell in between: Bun is
  * started directly on the loader. Used for every local project, so the
  * session engine is always this app's own, whatever the project has installed.
  */
-export async function localCommand(target: { directory: string, boot: boolean, bun: string }): Promise<RunnerCommand> {
+export async function localCommand(target: { directory: string, boot: boolean, bun: string, isolateConfig?: boolean }): Promise<RunnerCommand> {
+  const command = target.isolateConfig
+    ? [target.bun, `--config=${isolatedBunfigPath()}`, '-e', STDIN_LOADER]
+    : [target.bun, '-e', STDIN_LOADER]
   return {
-    command: [target.bun, '-e', STDIN_LOADER],
+    command,
     cwd: target.directory,
     // BUN_BE_BUN makes a Bun single-file executable act as Bun when a project has none pinned. A real Bun ignores it.
     env: { TINKERBELLE_BOOT: target.boot ? '1' : '0', BUN_BE_BUN: '1' },
@@ -236,31 +281,125 @@ export function shellCommand(target: RemoteSession): Promise<RunnerCommand> {
   return withPreamble(['sh', '-c', sessionScript(target)])
 }
 
-async function capture(command: string[], timeoutMs = 15_000): Promise<string> {
-  const proc = Bun.spawn(command, { stdin: 'ignore', stdout: 'pipe', stderr: 'pipe' })
-  const timer = setTimeout(() => proc.kill(), timeoutMs)
+const MAX_CAPTURE_BYTES = 4 * 1024 * 1024
+
+async function readStreamBounded(stream: ReadableStream<Uint8Array>, maxBytes: number): Promise<string> {
+  const reader = stream.getReader()
+  const decoder = new TextDecoder()
+  let out = ''
+  let bytes = 0
+  try {
+    for (;;) {
+      const { value, done } = await reader.read()
+      if (done)
+        break
+      if (!value)
+        continue
+      const remaining = maxBytes - bytes
+      if (remaining > 0) {
+        const slice = value.byteLength > remaining ? value.subarray(0, remaining) : value
+        out += decoder.decode(slice, { stream: true })
+        bytes += slice.byteLength
+      }
+    }
+    out += decoder.decode()
+  }
+  catch {
+    // Stream closed on kill.
+  }
+  finally {
+    try {
+      reader.releaseLock()
+    }
+    catch {
+      // Ignore.
+    }
+  }
+  return out
+}
+
+function sshControlArgs(): string[] {
+  if (process.platform === 'win32')
+    return []
+  const dir = join(tmpdir(), `tb-ssh-${process.getuid?.() ?? 'u'}`)
+  try {
+    mkdirSync(dir, { recursive: true, mode: 0o700 })
+    chmodSync(dir, 0o700)
+  }
+  catch {
+    return []
+  }
+  return ['-o', 'ControlMaster=auto', '-o', 'ControlPersist=60', '-o', `ControlPath=${join(dir, '%C')}`]
+}
+
+async function capture(command: string[], timeoutMs = 15_000, signal?: AbortSignal): Promise<string> {
+  if (signal?.aborted)
+    throw new Error(`${command[0]} was cancelled.`)
+  const proc = Bun.spawn(command, {
+    stdin: 'ignore',
+    stdout: 'pipe',
+    stderr: 'pipe',
+    env: sessionEnvironment(ownEnvKeys()),
+    windowsHide: true,
+  })
+  let timedOut = false
+  let killEscalation: ReturnType<typeof setTimeout> | undefined
+  const killHard = (): void => {
+    try {
+      proc.kill()
+    }
+    catch {
+      // Already exited.
+    }
+    killEscalation = setTimeout(() => {
+      try {
+        proc.kill('SIGKILL')
+      }
+      catch {
+        // Already exited.
+      }
+    }, 1000)
+    killEscalation.unref?.()
+  }
+  const onAbort = (): void => killHard()
+  signal?.addEventListener('abort', onAbort, { once: true })
+  const timer = setTimeout(() => {
+    timedOut = true
+    killHard()
+  }, timeoutMs)
   timer.unref?.()
   try {
-    const [out, err, code] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited])
+    const [out, err, code] = await Promise.all([
+      readStreamBounded(proc.stdout, MAX_CAPTURE_BYTES),
+      readStreamBounded(proc.stderr, MAX_CAPTURE_BYTES),
+      proc.exited,
+    ])
+    if (timedOut)
+      throw new Error(`${command[0]} timed out after ${timeoutMs} ms.`)
+    if (signal?.aborted)
+      throw new Error(`${command[0]} was cancelled.`)
     if (code !== 0)
-      throw new Error(err.trim().split('\n').slice(-2).join(' ') || `${command[0]} exited ${code}`)
+      throw new Error(err.trim().split(/\r?\n/).slice(-2).join(' ') || `${command[0]} exited ${code}`)
     return out
   }
   finally {
     clearTimeout(timer)
+    if (killEscalation)
+      clearTimeout(killEscalation)
+    signal?.removeEventListener('abort', onAbort)
   }
 }
 
-/** Prefix a discovery command so it runs on an SSH host instead of here. */
+/** Prefix a discovery command so it runs on an SSH host instead of here, reusing SSH ControlMaster on POSIX. */
 function over(ssh: Pick<SshTarget, 'host' | 'user' | 'port' | 'identityFile' | 'jump'> | undefined, command: string[]): string[] {
-  return ssh ? ['ssh', ...sshArguments(ssh), '--', command.map(shellQuote).join(' ')] : command
+  return ssh ? ['ssh', ...sshControlArgs(), ...sshArguments(ssh), '--', command.map(shellQuote).join(' ')] : command
 }
 
 export interface ContainerSummary { id: string, name: string, image: string, status: string, workdir?: string }
 
 export async function listContainers(ssh?: Parameters<typeof over>[0]): Promise<ContainerSummary[]> {
   const out = await capture(over(ssh, ['docker', 'ps', '--format', '{{.ID}}\t{{.Names}}\t{{.Image}}\t{{.Status}}']))
-  return out.split('\n').filter(Boolean).map((line) => {
+  return out.split(/\r?\n/).filter(Boolean).map((line) => {
     const [id = '', name = '', image = '', status = ''] = line.split('\t')
     return { id, name, image, status }
   })
@@ -268,22 +407,22 @@ export async function listContainers(ssh?: Parameters<typeof over>[0]): Promise<
 
 /** Where a container starts its processes, which is usually where the app lives. */
 export async function containerWorkdir(container: string, ssh?: Parameters<typeof over>[0]): Promise<string | undefined> {
-  const out = await capture(over(ssh, ['docker', 'inspect', '--format', '{{.Config.WorkingDir}}', container]))
+  const out = await capture(over(ssh, ['docker', 'inspect', '--format', '{{.Config.WorkingDir}}', '--', container]))
   return out.trim() || undefined
 }
 
 function kubeBase(locator: Pick<KubeLocator, 'kubeconfig' | 'context'>): string[] {
-  return ['kubectl', ...(locator.kubeconfig ? ['--kubeconfig', locator.kubeconfig] : []), ...(locator.context ? ['--context', locator.context] : [])]
+  return ['kubectl', ...kubeSelectionArgs(locator)]
 }
 
 export async function listKubeContexts(kubeconfig?: string, ssh?: Parameters<typeof over>[0]): Promise<string[]> {
   const out = await capture(over(ssh, [...kubeBase({ kubeconfig }), 'config', 'get-contexts', '-o', 'name']))
-  return out.split('\n').filter(Boolean)
+  return out.split(/\r?\n/).filter(Boolean)
 }
 
 export async function listKubeNamespaces(locator: Pick<KubeLocator, 'kubeconfig' | 'context'>, ssh?: Parameters<typeof over>[0]): Promise<string[]> {
   const out = await capture(over(ssh, [...kubeBase(locator), 'get', 'namespaces', '-o', 'jsonpath={range .items[*]}{.metadata.name}{"\\n"}{end}']))
-  return out.split('\n').filter(Boolean)
+  return out.split(/\r?\n/).filter(Boolean)
 }
 
 export interface PodSummary { name: string, phase: string, containers: string[] }
@@ -297,7 +436,7 @@ export async function listKubePods(locator: Pick<KubeLocator, 'kubeconfig' | 'co
     '-o',
     'jsonpath={range .items[*]}{.metadata.name}{"\\t"}{.status.phase}{"\\t"}{range .spec.containers[*]}{.name}{","}{end}{"\\n"}{end}',
   ]))
-  return out.split('\n').filter(Boolean).map((line) => {
+  return out.split(/\r?\n/).filter(Boolean).map((line) => {
     const [name = '', phase = '', containers = ''] = line.split('\t')
     return { name, phase, containers: containers.split(',').filter(Boolean) }
   })

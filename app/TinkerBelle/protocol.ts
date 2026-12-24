@@ -643,23 +643,35 @@ function validateReadOnlyTokens(lexed: SqlLexResult): void {
 }
 
 const SQL_LEX_MODES: ReadonlyArray<SqlLexMode> = [
-  // SQLite / ANSI SQL
-  { hashComment: false, backslashEscape: false, nestedBlockComments: false, dollarQuoting: false },
-  // PostgreSQL standard
+  // Standard / PostgreSQL (dollar-quoted strings + nested block comments)
   { hashComment: false, backslashEscape: false, nestedBlockComments: true, dollarQuoting: true },
+  // SQLite / ANSI (flat block comments, dollar-quoted strings allowed)
+  { hashComment: false, backslashEscape: false, nestedBlockComments: false, dollarQuoting: true },
   // PostgreSQL E'...' backslash strings
   { hashComment: false, backslashEscape: true, nestedBlockComments: true, dollarQuoting: true },
-  // MySQL default (hash comments + backslash escapes, no nested comments or dollar quoting)
-  { hashComment: true, backslashEscape: true, nestedBlockComments: false, dollarQuoting: false },
+  // MySQL default (hash comments + backslash escapes)
+  { hashComment: true, backslashEscape: true, nestedBlockComments: false, dollarQuoting: true },
 ]
 
 export function assertReadOnlySql(query: string): void {
-  // Always validate against ANSI/SQLite first; when dialect-sensitive syntax appears (`#`, `\`, `/*`, `$`),
-  // require EVERY supported SQL dialect lexing mode to pass so dialect confusion cannot smuggle writes.
+  // Always validate primary ANSI/Postgres lexing first; when dialect-sensitive syntax appears (`#`, `\`, `/*`, `$`),
+  // validate across all dialect modes so dialect confusion cannot smuggle mutating SQL.
   validateReadOnlyTokens(tokenizeSqlForGuard(query, SQL_LEX_MODES[0]!))
   if (/[#\\$]/.test(query) || query.includes('/*')) {
     for (let i = 1; i < SQL_LEX_MODES.length; i++)
       validateReadOnlyTokens(tokenizeSqlForGuard(query, SQL_LEX_MODES[i]!))
+  }
+  // On SQLite/MySQL, `$tag$` is an identifier/parameter rather than a string delimiter (`SELECT $a$; DELETE FROM users -- $a$`).
+  // Reject queries where disabling dollar-quoting exposes a mutating verb, mutating function, or statement after `;`.
+  if (query.includes('$')) {
+    const noDollar = tokenizeSqlForGuard(query, { hashComment: false, backslashEscape: false, nestedBlockComments: false, dollarQuoting: false })
+    for (let i = 0; i < noDollar.tokens.length; i++) {
+      const tok = noDollar.tokens[i]!
+      if (SQL_WRITE_VERBS.has(tok) && !isBenignWriteVerbToken(noDollar.tokens, i, 0))
+        throw new Error(`Read-only mode rejects mutating SQL verb inside dollar-delimited text: ${tok}`)
+      if (MUTATING_SQL_FUNCTIONS.has(tok) && noDollar.tokens[i + 1] === '(')
+        throw new Error(`Read-only mode rejects mutating SQL function inside dollar-delimited text: ${tok}()`)
+    }
   }
 }
 

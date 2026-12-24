@@ -63,16 +63,32 @@ describe('the stdin loader', () => {
 })
 
 describe('transport command lines', () => {
-  test('ssh never prompts and never takes a changed host key', () => {
+  test('ssh never prompts, disables forwarding/agent, and enforces host key policy', () => {
     const args = sshArguments({ host: 'box.example', user: 'deploy', port: 2222, identityFile: '/k/id', jump: 'bastion' })
-    expect(args).toEqual(['-T', '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=accept-new', '-o', 'ConnectTimeout=10', '-o', 'ServerAliveInterval=15', '-o', 'ServerAliveCountMax=3', '-p', '2222', '-i', '/k/id', '-o', 'IdentitiesOnly=yes', '-J', 'bastion', 'deploy@box.example'])
+    expect(args).toEqual([
+      '-T',
+      '-o', 'BatchMode=yes',
+      '-o', 'StrictHostKeyChecking=accept-new',
+      '-o', 'ClearAllForwardings=yes',
+      '-o', 'ForwardAgent=no',
+      '-o', 'ForwardX11=no',
+      '-o', 'RequestTTY=no',
+      '-o', 'ConnectTimeout=10',
+      '-o', 'ServerAliveInterval=15',
+      '-o', 'ServerAliveCountMax=3',
+      '-p', '2222',
+      '-i', '/k/id',
+      '-o', 'IdentitiesOnly=yes',
+      '-J', 'bastion',
+      'deploy@box.example',
+    ])
   })
 
   test('an ssh session is one remote word-safe command carrying the runner on stdin', async () => {
     const built = await sshCommand({ host: 'box', directory: '/var/www/app/current', envFile: '.env' })
     expect(built.command[0]).toBe('ssh')
     expect(built.command.at(-2)).toBe('--')
-    expect(built.command.at(-1)).toMatch(/^sh -c "\$\(printf %s [A-Za-z0-9+/=]+ \| base64 -d\)"$/)
+    expect(built.command.at(-1)).toMatch(/^sh -c "\$\(printf %s [A-Za-z0-9+/=]+ \| \(base64 -d 2>\/dev\/null \|\| base64 -D\)\)"$/)
     expect(built.preamble!.length).toBeGreaterThan(1000)
   })
 
