@@ -520,7 +520,7 @@ export async function runHomeWebviewApp(options: RunHomeWebviewOptions): Promise
         const langRes = await fetch(`${origin}/__tinkerbelle/language`, {
           method: 'POST',
           headers: csrfHeaders,
-          body: JSON.stringify({ action: 'diagnostics', text: 'const x = 1' }),
+          body: JSON.stringify({ op: 'diagnostics', text: 'const x = 1' }),
         })
         if (langRes.status !== 200)
           throw new Error(`language endpoint check failed: status=${langRes.status} body=${await langRes.text()}`)
