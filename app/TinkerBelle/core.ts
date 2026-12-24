@@ -398,7 +398,15 @@ export async function createTinkerBelle(options: TinkerBelleOptions): Promise<Ti
 
       const summary = summarize(target)
       try {
-        store.touchConnection({ key: summary.key, kind: summary.kind, label: summary.label, path: summary.path, where: summary.where, spec: target })
+        store.touchConnection({
+          key: summary.key,
+          kind: summary.kind,
+          label: summary.label,
+          path: summary.path,
+          where: summary.where,
+          ...(environment ? { environment } : {}),
+          spec: target,
+        })
       }
       catch {
         // Do not tear down a healthy connection if recent-history persistence hits a transient SQLite error.
@@ -449,16 +457,31 @@ export async function createTinkerBelle(options: TinkerBelleOptions): Promise<Ti
 
   // MCP: off until the person turns it on, and behind a token of its own.
   const mcpHost: McpHost = {
-    current: () => connection ? { connection, environment: environmentOf } : undefined,
+    current: () => connection ? { connection, environment: environmentOf, running: Boolean(runner?.running) } : undefined,
     open: async (key) => {
       if (key === 'sandbox')
         return openConnection({ kind: 'sandbox' })
-      const known = store.recentConnections(50).find(item => item.key === key)
+      const known = store.connectionByKey(key)
       if (!known?.spec)
         throw new ConnectionError(`No connection named ${key}. Call list_connections for the keys.`)
       if ((known.spec as Connection).kind !== 'local')
         await licensing.require('remote')
       return openConnection(known.spec as Connection)
+    },
+    disconnect: async () => {
+      openGeneration++
+      const prevRunner = runner
+      language?.stop()
+      language = undefined
+      runner = undefined
+      connection = undefined
+      models = []
+      driverName = ''
+      driverNote = ''
+      environmentOf = ''
+      pendingTrust = null
+      if (prevRunner)
+        await prevRunner.stop().catch(() => {})
     },
     run: (code, onFrame, runOpts) => {
       if (!runner?.running)
@@ -1190,7 +1213,7 @@ export async function createTinkerBelle(options: TinkerBelleOptions): Promise<Ti
     }
 
     if ((path === '/__tinkerbelle/ai/suggest' || path === '/__tinkerbelle/ai/ask') && request.method === 'POST') {
-      const parsed = await readJsonBody<{ before?: unknown, after?: unknown, messages?: unknown, code?: unknown }>(request)
+      const parsed = await readJsonBody<{ before?: unknown, after?: unknown, messages?: unknown, code?: unknown, errorContext?: unknown }>(request)
       if (!parsed.ok)
         return json({ error: parsed.error }, parsed.status)
       const body = parsed.value
@@ -1205,7 +1228,13 @@ export async function createTinkerBelle(options: TinkerBelleOptions): Promise<Ti
         }
         if (!Array.isArray(body.messages) || !body.messages.every(item => item && typeof item === 'object' && typeof (item as ChatMessage).content === 'string'))
           return json({ error: 'Send the conversation.' }, 400)
-        return json(await assistant.ask({ messages: body.messages as ChatMessage[], code: typeof body.code === 'string' ? body.code : '', models, signal: request.signal }))
+        return json(await assistant.ask({
+          messages: body.messages as ChatMessage[],
+          code: typeof body.code === 'string' ? body.code : '',
+          ...(typeof body.errorContext === 'string' && body.errorContext.trim() ? { errorContext: body.errorContext } : {}),
+          models,
+          signal: request.signal,
+        }))
       }
       catch (error) {
         if (error instanceof ProRequired)
@@ -1263,7 +1292,7 @@ export async function createTinkerBelle(options: TinkerBelleOptions): Promise<Ti
               follow?.stop()
             }
           }
-          follow = followLog(command, send)
+          follow = followLog(command, send, { isRuntimeLogs: from === 'runtime' })
           follows.add(follow)
           if (aborted)
             follow.stop()

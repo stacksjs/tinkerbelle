@@ -66,9 +66,10 @@ export const CODE_FONTS: Record<Preferences['codeFont'], string> = {
 /** A line's height as a multiple of the code size. */
 export const LINE_HEIGHTS: Record<Preferences['lineHeight'], number> = { compact: 1.45, normal: 1.7, relaxed: 1.95 }
 
-/** The editor's size and typeface as CSS variables, for the element the editor sits in. */
+  /** The editor's size and typeface as CSS variables, for the element the editor sits in. */
 export function editorStyle(preferences: Pick<Preferences, 'fontSize' | 'codeFont' | 'lineHeight'>): string {
-  const size = preferences.fontSize
+  const raw = typeof preferences.fontSize === 'number' && Number.isFinite(preferences.fontSize) ? preferences.fontSize : DEFAULT_PREFERENCES.fontSize
+  const size = Math.min(FONT_SIZE.max, Math.max(FONT_SIZE.min, Math.round(raw)))
   const line = Math.round(size * (LINE_HEIGHTS[preferences.lineHeight] ?? LINE_HEIGHTS.normal))
   return `--tb-code-size: ${size}px; --tb-code-line: ${line}px; --tb-code-font: ${CODE_FONTS[preferences.codeFont] ?? CODE_FONTS.default}`
 }
@@ -88,16 +89,19 @@ function flag(value: unknown, fallback: boolean): boolean {
  * leave a preference in a state the windows do not understand.
  */
 export function mergePreferences(current: Partial<Preferences> | null | undefined, changes: unknown = {}): Preferences {
-  const base = { ...DEFAULT_PREFERENCES, ...(current ?? {}) }
-  const next = (changes && typeof changes === 'object' ? changes : {}) as Record<string, unknown>
-  const size = typeof next.fontSize === 'number' && Number.isFinite(next.fontSize) ? next.fontSize : Number(base.fontSize)
+  const base = { ...DEFAULT_PREFERENCES, ...(current && typeof current === 'object' && !Array.isArray(current) ? current : {}) }
+  const next = (changes && typeof changes === 'object' && !Array.isArray(changes) ? changes : {}) as Record<string, unknown>
+  const baseSize = typeof base.fontSize === 'number' && Number.isFinite(base.fontSize) ? base.fontSize : DEFAULT_PREFERENCES.fontSize
+  const size = typeof next.fontSize === 'number' && Number.isFinite(next.fontSize) ? next.fontSize : baseSize
+  const nextTab = typeof next.tabSize === 'number' && Number.isFinite(next.tabSize) ? next.tabSize : undefined
+  const baseTab = typeof base.tabSize === 'number' && Number.isFinite(base.tabSize) ? base.tabSize : undefined
   return {
     theme: oneOf(['system', 'light', 'dark'] as const, next.theme, base.theme, DEFAULT_PREFERENCES.theme),
     startup: oneOf(['sandbox', 'last', 'nothing'] as const, next.startup, base.startup, DEFAULT_PREFERENCES.startup),
-    fontSize: Number.isFinite(size) ? Math.min(FONT_SIZE.max, Math.max(FONT_SIZE.min, Math.round(size))) : DEFAULT_PREFERENCES.fontSize,
+    fontSize: Math.min(FONT_SIZE.max, Math.max(FONT_SIZE.min, Math.round(size))),
     codeFont: oneOf(['default', 'sf-mono', 'menlo', 'jetbrains-mono', 'fira-code'] as const, next.codeFont, base.codeFont, DEFAULT_PREFERENCES.codeFont),
     lineHeight: oneOf(['compact', 'normal', 'relaxed'] as const, next.lineHeight, base.lineHeight, DEFAULT_PREFERENCES.lineHeight),
-    tabSize: oneOf([2, 4, 8] as const, Number(next.tabSize), Number(base.tabSize), DEFAULT_PREFERENCES.tabSize),
+    tabSize: oneOf([2, 4, 8] as const, nextTab, baseTab, DEFAULT_PREFERENCES.tabSize),
     indentWith: oneOf(['spaces', 'tabs'] as const, next.indentWith, base.indentWith, DEFAULT_PREFERENCES.indentWith),
     lineNumbers: flag(next.lineNumbers, flag(base.lineNumbers, DEFAULT_PREFERENCES.lineNumbers)),
     inlineProblems: flag(next.inlineProblems, flag(base.inlineProblems, DEFAULT_PREFERENCES.inlineProblems)),

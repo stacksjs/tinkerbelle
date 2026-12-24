@@ -36,6 +36,8 @@ export interface Entitlements {
   buildDate: string
   /** The app's website, where its changelog, pricing and legal pages are. */
   site: string
+  /** Non-fatal diagnostic message if standing or release check hit a transient error. */
+  error?: string
 }
 
 interface LicenseClient {
@@ -62,21 +64,26 @@ export interface LicensingOptions {
 
 export class ProRequired extends Error {
   constructor(public feature: ProFeature) {
-    super(`${PRO_FEATURES[feature]} need a TinkerBelle Pro license. Local projects and the sandbox are free.`)
+    const label = PRO_FEATURES[feature]
+    const verb = feature === 'mcp' ? 'needs' : 'need'
+    super(`${label} ${verb} a TinkerBelle Pro license. Local projects and the sandbox are free.`)
     this.name = 'ProRequired'
   }
 }
 
 export class Licensing {
   private client: Promise<LicenseClient | null> | undefined
-  private cached: { at: number, value: Entitlements } | undefined
+  private cached: { at: number, ttlMs: number, value: Entitlements } | undefined
+  private lastVerifiedStanding: Standing | null = null
   private inflightEntitlements: Promise<Entitlements> | undefined
+  private generation = 0
 
   constructor(private store: Store, private secrets: SecretStore, private options: LicensingOptions = {}) {}
 
   /** A random id made once for this install. Only its hash is ever sent. */
   deviceId(): string {
-    let id = this.store.setting<string>('device.id', '')
+    const raw = this.store.setting<unknown>('device.id', '')
+    let id = typeof raw === 'string' && raw.trim().length >= 8 ? raw.trim() : ''
     if (!id) {
       id = crypto.randomUUID()
       this.store.setSetting('device.id', id)
@@ -118,28 +125,39 @@ export class Licensing {
 
   /** What the app may do. Cheap to call: the answer is kept for a minute. */
   async entitlements(fresh = false): Promise<Entitlements> {
-    if (!fresh && this.cached && Date.now() - this.cached.at < 60_000)
+    if (!fresh && this.cached && Date.now() - this.cached.at < this.cached.ttlMs)
       return this.cached.value
     if (!fresh && this.inflightEntitlements)
       return this.inflightEntitlements
+    if (fresh)
+      this.generation++
+    const myGen = this.generation
     const work = (async () => {
       const base = { version: VERSION, buildDate: this.options.buildDate ?? BUILD_DATE, site: SITE }
       let standing: Standing | null = null
+      let transientError: string | undefined
       try {
         const client = await this.load()
         if (client)
           standing = await client.standing()
+        if (standing?.pro)
+          this.lastVerifiedStanding = standing
+        else if (standing && !standing.pro)
+          this.lastVerifiedStanding = null
       }
-      catch {
-        standing = null
+      catch (error) {
+        transientError = error instanceof Error ? error.message : 'Could not check license status.'
+        // Preserve previously verified offline standing on transient errors rather than locking out Pro users for 60s.
+        standing = this.lastVerifiedStanding ? { ...this.lastVerifiedStanding, offline: true } : null
       }
       const openBeta = this.options.openBeta ?? PRO_OPEN_BETA
       const value: Entitlements = standing?.pro
-        ? { ...base, pro: true, source: 'license', standing }
+        ? { ...base, pro: true, source: 'license', standing, ...(transientError ? { error: transientError } : {}) }
         : openBeta
-          ? { ...base, pro: true, source: 'beta', standing }
-          : { ...base, pro: false, source: 'none', standing }
-      this.cached = { at: Date.now(), value }
+          ? { ...base, pro: true, source: 'beta', standing, ...(transientError ? { error: transientError } : {}) }
+          : { ...base, pro: false, source: 'none', standing, ...(transientError ? { error: transientError } : {}) }
+      if (myGen === this.generation)
+        this.cached = { at: Date.now(), ttlMs: transientError ? 5_000 : 60_000, value }
       return value
     })()
     this.inflightEntitlements = work
@@ -164,15 +182,24 @@ export class Licensing {
       client = await this.load()
     }
     catch (error) {
-      return { ok: false, reason: 'network', message: error instanceof Error ? error.message : 'Could not initialize the license client.' }
+      return { ok: false, reason: 'unavailable', message: error instanceof Error ? error.message : 'Could not initialize the license client.' }
     }
-    if (!client)
-      return { ok: false, reason: 'not-open', message: 'Licenses are not on sale yet. Every feature is open during the beta.' }
+    if (!client) {
+      const openBeta = this.options.openBeta ?? PRO_OPEN_BETA
+      return {
+        ok: false,
+        reason: 'not-open',
+        message: openBeta
+          ? 'Licenses are not on sale yet. Every feature is open during the beta.'
+          : 'License activation is not configured in this build.',
+      }
+    }
     const trimmed = key.trim()
     if (!trimmed)
       return { ok: false, reason: 'empty', message: 'Enter your license key.' }
     try {
       const result = await client.activate(trimmed, { id: this.deviceId(), name: hostname(), platform: process.platform, appVersion: VERSION })
+      this.generation++
       this.cached = undefined
       if (!result.ok)
         return result
@@ -185,14 +212,18 @@ export class Licensing {
 
   /** Give this device's slot back, so the license can be used on another one. */
   async release(): Promise<Entitlements> {
+    let releaseError: string | undefined
     try {
       const client = await this.load()
-      await client?.release().catch(() => {})
+      await client?.release()
     }
-    catch {
-      // Ignore client load errors when releasing.
+    catch (error) {
+      releaseError = error instanceof Error ? error.message : 'Could not release this device on the license server.'
     }
+    this.generation++
+    this.lastVerifiedStanding = null
     this.cached = undefined
-    return this.entitlements(true)
+    const next = await this.entitlements(true)
+    return releaseError ? { ...next, error: releaseError } : next
   }
 }

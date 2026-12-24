@@ -15,9 +15,11 @@ import type {
 import type { Store } from './store'
 import type { Connection } from './targets'
 import { createHash, timingSafeEqual } from 'node:crypto'
+import { PRODUCTION_PATTERN } from './protocol'
 import { summarize } from './targets'
 
 const MAX_MCP_STREAM_BYTES = 56_000
+const MAX_MCP_JSON_BYTES = 58_000
 
 /**
  * TinkerBelle as an MCP server: an AI tool can run code where TinkerBelle can.
@@ -31,9 +33,10 @@ const MAX_MCP_STREAM_BYTES = 56_000
 
 export interface McpHost {
   /** The connection the window has open, if any. */
-  current: () => { connection: Connection, environment: string } | undefined
+  current: () => { connection: Connection, environment: string, running?: boolean } | undefined
   /** Open a connection from the recent list by its key, or the sandbox. */
   open: (key: string) => Promise<{ environment: string }>
+  disconnect?: () => Promise<void>
   run: (code: string, onFrame: (frame: RunnerFrame) => void, options?: RunOptions) => Promise<void>
   models: () => unknown[]
   routes?: () => Promise<TinkerRouteSummary[]>
@@ -50,7 +53,58 @@ export interface McpHost {
   cancel?: (id?: string) => Promise<{ cancelled: boolean, supported: boolean }>
 }
 
-export const PRODUCTION = /(?:^|[\W_])(prod|production|live)(?:$|[\W_])/i
+export const PRODUCTION = PRODUCTION_PATTERN
+
+function isProductionContext(environment: string, connection?: Connection): boolean {
+  if (PRODUCTION.test(environment))
+    return true
+  if (!connection || connection.kind === 'sandbox')
+    return false
+  const s = summarize(connection)
+  return PRODUCTION.test(`${s.key} ${s.label} ${s.where ?? ''}`)
+}
+
+/** Serialize JSON safely within `MAX_MCP_JSON_BYTES` so MCP clients always receive valid JSON (never mid-token slices). */
+function boundedJsonResult(payload: unknown, structured?: Record<string, unknown>, maxBytes = MAX_MCP_JSON_BYTES): ToolResult {
+  const full = JSON.stringify(payload, null, 2)
+  if (full.length <= maxBytes)
+    return text(full, structured)
+  if (Array.isArray(payload)) {
+    const kept: unknown[] = []
+    let size = 40
+    for (const item of payload) {
+      const piece = JSON.stringify(item)
+      if (size + piece.length + 4 > maxBytes && kept.length > 0)
+        break
+      kept.push(item)
+      size += piece.length + 4
+    }
+    const summary = { items: kept, total: payload.length, truncated: true }
+    return text(JSON.stringify(summary, null, 2), { ...structured, truncated: true, total: payload.length })
+  }
+  if (payload && typeof payload === 'object') {
+    const rec = { ...(payload as Record<string, unknown>) }
+    for (const key of ['rows', 'entries', 'recentFailed', 'items', 'plan']) {
+      if (Array.isArray(rec[key]) && (rec[key] as unknown[]).length > 10) {
+        const orig = rec[key] as unknown[]
+        let lo = 0
+        let hi = orig.length
+        while (lo < hi) {
+          const mid = (lo + hi + 1) >> 1
+          const candidate = { ...rec, [key]: orig.slice(0, mid), truncated: true, total: orig.length }
+          if (JSON.stringify(candidate, null, 2).length <= maxBytes)
+            lo = mid
+          else
+            hi = mid - 1
+        }
+        const bounded = { ...rec, [key]: orig.slice(0, lo), truncated: true, total: orig.length }
+        return text(JSON.stringify(bounded, null, 2), bounded)
+      }
+    }
+  }
+  const preview = `${full.slice(0, Math.max(0, maxBytes - 80))}...[truncated]`
+  return text(JSON.stringify({ truncated: true, preview }, null, 2), { truncated: true })
+}
 
 interface ToolResult {
   content: Array<{ type: 'text', text: string }>
@@ -84,11 +138,11 @@ export function summarizeFrames(frames: RunnerFrame[], render: (value: any) => s
     else if (frame.type === 'dump')
       streamLines.push(render(frame.value))
     else if (frame.type === 'probe')
-      streamLines.push(`line ${frame.line + 1}: ${frame.kind === 'time' ? `${frame.ms} ms` : render(frame.value)}`)
+      streamLines.push(`line ${typeof frame.line === 'number' ? frame.line + 1 : '?'}: ${frame.kind === 'time' ? `${frame.ms ?? '?'} ms` : render(frame.value)}`)
     else if (frame.type === 'query')
       streamLines.push(`query (${frame.durationMs ?? '?'} ms): ${frame.sql}`)
     else if (frame.type === 'result')
-      terminalLines.push(`result (${frame.durationMs} ms)${frame.sandboxed ? (frame.rolledBack ? ' [sandbox: rolled back]' : ' [sandbox]') : ''}${frame.readOnly ? ' [read-only]' : ''}:\n${render(frame.value)}`)
+      terminalLines.push(`result (${frame.durationMs ?? '?'} ms)${frame.sandboxed ? (frame.rolledBack ? ' [sandbox: rolled back]' : ' [sandbox]') : ''}${frame.readOnly ? ' [read-only]' : ''}:\n${render(frame.value)}`)
     else if (frame.type === 'error')
       terminalLines.push(`error${frame.sandboxed ? (frame.rolledBack ? ' [sandbox: rolled back]' : ' [sandbox]') : ''}${frame.readOnly ? ' [read-only]' : ''}:\n${render(frame.error)}`)
     else if (frame.type === 'cancelled')
@@ -97,7 +151,10 @@ export function summarizeFrames(frames: RunnerFrame[], render: (value: any) => s
       ok = frame.ok === true
   }
   const MAX_SUMMARY = 60_000
-  const terminalBlock = terminalLines.join('\n').slice(0, 20_000)
+  const rawTerminal = terminalLines.join('\n')
+  const terminalBlock = rawTerminal.length > 20_000
+    ? `${rawTerminal.slice(0, 19_978)}\n...[result truncated]`
+    : rawTerminal
   const streamBudget = Math.max(0, MAX_SUMMARY - terminalBlock.length - (terminalBlock ? 1 : 0))
   const streamBlock = streamLines.join('\n')
   const clippedStream = streamBlock.length > streamBudget
@@ -137,8 +194,8 @@ export function mcpTools(host: McpHost, store: Store, render: (value: any) => st
       annotations: { readOnlyHint: true },
       execute: () => {
         const current = host.current()
-        const open = current ? { key: connectionKey() ?? null, environment: current.environment } : null
-        const recent = store.recentConnections(30).map(item => ({ key: item.key, kind: item.kind, label: item.label, where: item.where ?? item.path ?? '' }))
+        const open = current ? { key: connectionKey() ?? null, environment: current.environment, ...(current.running !== undefined ? { running: current.running } : {}) } : null
+        const recent = store.recentConnections(30).map(item => ({ key: item.key, kind: item.kind, label: item.label, where: item.where ?? item.path ?? '', ...(item.environment ? { environment: item.environment } : {}) }))
         return text(JSON.stringify({ open, recent }, null, 2), { open, recent })
       },
     },
@@ -159,24 +216,38 @@ export function mcpTools(host: McpHost, store: Store, render: (value: any) => st
       },
       annotations: { destructiveHint: true, openWorldHint: true },
       execute: async (args: Record<string, unknown>) => {
-        const code = String(args.code ?? '')
-        if (!code.trim())
+        if (typeof args.code !== 'string' || !args.code.trim())
           return text('There is no code to run.', undefined, true)
+        const code = args.code
         try {
-          let environment = host.current()?.environment ?? ''
+          const prior = host.current()
+          const priorKey = prior ? summarize(prior.connection).key : undefined
+          let switchedConnection = false
+          let environment = prior?.environment ?? ''
           if (typeof args.connection === 'string' && args.connection && args.connection !== connectionKey()) {
-            // Check cached target metadata before booting a production target without explicit confirmation.
-            const candidate = store.recentConnections(100).find(item => item.key === args.connection)
-            if (candidate && args.confirm_production !== true && PRODUCTION.test(`${candidate.key} ${candidate.label} ${candidate.where ?? ''}`))
+            // Check cached target metadata + last-seen environment before booting a production target without explicit confirmation.
+            const candidate = store.connectionByKey(args.connection)
+            if (candidate && args.confirm_production !== true && PRODUCTION.test(`${candidate.environment ?? ''} ${candidate.key} ${candidate.label} ${candidate.where ?? ''}`))
               return text(`Connection "${candidate.label}" looks like a production target. Nothing was opened or run. Ask the person whether they want this run on production, and only then call again with confirm_production set to true.`, { refused: 'production' }, true)
             environment = (await host.open(args.connection)).environment
+            switchedConnection = true
           }
           else if (!host.current()) {
             return text('Nothing is connected. Call list_connections and pass a connection key, or "sandbox".', undefined, true)
           }
 
-          if (PRODUCTION.test(environment) && args.confirm_production !== true)
-            return text(`This connection is ${environment}. Nothing was run. Ask the person whether they want this run on production, and only then call again with confirm_production set to true.`, { refused: 'production' }, true)
+          const active = host.current()
+          if (isProductionContext(environment, active?.connection) && args.confirm_production !== true) {
+            if (switchedConnection) {
+              // Restore the previous connection (or disconnect) so a refused prod eval never leaves the window pointed at prod.
+              if (priorKey)
+                await host.open(priorKey).catch(() => host.disconnect?.().catch(() => {}))
+              else
+                await host.disconnect?.().catch(() => {})
+            }
+            const label = environment || (active ? summarize(active.connection).label : 'production')
+            return text(`This connection is ${label}. Nothing was run. Ask the person whether they want this run on production, and only then call again with confirm_production set to true.`, { refused: 'production' }, true)
+          }
 
           const frames: RunnerFrame[] = []
           let bufferedBytes = 0
@@ -240,7 +311,7 @@ export function mcpTools(host: McpHost, store: Store, render: (value: any) => st
         if (!host.current())
           return text('Nothing is connected. Open a connection first.', undefined, true)
         const models = host.models()
-        return text(JSON.stringify(models, null, 2), { models })
+        return boundedJsonResult(models, { models })
       },
     },
     {
@@ -255,7 +326,7 @@ export function mcpTools(host: McpHost, store: Store, render: (value: any) => st
           return text('Panel inspection is not available on this host.', undefined, true)
         try {
           const panels = await host.panels()
-          return text(JSON.stringify(panels, null, 2), { panels })
+          return boundedJsonResult(panels, { panels })
         }
         catch (error) {
           return text(error instanceof Error ? error.message : String(error), undefined, true)
@@ -274,7 +345,7 @@ export function mcpTools(host: McpHost, store: Store, render: (value: any) => st
           return text('Route introspection is not available on this host.', undefined, true)
         try {
           const routes = await host.routes()
-          return text(JSON.stringify(routes, null, 2), { routes })
+          return boundedJsonResult(routes, { routes })
         }
         catch (error) {
           return text(error instanceof Error ? error.message : String(error), undefined, true)
@@ -300,7 +371,7 @@ export function mcpTools(host: McpHost, store: Store, render: (value: any) => st
         try {
           const table = typeof args.table === 'string' && args.table.trim() ? args.table.trim() : undefined
           const tables = await host.schema(table)
-          return text(JSON.stringify(tables, null, 2), { tables })
+          return boundedJsonResult(tables, { tables })
         }
         catch (error) {
           return text(error instanceof Error ? error.message : String(error), undefined, true)
@@ -326,7 +397,7 @@ export function mcpTools(host: McpHost, store: Store, render: (value: any) => st
         try {
           const section = typeof args.section === 'string' && args.section.trim() ? args.section.trim() : undefined
           const config = await host.config(section)
-          return text(JSON.stringify(config ?? null, null, 2), { config })
+          return boundedJsonResult(config ?? null, { config })
         }
         catch (error) {
           return text(error instanceof Error ? error.message : String(error), undefined, true)
@@ -350,16 +421,16 @@ export function mcpTools(host: McpHost, store: Store, render: (value: any) => st
       },
       annotations: { destructiveHint: true, openWorldHint: true },
       execute: async (args: Record<string, unknown>) => {
-        const query = String(args.query ?? '')
-        if (!query.trim())
+        if (typeof args.query !== 'string' || !args.query.trim())
           return text('Send a SQL query to run.', undefined, true)
+        const query = args.query
         const current = host.current()
         if (!current)
           return text('Nothing is connected. Open a connection first.', undefined, true)
         if (!host.sql)
           return text('Direct SQL execution is not available on this host.', undefined, true)
-        if (PRODUCTION.test(current.environment) && args.confirm_production !== true)
-          return text(`This connection is ${current.environment}. Nothing was run. Ask the person whether they want this SQL run on production, and only then call again with confirm_production set to true.`, { refused: 'production' }, true)
+        if (isProductionContext(current.environment, current.connection) && args.confirm_production !== true)
+          return text(`This connection is ${current.environment || summarize(current.connection).label}. Nothing was run. Ask the person whether they want this SQL run on production, and only then call again with confirm_production set to true.`, { refused: 'production' }, true)
         try {
           const params = Array.isArray(args.params) ? args.params : undefined
           const sqlOpts: TinkerSqlOptions = {
@@ -367,7 +438,7 @@ export function mcpTools(host: McpHost, store: Store, render: (value: any) => st
             ...(args.readOnly === true ? { readOnly: true } : {}),
           }
           const result = await host.sql(query, params, sqlOpts)
-          return text(JSON.stringify(result, null, 2).slice(0, 60_000), { ...result })
+          return boundedJsonResult(result, { ...result })
         }
         catch (error) {
           return text(error instanceof Error ? error.message : String(error), undefined, true)
@@ -388,9 +459,9 @@ export function mcpTools(host: McpHost, store: Store, render: (value: any) => st
       },
       annotations: { readOnlyHint: true },
       execute: async (args: Record<string, unknown>) => {
-        const query = String(args.query ?? '')
-        if (!query.trim())
+        if (typeof args.query !== 'string' || !args.query.trim())
           return text('Send a SQL query to explain.', undefined, true)
+        const query = args.query
         if (!host.current())
           return text('Nothing is connected. Open a connection first.', undefined, true)
         if (!host.explain)
@@ -398,7 +469,7 @@ export function mcpTools(host: McpHost, store: Store, render: (value: any) => st
         try {
           const params = Array.isArray(args.params) ? args.params : undefined
           const result = await host.explain(query, params)
-          return text(JSON.stringify(result, null, 2).slice(0, 60_000), { ...result })
+          return boundedJsonResult(result, { ...result })
         }
         catch (error) {
           return text(error instanceof Error ? error.message : String(error), undefined, true)
@@ -424,7 +495,7 @@ export function mcpTools(host: McpHost, store: Store, render: (value: any) => st
         try {
           const limit = typeof args.limit === 'number' && Number.isFinite(args.limit) ? args.limit : undefined
           const status = await host.queue(limit)
-          return text(JSON.stringify(status, null, 2).slice(0, 60_000), { status })
+          return boundedJsonResult(status, { status })
         }
         catch (error) {
           return text(error instanceof Error ? error.message : String(error), undefined, true)
@@ -455,7 +526,7 @@ export function mcpTools(host: McpHost, store: Store, render: (value: any) => st
             ...(typeof args.prefix === 'string' && args.prefix ? { prefix: args.prefix } : {}),
             ...(typeof args.limit === 'number' && Number.isFinite(args.limit) ? { limit: args.limit } : {}),
           })
-          return text(JSON.stringify(result, null, 2).slice(0, 60_000), { result })
+          return boundedJsonResult(result, { result })
         }
         catch (error) {
           return text(error instanceof Error ? error.message : String(error), undefined, true)
@@ -474,7 +545,7 @@ export function mcpTools(host: McpHost, store: Store, render: (value: any) => st
           return text('Feature flag inspection is not available on this host.', undefined, true)
         try {
           const features = await host.features()
-          return text(JSON.stringify(features, null, 2).slice(0, 60_000), { features })
+          return boundedJsonResult(features, { features })
         }
         catch (error) {
           return text(error instanceof Error ? error.message : String(error), undefined, true)
@@ -495,15 +566,16 @@ export function mcpTools(host: McpHost, store: Store, render: (value: any) => st
       },
       annotations: { readOnlyHint: true },
       execute: async (args: Record<string, unknown>) => {
+        if (typeof args.code !== 'string')
+          return text('Send a code string to complete.', undefined, true)
         if (!host.current())
           return text('Nothing is connected. Open a connection first.', undefined, true)
         if (!host.complete)
           return text('Live completion is not available on this host.', undefined, true)
         try {
-          const code = String(args.code ?? '')
           const cursor = typeof args.cursor === 'number' && Number.isFinite(args.cursor) ? args.cursor : undefined
-          const items = await host.complete(code, cursor)
-          return text(JSON.stringify(items, null, 2), { items })
+          const items = await host.complete(args.code, cursor)
+          return boundedJsonResult(items, { items })
         }
         catch (error) {
           return text(error instanceof Error ? error.message : String(error), undefined, true)
@@ -513,12 +585,22 @@ export function mcpTools(host: McpHost, store: Store, render: (value: any) => st
     {
       name: 'reset_session',
       description: 'Clear user-declared variables from the current session without restarting the booted app.',
-      inputSchema: { type: 'object', properties: {}, additionalProperties: false },
-      execute: async () => {
-        if (!host.current())
+      inputSchema: {
+        type: 'object',
+        properties: {
+          confirm_production: { type: 'boolean', description: 'Must be true to reset a production session.' },
+        },
+        additionalProperties: false,
+      },
+      annotations: { destructiveHint: true },
+      execute: async (args: Record<string, unknown>) => {
+        const current = host.current()
+        if (!current)
           return text('Nothing is connected. Open a connection first.', undefined, true)
         if (!host.reset)
           return text('Session reset is not available on this host.', undefined, true)
+        if (isProductionContext(current.environment, current.connection) && args.confirm_production !== true)
+          return text(`This connection is ${current.environment || summarize(current.connection).label}. Nothing was reset. Call again with confirm_production set to true if you want to reset this production session.`, { refused: 'production' }, true)
         try {
           const result = await host.reset()
           return text(result.restarted ? 'Session restarted.' : 'Session variables cleared.', { ...result })
@@ -546,7 +628,9 @@ export function mcpTools(host: McpHost, store: Store, render: (value: any) => st
         try {
           const id = typeof args.id === 'string' && args.id ? args.id : undefined
           const result = await host.cancel(id)
-          return text(result.cancelled ? 'Evaluation cancelled.' : 'Cancellation is not supported by this session.', { ...result }, !result.cancelled)
+          if (!result.supported)
+            return text('Cancellation is not supported by this session.', { ...result }, true)
+          return text(result.cancelled ? 'Evaluation cancelled.' : 'No evaluation was running to cancel.', { ...result }, false)
         }
         catch (error) {
           return text(error instanceof Error ? error.message : String(error), undefined, true)
@@ -571,7 +655,7 @@ export function mcpTools(host: McpHost, store: Store, render: (value: any) => st
         const search = typeof args.search === 'string' && args.search.trim() ? args.search.trim() : undefined
         const conn = args.all_connections === true ? undefined : connectionKey()
         const entries = store.history({ connection: conn, search, limit })
-        return text(JSON.stringify(entries, null, 2).slice(0, 60_000), { entries })
+        return boundedJsonResult(entries, { entries })
       },
     },
     {
@@ -581,7 +665,7 @@ export function mcpTools(host: McpHost, store: Store, render: (value: any) => st
       annotations: { readOnlyHint: true },
       execute: () => {
         const snippets = store.snippets(connectionKey()).map(snippet => ({ id: snippet.id, title: snippet.title, code: snippet.code, ...(snippet.tags?.length ? { tags: snippet.tags } : {}) }))
-        return text(JSON.stringify(snippets, null, 2), { snippets })
+        return boundedJsonResult(snippets, { snippets })
       },
     },
     {
@@ -598,13 +682,18 @@ export function mcpTools(host: McpHost, store: Store, render: (value: any) => st
         required: ['title', 'code'],
         additionalProperties: false,
       },
+      annotations: { destructiveHint: false, idempotentHint: false },
       execute: (args: Record<string, unknown>) => {
+        if (typeof args.title !== 'string' || !args.title.trim() || typeof args.code !== 'string' || !args.code.trim())
+          return text('A snippet needs a non-empty title and code.', undefined, true)
         const current = host.current()
+        const isUpdate = typeof args.id === 'number' && Number.isInteger(args.id)
         const snippet = store.saveSnippet({
-          ...(typeof args.id === 'number' && Number.isInteger(args.id) ? { id: args.id } : {}),
-          title: String(args.title ?? ''),
-          code: String(args.code ?? ''),
-          connection: current && current.connection.kind !== 'sandbox' ? connectionKey() ?? null : null,
+          ...(isUpdate ? { id: args.id as number } : {}),
+          title: args.title,
+          code: args.code,
+          // Preserve existing snippet scope on updates instead of silently re-scoping.
+          ...(isUpdate ? {} : { connection: current && current.connection.kind !== 'sandbox' ? connectionKey() ?? null : null }),
           ...(Array.isArray(args.tags) ? { tags: args.tags.map(String) } : {}),
         })
         if (!snippet)
