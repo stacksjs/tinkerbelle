@@ -70,6 +70,63 @@ function apply(text: string, edits: ReadonlyArray<{ at: number, text: string }>)
   return out + text.slice(cursor)
 }
 
+function closeOpenDelimiters(text: string): string {
+  const stack: string[] = []
+  let inSingle = false
+  let inDouble = false
+  let inTemplate = false
+  let inLineComment = false
+  let inBlockComment = false
+  let escaped = false
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i]!
+    const next = text[i + 1]
+    if (inLineComment) {
+      if (ch === '\n') inLineComment = false
+      continue
+    }
+    if (inBlockComment) {
+      if (ch === '*' && next === '/') {
+        inBlockComment = false
+        i++
+      }
+      continue
+    }
+    if (inSingle || inDouble || inTemplate) {
+      if (escaped) {
+        escaped = false
+        continue
+      }
+      if (ch === '\\') {
+        escaped = true
+        continue
+      }
+      if (inSingle && ch === '\'') inSingle = false
+      else if (inDouble && ch === '"') inDouble = false
+      else if (inTemplate && ch === '`') inTemplate = false
+      continue
+    }
+    if (ch === '/' && next === '/') {
+      inLineComment = true
+      i++
+      continue
+    }
+    if (ch === '/' && next === '*') {
+      inBlockComment = true
+      i++
+      continue
+    }
+    if (ch === '\'') { inSingle = true; continue }
+    if (ch === '"') { inDouble = true; continue }
+    if (ch === '`') { inTemplate = true; continue }
+    if (ch === '{') stack.push('}')
+    else if (ch === '(') stack.push(')')
+    else if (ch === '[') stack.push(']')
+    else if ((ch === '}' || ch === ')' || ch === ']') && stack.at(-1) === ch) stack.pop()
+  }
+  return stack.reverse().join('')
+}
+
 /**
  * The view of `source`.
  *
@@ -90,6 +147,30 @@ export function typeView(source: string, activeLine?: number): TypeView {
     // Same length, so every offset outside the line means what it meant.
     const blanked = normalized.slice(0, from) + ' '.repeat(to - from) + normalized.slice(to)
     edits = settleTopLevel(blanked, { wrap: SETTLE_TYPE_WRAP }).edits
+    if (!edits.length) {
+      // Inside an unclosed block/callback (`if (u) {\n  u.`), close unmatched delimiters on a
+      // virtual tail so declarations above the active line still settle cleanly.
+      const tail = closeOpenDelimiters(blanked)
+      if (tail) {
+        edits = settleTopLevel(`${blanked}\n${tail}`, { wrap: SETTLE_TYPE_WRAP })
+          .edits
+          .filter(edit => edit.at <= normalized.length)
+      }
+    }
+  }
+  // A top-level object literal (`{ a: 1, b: 2 }`) is parsed by the REPL as an expression,
+  // but appending `\nexport {}` in the virtual document turns leading `{` into a labeled block.
+  // Wrap a balanced leading object literal in `(` + `)` with mapped offsets so TypeScript checks it as an object.
+  const trimmedStart = normalized.search(/\S/)
+  const trimmedEnd = normalized.trimEnd().length
+  const wrapsObjectLiteral = trimmedStart >= 0
+    && normalized[trimmedStart] === '{'
+    && trimmedEnd > trimmedStart + 1
+    && normalized[trimmedEnd - 1] === '}'
+    && closeOpenDelimiters(normalized) === ''
+    && /[{,]\s*(?:["'][^"']+["']|[\w$]+)\s*:/.test(normalized.slice(trimmedStart, trimmedEnd))
+  if (wrapsObjectLiteral) {
+    edits = [{ at: trimmedStart, text: '(' }, ...edits, { at: trimmedEnd, text: ')' }]
   }
   if (!edits.length) {
     const same = (position: TextPosition): TextPosition => position

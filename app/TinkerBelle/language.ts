@@ -4,6 +4,7 @@ import { existsSync } from 'node:fs'
 import { basename, dirname, join } from 'node:path'
 import process from 'node:process'
 import { pathToFileURL } from 'node:url'
+import { ownEnvKeys, sessionEnvironment } from './environment'
 import { SETTLED_DECLARATION, type TypeView, typeView } from './type-view'
 
 /**
@@ -227,10 +228,16 @@ export class LanguageService {
   private activeLine: number | undefined
   private view: TypeView = typeView('')
   private closed = false
+  private sessionDecls = ''
   readonly uri: string
 
   get running(): boolean {
     return !this.closed
+  }
+
+  /** Update synthesized `declare var ...` declarations for live session variables. */
+  setSessionDeclarations(declarations: string): void {
+    this.sessionDecls = declarations.trim()
   }
 
   constructor(readonly root: string, server: string | LanguageServerSpec, document = 'app/__tinkerbelle_scratch__.ts') {
@@ -239,6 +246,7 @@ export class LanguageService {
       : server
     const rootUri = pathToFileURL(root).href
     this.uri = pathToFileURL(join(root, document)).href
+    const baseEnv = sessionEnvironment(ownEnvKeys())
     // Ignore stderr so a verbose LSP server can never fill the 64 KB pipe buffer and deadlock.
     this.proc = Bun.spawn([spec.binary, ...spec.args], {
       cwd: root,
@@ -246,7 +254,7 @@ export class LanguageService {
       stdout: 'pipe',
       stderr: 'ignore',
       windowsHide: true,
-      ...(spec.env ? { env: { ...process.env, ...spec.env } } : {}),
+      env: spec.env ? { ...baseEnv, ...spec.env } : baseEnv,
     })
     void this.read()
     void this.proc.exited.then(() => {
@@ -267,10 +275,19 @@ export class LanguageService {
           hover: { contentFormat: ['plaintext', 'markdown'] },
           signatureHelp: { signatureInformation: { documentationFormat: ['plaintext', 'markdown'], parameterInformation: { labelOffsetSupport: true }, activeParameterSupport: true } },
           diagnostic: {},
+          definition: { linkSupport: false },
+          formatting: {},
+          codeAction: {},
+          inlayHint: {},
+          documentSymbol: {},
+          rename: { prepareSupport: true },
         },
       },
     }).then(() => this.notify('initialized', {}))
-    this.ready.catch(() => {})
+    // If `initialize` fails or times out, stop immediately so `running` turns false and callers can restart cleanly.
+    this.ready.catch(() => {
+      this.stop()
+    })
   }
 
   /** Serialize document sync + request operations so concurrent calls cannot clobber `activeLine` or `didChange`. */
@@ -419,18 +436,53 @@ export class LanguageService {
     this.send({ method, params })
   }
 
-  private request(method: string, params: unknown, timeoutMs = 15_000): Promise<unknown> {
+  private request(method: string, params: unknown, timeoutMs = 15_000, signal?: AbortSignal): Promise<unknown> {
     if (this.closed)
       return Promise.reject(new Error('The language server stopped.'))
+    if (signal?.aborted)
+      return Promise.reject(new Error('Language request cancelled.'))
     const id = this.nextId++
     return new Promise((resolve, reject) => {
+      const cleanup = (): void => {
+        clearTimeout(timer)
+        signal?.removeEventListener('abort', onAbort)
+      }
+      const onAbort = (): void => {
+        if (!this.pending.delete(id))
+          return
+        cleanup()
+        try {
+          this.notify('$/cancelRequest', { id })
+        }
+        catch {}
+        reject(new Error('Language request cancelled.'))
+      }
       const timer = setTimeout(() => {
-        this.pending.delete(id)
+        if (!this.pending.delete(id))
+          return
+        cleanup()
+        try {
+          this.notify('$/cancelRequest', { id })
+        }
+        catch {}
         reject(new Error(`The language server did not answer "${method}" within ${timeoutMs} ms.`))
       }, timeoutMs)
       timer.unref?.()
-      this.pending.set(id, { resolve, reject, timer })
-      this.send({ id, method, params })
+      signal?.addEventListener('abort', onAbort, { once: true })
+      this.pending.set(id, {
+        resolve: (value) => { cleanup(); resolve(value) },
+        reject: (err) => { cleanup(); reject(err) },
+        timer,
+      })
+      try {
+        this.send({ id, method, params })
+      }
+      catch (err) {
+        if (this.pending.delete(id)) {
+          cleanup()
+          reject(err instanceof Error ? err : new Error(String(err)))
+        }
+      }
     })
   }
 
@@ -449,7 +501,8 @@ export class LanguageService {
       this.view = typeView(text, activeLine)
     }
     const snapshot = this.view
-    const content = `${snapshot.text}\nexport {}\n${SESSION_GLOBALS}`
+    const extras = this.sessionDecls ? `\ndeclare global {\n${this.sessionDecls}\n}\n` : ''
+    const content = `${snapshot.text}\nexport {}\n${SESSION_GLOBALS}${extras}`
     if (!this.opened) {
       this.opened = true
       this.text = content
@@ -468,25 +521,28 @@ export class LanguageService {
     return { line: moved.line, character: moved.column }
   }
 
-  complete(text: string, at: Position): Promise<CompletionEntry[]> {
+  complete(text: string, at: Position, signal?: AbortSignal): Promise<CompletionEntry[]> {
     return this.enqueue(async () => {
+      if (signal?.aborted) return []
       const view = await this.sync(text, at.line)
-      const result = await this.request('textDocument/completion', { textDocument: { uri: this.uri }, position: this.viewPosition(view, at) }) as { items?: any[] } | any[] | null
+      const result = await this.request('textDocument/completion', { textDocument: { uri: this.uri }, position: this.viewPosition(view, at) }, 15_000, signal) as { items?: any[] } | any[] | null
       const items = Array.isArray(result) ? result : result?.items ?? []
       return items.slice(0, 400).map((item: any) => ({
         label: typeof item.label === 'string' ? item.label : String(item.label),
         kind: COMPLETION_KINDS[item.kind as number] ?? 'text',
         ...(item.detail ?? item.labelDetails?.description ? { detail: item.detail ?? item.labelDetails?.description } : {}),
+        ...(item.documentation ? { documentation: typeof item.documentation === 'string' ? item.documentation : String(item.documentation?.value ?? '') } : {}),
         ...(item.insertText && item.insertText !== item.label ? { insert: item.insertText } : {}),
         ...(item.sortText ? { sort: item.sortText } : {}),
       }))
     })
   }
 
-  hover(text: string, at: Position): Promise<string | null> {
+  hover(text: string, at: Position, signal?: AbortSignal): Promise<string | null> {
     return this.enqueue(async () => {
+      if (signal?.aborted) return null
       const view = await this.sync(text, at.line)
-      const result = await this.request('textDocument/hover', { textDocument: { uri: this.uri }, position: this.viewPosition(view, at) }) as { contents?: unknown } | null
+      const result = await this.request('textDocument/hover', { textDocument: { uri: this.uri }, position: this.viewPosition(view, at) }, 15_000, signal) as { contents?: unknown } | null
       const contents = result?.contents
       if (!contents)
         return null
@@ -499,10 +555,11 @@ export class LanguageService {
   }
 
   /** The call the position is inside: its signature, its parameters and which one is being typed. */
-  signature(text: string, at: Position): Promise<SignatureHelp | null> {
+  signature(text: string, at: Position, signal?: AbortSignal): Promise<SignatureHelp | null> {
     return this.enqueue(async () => {
+      if (signal?.aborted) return null
       const view = await this.sync(text, at.line)
-      const result = await this.request('textDocument/signatureHelp', { textDocument: { uri: this.uri }, position: this.viewPosition(view, at) }) as { signatures?: any[], activeSignature?: number, activeParameter?: number } | null
+      const result = await this.request('textDocument/signatureHelp', { textDocument: { uri: this.uri }, position: this.viewPosition(view, at) }, 15_000, signal) as { signatures?: any[], activeSignature?: number, activeParameter?: number } | null
       const chosen = result?.signatures?.[result.activeSignature ?? 0]
       if (!chosen || typeof chosen.label !== 'string')
         return null
@@ -521,10 +578,11 @@ export class LanguageService {
     })
   }
 
-  diagnostics(text: string): Promise<Diagnostic[]> {
+  diagnostics(text: string, signal?: AbortSignal): Promise<Diagnostic[]> {
     return this.enqueue(async () => {
+      if (signal?.aborted) return []
       const view = await this.sync(text)
-      const result = await this.request('textDocument/diagnostic', { textDocument: { uri: this.uri } }) as { items?: any[] } | null
+      const result = await this.request('textDocument/diagnostic', { textDocument: { uri: this.uri } }, 15_000, signal) as { items?: any[] } | null
       const rawLines = view.text.split('\n')
       const lines = rawLines.length
       const lastLine = Math.max(0, lines - 1)
@@ -539,13 +597,141 @@ export class LanguageService {
         // diagnostics on the `export {}` line itself (line === lines) are typically EOF syntax errors
         // like unclosed `(` or `{`, so clamp them to the end of the user's last line instead of dropping them.
         .filter((item: any) => item?.range?.start && item.range.start.line <= lines)
-        // An unused local is the point of a scratch buffer, not a mistake in it.
-        .filter((item: any) => item.code !== 6133 && item.code !== 6196)
+        // Suppress unused locals/imports (6133, 6192, 6196) and unreachable code after `dd()` (7027).
+        .filter((item: any) => item.code !== 6133 && item.code !== 6192 && item.code !== 6196 && item.code !== 7027)
+        // Strip synthetic `export {}` leakage from EOF error messages.
         .map((item: any) => ({
           from: clampPos(item.range.start.line, item.range.start.character),
           to: clampPos(item.range.end.line, item.range.end.character),
-          message: String(item.message),
+          message: String(item.message).replace(/\bUnexpected token ['"`]?export['"`]?/i, 'Unexpected end of input'),
           severity: item.severity === 1 ? 'error' : item.severity === 2 ? 'warning' : 'info',
+        }))
+    })
+  }
+
+  /** Format the scratch buffer using Home LSP `textDocument/formatting`. */
+  formatting(text: string, options: { tabSize?: number, insertSpaces?: boolean } = {}, signal?: AbortSignal): Promise<Array<{ range: { start: Position, end: Position }, newText: string }>> {
+    return this.enqueue(async () => {
+      if (signal?.aborted) return []
+      // Sync raw text (no typeView wrapping) for formatting edits when possible, or map back via view.
+      const view = await this.sync(text)
+      const edits = await this.request('textDocument/formatting', {
+        textDocument: { uri: this.uri },
+        options: { tabSize: options.tabSize ?? 2, insertSpaces: options.insertSpaces !== false },
+      }, 10_000, signal) as Array<{ range?: { start?: { line: number, character: number }, end?: { line: number, character: number } }, newText?: string }> | null
+      if (!Array.isArray(edits))
+        return []
+      const lines = view.text.split('\n').length
+      return edits
+        .filter(e => e?.range?.start && e?.range?.end && e.range.start.line < lines && typeof e.newText === 'string')
+        .map(e => ({
+          range: {
+            start: view.toSource({ line: e.range!.start!.line, column: e.range!.start!.character }),
+            end: view.toSource({ line: Math.min(e.range!.end!.line, lines - 1), column: e.range!.end!.character }),
+          },
+          newText: e.newText!,
+        }))
+    })
+  }
+
+  /** Jump to symbol definition (`textDocument/definition`). */
+  definition(text: string, at: Position, signal?: AbortSignal): Promise<Array<{ uri: string, range: { start: Position, end: Position } }>> {
+    return this.enqueue(async () => {
+      if (signal?.aborted) return []
+      const view = await this.sync(text, at.line)
+      const res = await this.request('textDocument/definition', { textDocument: { uri: this.uri }, position: this.viewPosition(view, at) }, 10_000, signal) as any
+      const list = Array.isArray(res) ? res : (res ? [res] : [])
+      return list
+        .filter((item: any) => typeof item?.uri === 'string' && item?.range?.start && item?.range?.end)
+        .map((item: any) => ({
+          uri: item.uri,
+          range: {
+            start: item.uri === this.uri ? view.toSource({ line: item.range.start.line, column: item.range.start.character }) : { line: item.range.start.line, column: item.range.start.character },
+            end: item.uri === this.uri ? view.toSource({ line: item.range.end.line, column: item.range.end.character }) : { line: item.range.end.line, column: item.range.end.character },
+          },
+        }))
+    })
+  }
+
+  /** Fetch quick fixes / code actions (`textDocument/codeAction`). */
+  codeActions(text: string, from: Position, to: Position, signal?: AbortSignal): Promise<Array<{ title: string, kind?: string, edit?: unknown }>> {
+    return this.enqueue(async () => {
+      if (signal?.aborted) return []
+      const view = await this.sync(text, from.line)
+      const res = await this.request('textDocument/codeAction', {
+        textDocument: { uri: this.uri },
+        range: { start: this.viewPosition(view, from), end: this.viewPosition(view, to) },
+        context: { diagnostics: [] },
+      }, 10_000, signal) as any[] | null
+      if (!Array.isArray(res))
+        return []
+      return res
+        .filter(item => item && typeof item.title === 'string')
+        .map(item => ({ title: item.title, ...(item.kind ? { kind: item.kind } : {}), ...(item.edit ? { edit: item.edit } : {}) }))
+    })
+  }
+
+  /** Fetch inlay hints (`textDocument/inlayHint`). */
+  inlayHints(text: string, signal?: AbortSignal): Promise<Array<{ position: Position, label: string, kind?: number }>> {
+    return this.enqueue(async () => {
+      if (signal?.aborted) return []
+      const view = await this.sync(text)
+      const lines = view.text.split('\n')
+      const res = await this.request('textDocument/inlayHint', {
+        textDocument: { uri: this.uri },
+        range: { start: { line: 0, character: 0 }, end: { line: Math.max(0, lines.length - 1), character: lines.at(-1)?.length ?? 0 } },
+      }, 10_000, signal) as any[] | null
+      if (!Array.isArray(res))
+        return []
+      return res
+        .filter(item => item?.position && item.position.line < lines.length)
+        .map(item => ({
+          position: view.toSource({ line: item.position.line, column: item.position.character }),
+          label: typeof item.label === 'string' ? item.label : Array.isArray(item.label) ? item.label.map((p: any) => p?.value ?? '').join('') : String(item.label ?? ''),
+          ...(typeof item.kind === 'number' ? { kind: item.kind } : {}),
+        }))
+    })
+  }
+
+  /** Fetch document symbols (`textDocument/documentSymbol`). */
+  documentSymbols(text: string, signal?: AbortSignal): Promise<Array<{ name: string, kind: number, line: number, column: number }>> {
+    return this.enqueue(async () => {
+      if (signal?.aborted) return []
+      const view = await this.sync(text)
+      const lines = view.text.split('\n').length
+      const res = await this.request('textDocument/documentSymbol', { textDocument: { uri: this.uri } }, 10_000, signal) as any[] | null
+      if (!Array.isArray(res))
+        return []
+      return res
+        .filter(item => item && typeof item.name === 'string' && (item.range?.start?.line ?? item.location?.range?.start?.line ?? lines) < lines)
+        .map((item) => {
+          const start = item.selectionRange?.start ?? item.range?.start ?? item.location?.range?.start ?? { line: 0, character: 0 }
+          const mapped = view.toSource({ line: start.line, column: start.character })
+          return { name: item.name, kind: Number(item.kind) || 0, line: mapped.line, column: mapped.column }
+        })
+    })
+  }
+
+  /** Rename symbol in buffer (`textDocument/rename`). */
+  rename(text: string, at: Position, newName: string, signal?: AbortSignal): Promise<Array<{ start: Position, end: Position, newText: string }>> {
+    return this.enqueue(async () => {
+      if (signal?.aborted) return []
+      const view = await this.sync(text, at.line)
+      const lines = view.text.split('\n').length
+      const res = await this.request('textDocument/rename', {
+        textDocument: { uri: this.uri },
+        position: this.viewPosition(view, at),
+        newName,
+      }, 10_000, signal) as { changes?: Record<string, Array<{ range: { start: { line: number, character: number }, end: { line: number, character: number } }, newText: string }>> } | null
+      const edits = res?.changes?.[this.uri]
+      if (!Array.isArray(edits))
+        return []
+      return edits
+        .filter(e => e?.range?.start && e.range.start.line < lines)
+        .map(e => ({
+          start: view.toSource({ line: e.range.start.line, column: e.range.start.character }),
+          end: view.toSource({ line: Math.min(e.range.end.line, lines - 1), column: e.range.end.character }),
+          newText: e.newText,
         }))
     })
   }
@@ -553,8 +739,10 @@ export class LanguageService {
   stop(): void {
     if (this.closed)
       return
-    // Send graceful LSP shutdown + exit before closing stdin.
+    // Send graceful LSP didClose + shutdown + exit before closing stdin.
     try {
+      if (this.opened)
+        this.notify('textDocument/didClose', { textDocument: { uri: this.uri } })
       this.send({ id: this.nextId++, method: 'shutdown', params: null })
       this.send({ method: 'exit', params: null })
     }

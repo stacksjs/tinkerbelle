@@ -5,7 +5,8 @@ import type { Preferences } from './preferences'
 import type { TinkerDriverInfo } from './runner'
 import type { Connection } from './targets'
 import { timingSafeEqual } from 'node:crypto'
-import { join, resolve } from 'node:path'
+import { existsSync } from 'node:fs'
+import { join } from 'node:path'
 import process from 'node:process'
 import { renderValue } from '@stacksjs/tinker'
 import { AiNotReady, Assistant, keychain } from './ai'
@@ -14,8 +15,8 @@ import { VERSION } from './build'
 import { findLanguageServer, LanguageService, mergeCompletions, offsetAtPosition } from './language'
 import { Licensing, ProRequired } from './license'
 import { followLog, logCommand } from './logs'
-import { mcpTools, tokenMatches } from './mcp'
-import { mergePreferences } from './preferences'
+import { mcpPrompts, mcpResources, mcpTools, tokenMatches } from './mcp'
+import { DEFAULT_PREFERENCES, mergePreferences } from './preferences'
 import { containerWorkdir, listContainers, listKubeContexts, listKubeNamespaces, listKubePods } from './remote'
 import { Runner } from './runner'
 import { canonicalProjectPath, Store } from './store'
@@ -291,7 +292,8 @@ export async function createTinkerBelle(options: TinkerBelleOptions): Promise<Ti
     return undefined
   }
 
-  const missingLanguageRoots = new Set<string>()
+  const missingLanguageRoots = new Map<string, number>()
+  const MISSING_LSP_TTL_MS = 30_000
 
   // Types come from the project the session is in; the sandbox has none of its own.
   function startLanguage(target: Connection, allowProjectLsp = true): LanguageService | undefined {
@@ -300,14 +302,19 @@ export async function createTinkerBelle(options: TinkerBelleOptions): Promise<Ti
       return undefined
     const project = target.kind === 'local' ? target.path : sandboxDirectory()
     const cacheKey = `${project}\0${allowProjectLsp ? '1' : '0'}`
-    if (missingLanguageRoots.has(cacheKey))
+    const missedAt = missingLanguageRoots.get(cacheKey)
+    if (missedAt !== undefined && Date.now() - missedAt < MISSING_LSP_TTL_MS)
       return undefined
     const server = findLanguageServer(project, root, { allowProjectLsp })
     if (!server) {
-      missingLanguageRoots.add(cacheKey)
+      missingLanguageRoots.set(cacheKey, Date.now())
       return undefined
     }
-    return new LanguageService(project, server, target.kind === 'local' ? 'app/__tinkerbelle_scratch__.ts' : 'scratch.ts')
+    missingLanguageRoots.delete(cacheKey)
+    const docRel = target.kind === 'local'
+      ? (existsSync(join(project, 'app')) ? 'app/__tinkerbelle_scratch__.ts' : '__tinkerbelle_scratch__.ts')
+      : 'scratch.ts'
+    return new LanguageService(project, server, docRel)
   }
 
   const keyOf = (target: Connection): string => summarize(target).key
@@ -318,13 +325,15 @@ export async function createTinkerBelle(options: TinkerBelleOptions): Promise<Ti
     openOpts: { trust?: boolean } = {},
   ): Promise<{ info: Awaited<Runner['ready']>, environment: string, trustRequired?: boolean, untrustedPath?: string, untrustedReasons?: string[] }> {
     const myGen = ++openGeneration
+    validate(target)
 
     let allowProjectHooks = true
     let untrustedInfo: { path: string, reasons: string[] } | null = null
+    let pendingTrustToPersist: string | null = null
     if (target.kind === 'local') {
       const canonicalPath = canonicalProjectPath(target.path)
       if (openOpts.trust === true)
-        store.trustProject(canonicalPath)
+        pendingTrustToPersist = canonicalPath
       const hooks = projectLocalHooks(canonicalPath)
       const reasons: string[] = []
       if (hooks.hasPinnedBun)
@@ -335,17 +344,21 @@ export async function createTinkerBelle(options: TinkerBelleOptions): Promise<Ti
         reasons.push('bunfig.toml preload')
       if (hooks.isStacks)
         reasons.push('Stacks app boot')
-      if (requireProjectTrust && reasons.length > 0 && !store.isProjectTrusted(canonicalPath)) {
+      const trustedNow = pendingTrustToPersist !== null || store.isProjectTrusted(canonicalPath)
+      if (requireProjectTrust && reasons.length > 0 && !trustedNow) {
         allowProjectHooks = false
         untrustedInfo = { path: canonicalPath, reasons }
       }
     }
 
-    const next = new Runner(await commandFor(target, {
+    const command = await commandFor(target, {
       allowProjectBun: allowProjectHooks,
       allowProjectBoot: allowProjectHooks,
       isolateBunConfig: target.kind === 'local' && !allowProjectHooks,
-    }))
+    })
+    if (pendingTrustToPersist)
+      store.trustProject(pendingTrustToPersist)
+    const next = new Runner(command)
     try {
       const info = await next.ready
       if (stopped || myGen !== openGeneration) {
@@ -428,7 +441,7 @@ export async function createTinkerBelle(options: TinkerBelleOptions): Promise<Ti
       // Stop replaced runner & LSP cleanly after swapping active references.
       previousLanguage?.stop()
       if (previousRunner)
-        void previousRunner.stop()
+        await previousRunner.stop().catch(() => {})
 
       if (driverNote)
         info.warnings = [...info.warnings, driverNote]
@@ -497,7 +510,7 @@ export async function createTinkerBelle(options: TinkerBelleOptions): Promise<Ti
           durationMs = seen.durationMs ?? null
         onFrame(frame)
       }, runOpts).then(() => {
-        if (ran)
+        if (!stopped && ran)
           store.recordRun(keyOf(ran), code, ok, durationMs)
       })
     },
@@ -590,6 +603,8 @@ export async function createTinkerBelle(options: TinkerBelleOptions): Promise<Ti
             return new Response('Unauthorized', { status: 401 })
           },
           tools: mcpTools(mcpHost, store, renderValue) as never,
+          resources: mcpResources(mcpHost, store) as never,
+          prompts: mcpPrompts(mcpHost) as never,
         })
       })()
       pending.catch(() => {
@@ -650,6 +665,8 @@ export async function createTinkerBelle(options: TinkerBelleOptions): Promise<Ti
         if (!body || typeof body.path !== 'string' || !body.path.trim())
           return json({ error: 'Provide a project path.' }, 400)
         const canonical = canonicalProjectPath(body.path)
+        if (body.trusted !== false && !existsSync(canonical))
+          return json({ error: 'Project directory does not exist.' }, 400)
         const trustedList = body.trusted === false
           ? store.untrustProject(canonical)
           : store.trustProject(canonical)
@@ -808,7 +825,7 @@ export async function createTinkerBelle(options: TinkerBelleOptions): Promise<Ti
       if (!runner?.running)
         return json({ error: 'No session is open.' }, 409)
       if (connection?.kind === 'local' && requireProjectTrust && !store.isProjectTrusted(connection.path))
-        return json({ error: 'Trust this project before loading its driver.', needsTrust: true, path: resolve(connection.path) }, 403)
+        return json({ error: 'Trust this project before loading its driver.', needsTrust: true, path: canonicalProjectPath(connection.path) }, 403)
       try {
         const driver = await runner.loadDriver({ reload: true })
         driverName = driver?.name ?? ''
@@ -840,8 +857,20 @@ export async function createTinkerBelle(options: TinkerBelleOptions): Promise<Ti
       }
     }
 
+    if (path === '/__tinkerbelle/language/restart' && request.method === 'POST') {
+      missingLanguageRoots.clear()
+      language?.stop()
+      language = undefined
+      if (connection) {
+        const allowProjectLsp = connection.kind !== 'local' || !requireProjectTrust || store.isProjectTrusted(connection.path)
+        language = startLanguage(connection, allowProjectLsp)
+        lastLanguageRestartAt = Date.now()
+      }
+      return json({ ok: true, available: Boolean(language?.running) })
+    }
+
     if (path === '/__tinkerbelle/language' && request.method === 'POST') {
-      const parsed = await readJsonBody<{ op?: string, text?: unknown, line?: unknown, column?: unknown }>(request)
+      const parsed = await readJsonBody<{ op?: string, text?: unknown, line?: unknown, column?: unknown, endLine?: unknown, endColumn?: unknown, newName?: unknown, tabSize?: unknown, insertSpaces?: unknown }>(request)
       if (!parsed.ok)
         return json({ error: parsed.error }, parsed.status)
       const body = parsed.value
@@ -857,7 +886,7 @@ export async function createTinkerBelle(options: TinkerBelleOptions): Promise<Ti
       if (body.op === 'complete') {
         const cursor = offsetAtPosition(body.text, at)
         const [lspResult, runtimeResult] = await Promise.allSettled([
-          language?.running ? language.complete(body.text, at) : Promise.resolve([]),
+          language?.running ? language.complete(body.text, at, request.signal) : Promise.resolve([]),
           runner?.running ? runner.complete(body.text, cursor) : Promise.resolve([]),
         ])
         const lspItems = lspResult.status === 'fulfilled' ? lspResult.value : []
@@ -869,11 +898,23 @@ export async function createTinkerBelle(options: TinkerBelleOptions): Promise<Ti
         return json({ available: false, items: [], diagnostics: [], hover: null })
       try {
         if (body.op === 'hover')
-          return json({ available: true, hover: await language.hover(body.text, at) })
+          return json({ available: true, hover: await language.hover(body.text, at, request.signal) })
         if (body.op === 'signature')
-          return json({ available: true, signature: await language.signature(body.text, at) })
+          return json({ available: true, signature: await language.signature(body.text, at, request.signal) })
         if (body.op === 'diagnostics')
-          return json({ available: true, diagnostics: await language.diagnostics(body.text) })
+          return json({ available: true, diagnostics: await language.diagnostics(body.text, request.signal) })
+        if (body.op === 'formatting')
+          return json({ available: true, edits: await language.formatting(body.text, { tabSize: Number(body.tabSize) || 2, insertSpaces: body.insertSpaces !== false }, request.signal) })
+        if (body.op === 'definition')
+          return json({ available: true, locations: await language.definition(body.text, at, request.signal) })
+        if (body.op === 'codeAction')
+          return json({ available: true, actions: await language.codeActions(body.text, at, { line: Number(body.endLine ?? at.line) || 0, column: Number(body.endColumn ?? at.column) || 0 }, request.signal) })
+        if (body.op === 'inlayHints')
+          return json({ available: true, hints: await language.inlayHints(body.text, request.signal) })
+        if (body.op === 'documentSymbols')
+          return json({ available: true, symbols: await language.documentSymbols(body.text, request.signal) })
+        if (body.op === 'rename' && typeof body.newName === 'string' && body.newName.trim())
+          return json({ available: true, edits: await language.rename(body.text, at, body.newName.trim(), request.signal) })
         return json({ error: 'Unknown language request.' }, 400)
       }
       catch (error) {
@@ -946,6 +987,27 @@ export async function createTinkerBelle(options: TinkerBelleOptions): Promise<Ti
           return json({ error: error.message, needsPro: error.feature }, 402)
         return json({ error: error instanceof Error ? error.message : String(error) }, error instanceof ConnectionError ? 422 : 502)
       }
+    }
+
+    if (path === '/__tinkerbelle/mcp-settings/rotate' && request.method === 'POST') {
+      const address = `${options.origin()}/__tinkerbelle/mcp`
+      if (!(await licensing.entitlements()).pro)
+        return json({ error: new ProRequired('mcp').message, needsPro: 'mcp' }, 402)
+      const nextToken = crypto.randomUUID().replaceAll('-', '') + crypto.randomUUID().replaceAll('-', '')
+      try {
+        await secrets.set('mcp.token', nextToken)
+      }
+      catch (error) {
+        return json({ error: `Could not save the MCP token in the OS keychain: ${error instanceof Error ? error.message : String(error)}` }, 502)
+      }
+      mcpToken = nextToken
+      store.setSetting('mcp.enabled', true)
+      return json({ enabled: true, address, token: nextToken })
+    }
+
+    if (path === '/__tinkerbelle/mcp-audit' && request.method === 'GET') {
+      const limit = Number(new URL(request.url).searchParams.get('limit') ?? 50)
+      return json({ entries: store.mcpAuditLog(Number.isFinite(limit) ? limit : 50) })
     }
 
     if (path === '/__tinkerbelle/mcp-settings') {
@@ -1044,9 +1106,13 @@ export async function createTinkerBelle(options: TinkerBelleOptions): Promise<Ti
           ...(body.sandbox === true ? { sandbox: true } : {}),
           ...(body.readOnly === true ? { readOnly: true } : {}),
         })
+        if (!stopped && connection)
+          store.recordSqlRun(keyOf(connection), body.query, params, true, result.durationMs ?? null)
         return json(result)
       }
       catch (error) {
+        if (!stopped && connection)
+          store.recordSqlRun(keyOf(connection), body.query, params, false, null)
         return json({ error: error instanceof Error ? error.message : String(error) }, 422)
       }
     }
@@ -1143,6 +1209,12 @@ export async function createTinkerBelle(options: TinkerBelleOptions): Promise<Ti
       }
     }
 
+    if (path === '/__tinkerbelle/preferences/reset' && request.method === 'POST') {
+      store.setSetting('preferences', DEFAULT_PREFERENCES)
+      store.setSetting('workspace.ui', { theme: DEFAULT_PREFERENCES.theme, fontSize: DEFAULT_PREFERENCES.fontSize })
+      return json(DEFAULT_PREFERENCES)
+    }
+
     if (path === '/__tinkerbelle/preferences') {
       // What Settings changes. A window that was open before this build kept its look in the workspace, so that is where a first read starts.
       const stored = (): Preferences => mergePreferences(store.setting('workspace.ui', {}) as Partial<Preferences>, store.setting('preferences', {}))
@@ -1183,8 +1255,34 @@ export async function createTinkerBelle(options: TinkerBelleOptions): Promise<Ti
           pendingActivationKey = null
         return json(result, result.ok ? 200 : result.reason === 'device-limit' ? 409 : 422)
       }
-      if (request.method === 'DELETE')
-        return json(await licensing.release())
+      if (request.method === 'DELETE') {
+        const localOnly = new URL(request.url).searchParams.get('localOnly') === '1'
+        const released = await licensing.release({ localOnly })
+        return json(released, released.error ? 502 : 200)
+      }
+    }
+
+    if (path === '/__tinkerbelle/sql/history' && request.method === 'GET') {
+      const url = new URL(request.url)
+      const all = url.searchParams.get('scope') === 'all'
+      const limit = Number(url.searchParams.get('limit') ?? 50)
+      return json({ entries: store.sqlHistory(all ? undefined : (connection ? keyOf(connection) : undefined), Number.isFinite(limit) ? limit : 50) })
+    }
+
+    if (path === '/__tinkerbelle/ai/models' && request.method === 'GET') {
+      const rawProvider = new URL(request.url).searchParams.get('provider')
+      const provider = rawProvider === 'anthropic' || rawProvider === 'openai' || rawProvider === 'ollama' ? rawProvider : undefined
+      return json(await assistant.listModels(provider))
+    }
+
+    if (path === '/__tinkerbelle/ai/history') {
+      const connKey = connection ? keyOf(connection) : 'sandbox'
+      if (request.method === 'GET')
+        return json({ messages: store.chatMessages(connKey) })
+      if (request.method === 'DELETE') {
+        store.clearChatMessages(connKey)
+        return json({ ok: true })
+      }
     }
 
     if (path === '/__tinkerbelle/models' && request.method === 'GET') {
@@ -1213,7 +1311,7 @@ export async function createTinkerBelle(options: TinkerBelleOptions): Promise<Ti
     }
 
     if ((path === '/__tinkerbelle/ai/suggest' || path === '/__tinkerbelle/ai/ask') && request.method === 'POST') {
-      const parsed = await readJsonBody<{ before?: unknown, after?: unknown, messages?: unknown, code?: unknown, errorContext?: unknown }>(request)
+      const parsed = await readJsonBody<{ before?: unknown, after?: unknown, messages?: unknown, code?: unknown, selection?: unknown, errorContext?: unknown, schemaContext?: unknown, lastOutput?: unknown, stream?: unknown }>(request)
       if (!parsed.ok)
         return json({ error: parsed.error }, parsed.status)
       const body = parsed.value
@@ -1221,20 +1319,73 @@ export async function createTinkerBelle(options: TinkerBelleOptions): Promise<Ti
         return json({ error: 'Nothing was sent.' }, 400)
       try {
         await licensing.require('ai')
+        const connKey = connection ? keyOf(connection) : 'sandbox'
         if (path.endsWith('/suggest')) {
           if (typeof body.before !== 'string')
             return json({ error: 'Send the text before the cursor.' }, 400)
-          return json({ suggestion: await assistant.suggest({ before: body.before, after: typeof body.after === 'string' ? body.after : '', models, signal: request.signal }) })
+          return json({
+            suggestion: await assistant.suggest({
+              before: body.before,
+              after: typeof body.after === 'string' ? body.after : '',
+              models,
+              cacheScope: connKey,
+              signal: request.signal,
+            }),
+          })
         }
         if (!Array.isArray(body.messages) || !body.messages.every(item => item && typeof item === 'object' && typeof (item as ChatMessage).content === 'string'))
           return json({ error: 'Send the conversation.' }, 400)
-        return json(await assistant.ask({
+        const askInput = {
           messages: body.messages as ChatMessage[],
           code: typeof body.code === 'string' ? body.code : '',
+          ...(typeof body.selection === 'string' && body.selection.trim() ? { selection: body.selection } : {}),
           ...(typeof body.errorContext === 'string' && body.errorContext.trim() ? { errorContext: body.errorContext } : {}),
+          ...(typeof body.schemaContext === 'string' && body.schemaContext.trim() ? { schemaContext: body.schemaContext } : {}),
+          ...(typeof body.lastOutput === 'string' && body.lastOutput.trim() ? { lastOutput: body.lastOutput } : {}),
+          ...(environmentOf ? { environment: environmentOf } : {}),
           models,
           signal: request.signal,
-        }))
+        }
+        const wantsStream = body.stream === true || (request.headers.get('accept') ?? '').includes('application/x-ndjson')
+        const lastUserMsg = [...(body.messages as ChatMessage[])].reverse().find(m => m.role === 'user')
+        if (wantsStream) {
+          const encoder = new TextEncoder()
+          const stream = new ReadableStream<Uint8Array>({
+            async start(controller) {
+              const push = (obj: unknown): void => {
+                try {
+                  controller.enqueue(encoder.encode(`${JSON.stringify(obj)}\n`))
+                }
+                catch {}
+              }
+              try {
+                const res = await assistant.askStream(askInput, delta => push({ type: 'delta', text: delta }))
+                if (!stopped) {
+                  store.appendChatMessages(connKey, [
+                    ...(lastUserMsg ? [{ role: 'user' as const, content: lastUserMsg.content }] : []),
+                    { role: 'assistant' as const, content: res.answer, code: res.code },
+                  ])
+                }
+                push({ type: 'done', ...res })
+              }
+              catch (err) {
+                push({ type: 'error', error: err instanceof Error ? err.message : String(err) })
+              }
+              finally {
+                try { controller.close() } catch {}
+              }
+            },
+          })
+          return new Response(stream, { headers: { 'content-type': 'application/x-ndjson', 'cache-control': 'no-store', ...BASE_SECURITY_HEADERS } })
+        }
+        const res = await assistant.ask(askInput)
+        if (!stopped) {
+          store.appendChatMessages(connKey, [
+            ...(lastUserMsg ? [{ role: 'user' as const, content: lastUserMsg.content }] : []),
+            { role: 'assistant' as const, content: res.answer, code: res.code },
+          ])
+        }
+        return json(res)
       }
       catch (error) {
         if (error instanceof ProRequired)
@@ -1260,8 +1411,12 @@ export async function createTinkerBelle(options: TinkerBelleOptions): Promise<Ti
           }
         }
       }
-      const from = new URL(request.url).searchParams.get('from') === 'runtime' ? 'runtime' : 'file'
-      const command = logCommand(connection, { from, lines: 200 })
+      const logUrl = new URL(request.url)
+      const from = logUrl.searchParams.get('from') === 'runtime' ? 'runtime' : 'file'
+      const rawFile = logUrl.searchParams.get('file') || undefined
+      const rawLines = Number(logUrl.searchParams.get('lines') ?? '200')
+      const lines = Number.isFinite(rawLines) ? Math.min(Math.max(10, Math.floor(rawLines)), 2000) : 200
+      const command = logCommand(connection, { from, ...(rawFile ? { file: rawFile } : {}), lines })
       if (!command)
         return json({ error: 'This target has no log to follow.' }, 422)
       const encoder = new TextEncoder()

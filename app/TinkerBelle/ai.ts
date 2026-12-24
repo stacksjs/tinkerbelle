@@ -175,8 +175,83 @@ async function loadAiSubpaths(): Promise<AiModule> {
   }
 }
 
+export const AI_MODEL_PRESETS: Record<AiProvider, Array<{ id: string, label: string }>> = {
+  anthropic: [
+    { id: '', label: 'Default (Claude Sonnet 5.5)' },
+    { id: 'claude-sonnet-5-6', label: 'Claude Sonnet 5.6' },
+    { id: 'claude-sonnet-5-5', label: 'Claude Sonnet 5.5' },
+    { id: 'claude-opus-5-6', label: 'Claude Opus 5.6' },
+    { id: 'claude-haiku-5-5', label: 'Claude Haiku 5.5 (Fast)' },
+    { id: 'claude-haiku-4-5', label: 'Claude Haiku 4.5' },
+  ],
+  openai: [
+    { id: '', label: 'Default' },
+    { id: 'gpt-5', label: 'GPT-5' },
+    { id: 'gpt-5-mini', label: 'GPT-5 mini (Fast)' },
+    { id: 'gpt-4.1', label: 'GPT-4.1' },
+    { id: 'o4-mini', label: 'o4-mini' },
+  ],
+  ollama: [],
+}
+
+/** Normalize chat history so it starts with a user turn and never contains consecutive same-role turns (required by Anthropic). */
+export function normalizeChatMessages(raw: ChatMessage[]): ChatMessage[] {
+  const cleaned: ChatMessage[] = raw
+    .slice(-16)
+    .filter(message => message && (message.role === 'user' || message.role === 'assistant'))
+    .map(message => ({ role: message.role, content: String(message.content ?? '').slice(0, 8000) }))
+    .filter(message => message.content.trim().length > 0)
+  while (cleaned.length > 0 && cleaned[0]!.role === 'assistant')
+    cleaned.shift()
+  const merged: ChatMessage[] = []
+  for (const msg of cleaned) {
+    const prev = merged.at(-1)
+    if (prev && prev.role === msg.role) {
+      prev.content = `${prev.content}\n\n${msg.content}`.slice(0, 12_000)
+    }
+    else {
+      merged.push({ ...msg })
+    }
+  }
+  return merged
+}
+
 export class Assistant {
   constructor(private store: Store, private secrets: SecretStore = keychain, private load: () => Promise<AiModule> = loadAiSubpaths) {}
+
+  /** Discover installed models for Ollama (via `/api/tags`) or return curated presets for cloud providers. */
+  async listModels(provider?: AiProvider): Promise<{ provider: AiProvider, models: Array<{ id: string, label: string }>, reachable: boolean, error?: string }> {
+    const settings = this.settings()
+    const target = provider ?? settings.provider
+    if (target !== 'ollama')
+      return { provider: target, models: AI_MODEL_PRESETS[target], reachable: true }
+    try {
+      const response = await fetch(`${settings.host}/api/tags`, {
+        headers: { Accept: 'application/json' },
+        signal: AbortSignal.timeout(3_000),
+      })
+      if (!response.ok)
+        return { provider: 'ollama', models: [], reachable: false, error: `Ollama answered HTTP ${response.status}.` }
+      const data = await response.json() as { models?: Array<{ name?: string, model?: string }> }
+      const names = (data?.models ?? [])
+        .map(m => String(m?.name ?? m?.model ?? '').trim())
+        .filter(Boolean)
+      const unique = [...new Set(names)].sort((a, b) => a.localeCompare(b))
+      return {
+        provider: 'ollama',
+        models: unique.map(id => ({ id, label: id })),
+        reachable: true,
+      }
+    }
+    catch (error) {
+      return {
+        provider: 'ollama',
+        models: [],
+        reachable: false,
+        error: error instanceof Error ? error.message : 'Could not reach Ollama.',
+      }
+    }
+  }
 
   settings(): AiSettings {
     const merged = { ...defaultAiSettings, ...this.store.setting<Partial<AiSettings>>('ai', {}) }
@@ -213,6 +288,7 @@ export class Assistant {
       next.automatic = input.automatic
     if (typeof input.model === 'string')
       next.model = input.model.trim().slice(0, 120)
+    let hostRejected = false
     if (typeof input.host === 'string') {
       if (!input.host.trim()) {
         next.host = defaultAiSettings.host
@@ -221,6 +297,8 @@ export class Assistant {
         const normalized = normalizeOllamaHost(input.host)
         if (normalized)
           next.host = normalized
+        else
+          hostRejected = true
       }
     }
 
@@ -233,7 +311,8 @@ export class Assistant {
     }
 
     this.store.setSetting('ai', next)
-    return this.status()
+    const status = await this.status()
+    return hostRejected ? { ...status, hostRejected: true } as typeof status : status
   }
 
   private async config(): Promise<Record<string, unknown>> {
@@ -264,45 +343,148 @@ export class Assistant {
   }
 
   /** The continuation at the cursor, or an empty string when there is none. */
-  async suggest(input: { before: string, after?: string, models?: ModelSummary[], signal?: AbortSignal }): Promise<string> {
+  async suggest(input: { before: string, after?: string, models?: ModelSummary[], cacheScope?: string, signal?: AbortSignal }): Promise<string> {
     if (!input.before.trim())
       return ''
     const config = await this.config()
     const { complete } = await this.load()
-    const context = describeModels(input.models ?? [], 12)
     const before = input.before.slice(-8000)
     const after = (input.after ?? '').slice(0, 2000)
+    // Prioritize models referenced near the cursor so they survive `@stacksjs/ai/complete`'s 300-char context budget.
+    const allModels = input.models ?? []
+    const windowText = `${before.slice(-600)} ${after.slice(0, 200)}`
+    const prioritized = [...allModels].sort((a, b) => {
+      const aHit = windowText.includes(a.name) ? 0 : 1
+      const bHit = windowText.includes(b.name) ? 0 : 1
+      return aHit - bHit
+    })
+    const context = describeModels(prioritized, 12)
     const signal = combineSignal(input.signal, 30_000)
-    const result = await complete({ before, after, kind: 'code', ...(context ? { context } : {}), signal }, { config })
+    const result = await complete({
+      before,
+      after,
+      kind: 'code',
+      ...(context ? { context } : {}),
+      ...(input.cacheScope ? { cacheScope: input.cacheScope } : {}),
+      signal,
+    } as never, { config })
     return result.completion
   }
 
-  /** An answer to a question about the buffer, as text and the code in it. */
-  async ask(input: { messages: ChatMessage[], code?: string, errorContext?: string, models?: ModelSummary[], signal?: AbortSignal }): Promise<{ answer: string, code: string | null }> {
-    const config = await this.config()
-    const { createAIClient } = await this.load()
+  private buildAskPrompt(input: {
+    messages: ChatMessage[]
+    code?: string
+    selection?: string
+    errorContext?: string
+    schemaContext?: string
+    lastOutput?: string
+    environment?: string
+    models?: ModelSummary[]
+  }): { system: string, messages: ChatMessage[] } {
     const shape = describeModels(input.models ?? [])
     const codeSnippet = input.code?.trim() ? input.code.slice(0, 6000) : ''
     const codeFence = codeSnippet ? dynamicFence(codeSnippet) : '```'
+    const selectionSnippet = input.selection?.trim() ? input.selection.slice(0, 2000) : ''
     const errorSnippet = input.errorContext?.trim() ? input.errorContext.slice(0, 2000) : ''
+    const schemaSnippet = input.schemaContext?.trim() ? input.schemaContext.slice(0, 2000) : ''
+    const outputSnippet = input.lastOutput?.trim() ? input.lastOutput.slice(0, 1500) : ''
     const system = [
       ASSISTANT_SYSTEM,
+      ...(input.environment ? [`Target environment: ${input.environment}`] : []),
       shape ? `The app's models, as Name(columns); relations:\n${shape}` : 'No models are listed for this connection.',
+      ...(schemaSnippet ? [`Database tables and columns:\n${schemaSnippet}`] : []),
       codeSnippet ? `The buffer now holds:\n${codeFence}ts\n${codeSnippet}\n${codeFence}` : 'The buffer is empty.',
+      ...(selectionSnippet ? [`The user currently selected:\n${dynamicFence(selectionSnippet)}ts\n${selectionSnippet}\n${dynamicFence(selectionSnippet)}`] : []),
       ...(errorSnippet ? [`The last error/diagnostics from the buffer:\n${dynamicFence(errorSnippet)}text\n${errorSnippet}\n${dynamicFence(errorSnippet)}`] : []),
+      ...(outputSnippet ? [`Recent run output:\n${dynamicFence(outputSnippet)}text\n${outputSnippet}\n${dynamicFence(outputSnippet)}`] : []),
     ].join('\n\n')
-    const messages: ChatMessage[] = input.messages
-      .slice(-12)
-      .filter(message => message && (message.role === 'user' || message.role === 'assistant'))
-      .map(message => ({ role: message.role, content: String(message.content ?? '').slice(0, 8000) }))
-      .filter(message => message.content.trim().length > 0)
-    // Anthropic's Messages API rejects conversations whose first message has role "assistant".
-    while (messages.length > 0 && messages[0]!.role === 'assistant')
-      messages.shift()
+    const messages = normalizeChatMessages(input.messages)
     if (!messages.length)
       throw new AiNotReady('Ask a question first.')
+    return { system, messages }
+  }
+
+  /** An answer to a question about the buffer, as text and the code in it. */
+  async ask(input: {
+    messages: ChatMessage[]
+    code?: string
+    selection?: string
+    errorContext?: string
+    schemaContext?: string
+    lastOutput?: string
+    environment?: string
+    models?: ModelSummary[]
+    signal?: AbortSignal
+  }): Promise<{ answer: string, code: string | null, model?: string, finishReason?: string, truncated?: boolean, usage?: { promptTokens?: number, completionTokens?: number, totalTokens?: number } }> {
+    const config = await this.config()
+    const { createAIClient } = await this.load()
+    const { system, messages } = this.buildAskPrompt(input)
     const signal = combineSignal(input.signal, 90_000)
-    const result = await createAIClient(config).generate(messages, { system, maxTokens: 1600, signal })
-    return { answer: result.content, code: extractCode(result.content) }
+    const result = await createAIClient(config).generate(messages, { system, maxTokens: 1600, signal }) as {
+      content: string
+      model?: string
+      finishReason?: string
+      usage?: { promptTokens?: number, completionTokens?: number, totalTokens?: number }
+    }
+    const truncated = result.finishReason === 'max_tokens' || result.finishReason === 'length'
+    return {
+      answer: result.content,
+      code: extractCode(result.content),
+      ...(result.model ? { model: result.model } : {}),
+      ...(result.finishReason ? { finishReason: result.finishReason } : {}),
+      ...(truncated ? { truncated: true } : {}),
+      ...(result.usage ? { usage: result.usage } : {}),
+    }
+  }
+
+  /** Stream an answer token-by-token when the provider driver supports `streamEvents`. */
+  async askStream(
+    input: {
+      messages: ChatMessage[]
+      code?: string
+      selection?: string
+      errorContext?: string
+      schemaContext?: string
+      lastOutput?: string
+      environment?: string
+      models?: ModelSummary[]
+      signal?: AbortSignal
+    },
+    onDelta: (text: string) => void,
+  ): Promise<{ answer: string, code: string | null, model?: string, finishReason?: string, truncated?: boolean, usage?: { promptTokens?: number, completionTokens?: number, totalTokens?: number } }> {
+    const config = await this.config()
+    const { createAIClient } = await this.load()
+    const { system, messages } = this.buildAskPrompt(input)
+    const signal = combineSignal(input.signal, 90_000)
+    const client = createAIClient(config) as {
+      generate: (msgs: ChatMessage[], opts: Record<string, unknown>) => Promise<any>
+      streamEvents?: (msgs: ChatMessage[], opts: Record<string, unknown>) => AsyncIterable<{ type: string, text?: string, result?: any }>
+    }
+    if (typeof client.streamEvents !== 'function') {
+      const full = await this.ask(input)
+      if (full.answer) onDelta(full.answer)
+      return full
+    }
+    let content = ''
+    let doneResult: { model?: string, finishReason?: string, usage?: { promptTokens?: number, completionTokens?: number, totalTokens?: number } } | undefined
+    for await (const event of client.streamEvents(messages, { system, maxTokens: 1600, signal })) {
+      if (event.type === 'text' && typeof event.text === 'string') {
+        content += event.text
+        onDelta(event.text)
+      }
+      else if (event.type === 'done' && event.result) {
+        doneResult = event.result
+      }
+    }
+    const finishReason = doneResult?.finishReason
+    const truncated = finishReason === 'max_tokens' || finishReason === 'length'
+    return {
+      answer: content,
+      code: extractCode(content),
+      ...(doneResult?.model ? { model: doneResult.model } : {}),
+      ...(finishReason ? { finishReason } : {}),
+      ...(truncated ? { truncated: true } : {}),
+      ...(doneResult?.usage ? { usage: doneResult.usage } : {}),
+    }
   }
 }

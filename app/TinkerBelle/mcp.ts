@@ -80,7 +80,16 @@ function boundedJsonResult(payload: unknown, structured?: Record<string, unknown
       size += piece.length + 4
     }
     const summary = { items: kept, total: payload.length, truncated: true }
-    return text(JSON.stringify(summary, null, 2), { ...structured, truncated: true, total: payload.length })
+    // Replace any unbounded array inside `structured` with the bounded `kept` slice.
+    const boundedStructured: Record<string, unknown> = {}
+    if (structured) {
+      for (const [k, v] of Object.entries(structured))
+        boundedStructured[k] = Array.isArray(v) && v.length === payload.length ? kept : v
+    }
+    else {
+      boundedStructured.items = kept
+    }
+    return text(JSON.stringify(summary, null, 2), { ...boundedStructured, truncated: true, total: payload.length })
   }
   if (payload && typeof payload === 'object') {
     const rec = { ...(payload as Record<string, unknown>) }
@@ -186,7 +195,7 @@ export function mcpTools(host: McpHost, store: Store, render: (value: any) => st
     return current ? summarize(current.connection).key : undefined
   }
 
-  return [
+  const rawTools = [
     {
       name: 'list_connections',
       description: 'List the places TinkerBelle can run code: the connection open in the window and the recent ones (local projects, servers, containers, pods). Use a key from here with evaluate.',
@@ -285,11 +294,36 @@ export function mcpTools(host: McpHost, store: Store, render: (value: any) => st
             frames.push(frame)
           }, runOpts)
           const summary = summarizeFrames(frames, render)
+          const stdoutParts: string[] = []
+          const stderrParts: string[] = []
+          const dumps: string[] = []
+          const probes: Array<{ line: number, kind: string, value?: string, ms?: number }> = []
+          const queries: Array<{ sql: string, durationMs?: number, error?: string }> = []
+          let renderedResult: string | undefined
+          let renderedError: string | undefined
+          let durationMs: number | undefined
+          for (const frame of frames as any[]) {
+            if (frame.type === 'stdout') stdoutParts.push(String(frame.text ?? ''))
+            else if (frame.type === 'stderr' || frame.type === 'stray') stderrParts.push(String(frame.text ?? ''))
+            else if (frame.type === 'dump') dumps.push(render(frame.value))
+            else if (frame.type === 'probe') probes.push({ line: Number(frame.line) || 0, kind: String(frame.kind ?? 'value'), ...(frame.kind === 'time' ? { ms: Number(frame.ms) } : { value: render(frame.value) }) })
+            else if (frame.type === 'query') queries.push({ sql: String(frame.sql ?? ''), ...(typeof frame.durationMs === 'number' ? { durationMs: frame.durationMs } : {}), ...(frame.error ? { error: String(frame.error) } : {}) })
+            else if (frame.type === 'result') { renderedResult = render(frame.value); if (typeof frame.durationMs === 'number') durationMs = frame.durationMs }
+            else if (frame.type === 'error') { renderedError = render(frame.error); if (typeof frame.durationMs === 'number') durationMs = frame.durationMs }
+          }
           return text(
             summary.text || '(no output)',
             {
               ok: summary.ok,
               environment,
+              ...(renderedResult !== undefined ? { result: renderedResult.slice(0, 16_000) } : {}),
+              ...(renderedError !== undefined ? { error: renderedError.slice(0, 8_000) } : {}),
+              ...(durationMs !== undefined ? { durationMs } : {}),
+              ...(stdoutParts.length ? { stdout: stdoutParts.join('').slice(0, 16_000) } : {}),
+              ...(stderrParts.length ? { stderr: stderrParts.join('').slice(0, 8_000) } : {}),
+              ...(dumps.length ? { dumps: dumps.slice(0, 20) } : {}),
+              ...(probes.length ? { probes: probes.slice(0, 30) } : {}),
+              ...(queries.length ? { queries: queries.slice(0, 30) } : {}),
               ...(summary.sandboxed ? { sandboxed: true, rolledBack: summary.rolledBack } : {}),
               ...(summary.readOnly ? { readOnly: true } : {}),
               ...(streamTruncated ? { truncated: true } : {}),
@@ -620,6 +654,7 @@ export function mcpTools(host: McpHost, store: Store, render: (value: any) => st
         },
         additionalProperties: false,
       },
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
       execute: async (args: Record<string, unknown>) => {
         if (!host.current())
           return text('Nothing is connected. Open a connection first.', undefined, true)
@@ -700,6 +735,176 @@ export function mcpTools(host: McpHost, store: Store, render: (value: any) => st
           return text('Could not save snippet.', undefined, true)
         return text(`Saved snippet ${snippet.id}: ${snippet.title}`, { id: snippet.id })
       },
+    },
+  ]
+  return rawTools.map(tool => ({
+    ...tool,
+    annotations: tool.annotations?.readOnlyHint
+      ? { destructiveHint: false, idempotentHint: true, openWorldHint: false, ...tool.annotations }
+      : { openWorldHint: false, ...tool.annotations },
+    execute: async (args: Record<string, unknown>) => {
+      const started = performance.now()
+      try {
+        const res = await tool.execute(args)
+        const durationMs = Math.round((performance.now() - started) * 100) / 100
+        store.recordMcpAudit({
+          tool: tool.name,
+          connection: connectionKey() ?? null,
+          ok: !res.isError,
+          durationMs,
+          summary: res.content[0]?.text?.slice(0, 180) ?? '',
+        })
+        return res
+      }
+      catch (error) {
+        const durationMs = Math.round((performance.now() - started) * 100) / 100
+        store.recordMcpAudit({
+          tool: tool.name,
+          connection: connectionKey() ?? null,
+          ok: false,
+          durationMs,
+          summary: error instanceof Error ? error.message : String(error),
+        })
+        throw error
+      }
+    },
+  }))
+}
+
+export function mcpResources(host: McpHost, store: Store) {
+  const connectionKey = (): string | undefined => {
+    const current = host.current()
+    return current ? summarize(current.connection).key : undefined
+  }
+  return [
+    {
+      uri: 'tinkerbelle://connection',
+      name: 'Active Connection',
+      description: 'The currently open TinkerBelle connection and environment.',
+      mimeType: 'application/json',
+      read: () => {
+        const current = host.current()
+        return JSON.stringify(current ? { ...summarize(current.connection), environment: current.environment, running: current.running !== false } : null, null, 2)
+      },
+    },
+    {
+      uri: 'tinkerbelle://models',
+      name: 'Application Models',
+      description: 'Schema summary (columns and relations, no row data) for all models in the open app.',
+      mimeType: 'application/json',
+      read: () => JSON.stringify(host.models(), null, 2),
+    },
+    {
+      uri: 'tinkerbelle://schema',
+      name: 'Database Schema',
+      description: 'Live database tables, columns, and row counts for the open connection.',
+      mimeType: 'application/json',
+      read: async () => JSON.stringify(host.schema ? await host.schema() : [], null, 2),
+    },
+    {
+      uri: 'tinkerbelle://routes',
+      name: 'Registered Routes',
+      description: 'HTTP routes registered in the open application.',
+      mimeType: 'application/json',
+      read: async () => JSON.stringify(host.routes ? await host.routes() : [], null, 2),
+    },
+    {
+      uri: 'tinkerbelle://history/recent',
+      name: 'Recent Run History',
+      description: 'Most recent 30 evaluations for the open connection.',
+      mimeType: 'application/json',
+      read: () => JSON.stringify(store.history({ connection: connectionKey(), limit: 30 }), null, 2),
+    },
+    {
+      uri: 'tinkerbelle://snippets',
+      name: 'Saved Snippets',
+      description: 'Saved TinkerBelle snippets for the open connection and global scope.',
+      mimeType: 'application/json',
+      read: () => JSON.stringify(store.snippets(connectionKey()), null, 2),
+    },
+  ]
+}
+
+export function mcpPrompts(host: McpHost) {
+  return [
+    {
+      name: 'debug-last-error',
+      description: 'Inspect the open connection, models, and recent runs to diagnose an error.',
+      arguments: [{ name: 'error', description: 'Optional error message or stack trace to focus on.', required: false }],
+      get: (args: Record<string, string>) => {
+        const current = host.current()
+        const target = current ? `${summarize(current.connection).label} (${current.environment || 'local'})` : 'no active connection'
+        return {
+          description: 'Debug an error in the active TinkerBelle session.',
+          messages: [{
+            role: 'user' as const,
+            content: {
+              type: 'text' as const,
+              text: `Diagnose the issue on ${target}.${args.error ? `\n\nError:\n${args.error}` : ''}\n\nStart by checking list_models, get_history, and running read-only diagnostics (readOnly: true or sandbox: true).`,
+            },
+          }],
+        }
+      },
+    },
+    {
+      name: 'inspect-n-plus-one',
+      description: 'Check an ORM snippet for N+1 SQL queries and suggest eager loading.',
+      arguments: [{ name: 'code', description: 'TypeScript snippet to profile.', required: true }],
+      get: (args: Record<string, string>) => ({
+        description: 'Profile SQL queries emitted by a snippet.',
+        messages: [{
+          role: 'user' as const,
+          content: {
+            type: 'text' as const,
+            text: `Run the following snippet with sandbox: true and readOnly: true using evaluate, inspect the captured SQL queries for N+1 patterns, and propose an optimized version using eager loading:\n\n\`\`\`ts\n${args.code}\n\`\`\``,
+          },
+        }],
+      }),
+    },
+    {
+      name: 'audit-failed-jobs',
+      description: 'Inspect queue status and summarize recent failed jobs.',
+      arguments: [],
+      get: () => ({
+        description: 'Audit queue health and recent failures.',
+        messages: [{
+          role: 'user' as const,
+          content: {
+            type: 'text' as const,
+            text: 'Call inspect_queue to list pending, delayed, and failed jobs, group recurring failure reasons, and recommend fixes without mutating production data.',
+          },
+        }],
+      }),
+    },
+    {
+      name: 'explore-model',
+      description: 'Inspect a model schema, relations, row count, and sample structure.',
+      arguments: [{ name: 'model', description: 'Model name to inspect (e.g. User).', required: true }],
+      get: (args: Record<string, string>) => ({
+        description: `Explore the ${args.model} model.`,
+        messages: [{
+          role: 'user' as const,
+          content: {
+            type: 'text' as const,
+            text: `Inspect the "${args.model}" model using list_models and get_schema, then summarize its attributes, relations, and table row count.`,
+          },
+        }],
+      }),
+    },
+    {
+      name: 'safe-production-query',
+      description: 'Draft and EXPLAIN a strictly read-only SQL query before executing it.',
+      arguments: [{ name: 'question', description: 'What you want to check in the database.', required: true }],
+      get: (args: Record<string, string>) => ({
+        description: 'Run a safe read-only query with EXPLAIN first.',
+        messages: [{
+          role: 'user' as const,
+          content: {
+            type: 'text' as const,
+            text: `Answer the following question safely without modifying any data: "${args.question}".\n1. Inspect get_schema first.\n2. Run explain_sql on your proposed SELECT query to verify index usage.\n3. Execute with run_sql using readOnly: true and a sensible LIMIT.`,
+          },
+        }],
+      }),
     },
   ]
 }

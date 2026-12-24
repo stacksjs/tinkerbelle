@@ -24,6 +24,8 @@ export interface Standing {
   updatesUntil: string | null
   expiresAt: string | null
   lastCheckedAt: string | null
+  checkBy?: string | null
+  clockSkewed?: boolean
   offline: boolean
 }
 
@@ -43,7 +45,7 @@ export interface Entitlements {
 interface LicenseClient {
   activate: (key: string, device: { id: string, name?: string, platform?: string, appVersion?: string }) => Promise<{ ok: true, standing: Standing } | { ok: false, reason: string, message: string, devices?: Array<{ name: string | null, platform: string | null, lastSeenAt: string | null }> }>
   standing: () => Promise<Standing>
-  release: () => Promise<unknown>
+  release: (options?: { localOnly?: boolean }) => Promise<{ ok?: boolean, message?: string } | unknown>
 }
 
 type ClientFactory = (options: {
@@ -123,9 +125,9 @@ export class Licensing {
     return this.client
   }
 
-  /** What the app may do. Cheap to call: the answer is kept for a minute. */
+  /** What the app may do. Cheap to call: the answer is kept for a minute (monotonic clock). */
   async entitlements(fresh = false): Promise<Entitlements> {
-    if (!fresh && this.cached && Date.now() - this.cached.at < this.cached.ttlMs)
+    if (!fresh && this.cached && performance.now() - this.cached.at < this.cached.ttlMs)
       return this.cached.value
     if (!fresh && this.inflightEntitlements)
       return this.inflightEntitlements
@@ -157,7 +159,7 @@ export class Licensing {
           ? { ...base, pro: true, source: 'beta', standing, ...(transientError ? { error: transientError } : {}) }
           : { ...base, pro: false, source: 'none', standing, ...(transientError ? { error: transientError } : {}) }
       if (myGen === this.generation)
-        this.cached = { at: Date.now(), ttlMs: transientError ? 5_000 : 60_000, value }
+        this.cached = { at: performance.now(), ttlMs: transientError ? 5_000 : 60_000, value }
       return value
     })()
     this.inflightEntitlements = work
@@ -211,17 +213,32 @@ export class Licensing {
   }
 
   /** Give this device's slot back, so the license can be used on another one. */
-  async release(): Promise<Entitlements> {
+  async release(options: { localOnly?: boolean } = {}): Promise<Entitlements> {
     let releaseError: string | undefined
     try {
       const client = await this.load()
-      await client?.release()
+      const outcome = await client?.release(options.localOnly ? { localOnly: true } : undefined)
+      if (outcome && typeof outcome === 'object' && 'ok' in outcome && (outcome as { ok?: unknown }).ok === false) {
+        const msg = (outcome as { message?: unknown }).message
+        releaseError = typeof msg === 'string' && msg ? msg : 'Could not release this device on the license server.'
+      }
+      if (options.localOnly && releaseError) {
+        // Fallback for older `@stacksjs/commerce` builds without `localOnly` support: clear keychain directly when requested.
+        await this.secrets.delete('license.license').catch(() => {})
+        releaseError = undefined
+      }
     }
     catch (error) {
-      releaseError = error instanceof Error ? error.message : 'Could not release this device on the license server.'
+      if (options.localOnly) {
+        await this.secrets.delete('license.license').catch(() => {})
+      }
+      else {
+        releaseError = error instanceof Error ? error.message : 'Could not release this device on the license server.'
+      }
     }
     this.generation++
-    this.lastVerifiedStanding = null
+    if (!releaseError)
+      this.lastVerifiedStanding = null
     this.cached = undefined
     const next = await this.entitlements(true)
     return releaseError ? { ...next, error: releaseError } : next
