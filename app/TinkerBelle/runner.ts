@@ -25,11 +25,10 @@ import type {
   TinkerTableSummary,
 } from './protocol'
 import { Buffer } from 'node:buffer'
-import process from 'node:process'
 import { createFrameReader } from '@stacksjs/tinker'
 import {
   configFallbackSnippet,
-  DRIVER_BOOTSTRAP,
+  driverBootstrapSnippet,
   PANELS_SNIPPET,
   plain,
   ROUTES_FALLBACK_SNIPPET,
@@ -40,6 +39,7 @@ import {
   toTables,
 } from './driver'
 import { ownEnvKeys, sessionEnvironment } from './environment'
+import { killProcessTree } from './process'
 import { CONFIG_REDACTED, isSecretKey, redactConfigValue } from './protocol'
 
 export type {
@@ -68,6 +68,7 @@ export type {
 }
 
 const MAX_STDOUT_LINE_BYTES = 32 * 1024 * 1024
+const MAX_REQUEST_BYTES = 16 * 1024 * 1024
 const DEFAULT_READY_TIMEOUT_MS = 30_000
 
 /**
@@ -364,7 +365,28 @@ export class Runner {
     let reader = createFrameReader()
     const decoder = new TextDecoder()
     let pendingLineBytes = 0
+    let pendingLineStartsWithFrame = false
     let discardingUntilNewline = false
+    const failHeadForOversizedFrame = (): void => {
+      const err = new RunnerProtocolError('Response frame exceeded 32 MiB limit and was dropped.')
+      const firstPending = this.pendingRequests.values().next().value as PendingRequest | undefined
+      if (firstPending) {
+        clearTimeout(firstPending.timer)
+        this.pendingRequests.delete(firstPending.key)
+        firstPending.reject(err)
+        return
+      }
+      if (this.activeRuns.length > 0) {
+        const head = this.activeRuns.shift()!
+        const handler = this.handlers.get(head)
+        if (handler) {
+          if (handler.timer)
+            clearTimeout(handler.timer)
+          this.handlers.delete(head)
+          handler.done(err)
+        }
+      }
+    }
     const safeDeliver = (fn: () => void): void => {
       try {
         fn()
@@ -454,29 +476,61 @@ export class Runner {
           discardingUntilNewline = false
           text = text.slice(nl + 1)
           pendingLineBytes = 0
+          pendingLineStartsWithFrame = false
         }
-        const firstNl = text.indexOf('\n')
-        if (firstNl === -1) {
-          pendingLineBytes += Buffer.byteLength(text, 'utf8')
-          if (pendingLineBytes > MAX_STDOUT_LINE_BYTES) {
-            reader = createFrameReader()
-            pendingLineBytes = 0
-            discardingUntilNewline = true
-            safeDeliver(() => this.toCurrent({ type: 'stray', id: this.activeRuns[0] ?? '', stream: 'stderr', text: '[stdout line exceeded 32 MiB limit and was dropped]\n' }))
-            continue
+        // Inspect every line boundary inside the chunk so a huge middle line cannot bypass MAX_STDOUT_LINE_BYTES.
+        let cursor = 0
+        let safeOut = ''
+        while (cursor < text.length) {
+          const nl = text.indexOf('\n', cursor)
+          if (nl === -1) {
+            const rem = text.slice(cursor)
+            if (pendingLineBytes === 0 && rem.length > 0)
+              pendingLineStartsWithFrame = rem.charCodeAt(0) === 0x1E
+            pendingLineBytes += Buffer.byteLength(rem, 'utf8')
+            if (pendingLineBytes > MAX_STDOUT_LINE_BYTES) {
+              if (safeOut) {
+                dispatch(reader.push(safeOut))
+                safeOut = ''
+              }
+              reader = createFrameReader()
+              const wasFrame = pendingLineStartsWithFrame
+              pendingLineBytes = 0
+              pendingLineStartsWithFrame = false
+              discardingUntilNewline = true
+              safeDeliver(() => this.toCurrent({ type: 'stray', id: this.activeRuns[0] ?? '', stream: 'stderr', text: '[stdout line exceeded 32 MiB limit and was dropped]\n' }))
+              if (wasFrame)
+                failHeadForOversizedFrame()
+            }
+            else {
+              safeOut += rem
+            }
+            break
           }
-        }
-        else {
-          const headBytes = pendingLineBytes + Buffer.byteLength(text.slice(0, firstNl), 'utf8')
-          const lastNl = text.lastIndexOf('\n')
-          pendingLineBytes = Buffer.byteLength(text.slice(lastNl + 1), 'utf8')
-          if (headBytes > MAX_STDOUT_LINE_BYTES) {
+          const segment = text.slice(cursor, nl)
+          if (pendingLineBytes === 0 && segment.length > 0)
+            pendingLineStartsWithFrame = segment.charCodeAt(0) === 0x1E
+          const lineBytes = pendingLineBytes + Buffer.byteLength(segment, 'utf8')
+          const wasFrame = pendingLineStartsWithFrame
+          pendingLineBytes = 0
+          pendingLineStartsWithFrame = false
+          if (lineBytes > MAX_STDOUT_LINE_BYTES) {
+            if (safeOut) {
+              dispatch(reader.push(safeOut))
+              safeOut = ''
+            }
             reader = createFrameReader()
-            text = text.slice(firstNl + 1)
             safeDeliver(() => this.toCurrent({ type: 'stray', id: this.activeRuns[0] ?? '', stream: 'stderr', text: '[stdout line exceeded 32 MiB limit and was dropped]\n' }))
+            if (wasFrame)
+              failHeadForOversizedFrame()
           }
+          else {
+            safeOut += `${segment}\n`
+          }
+          cursor = nl + 1
         }
-        dispatch(reader.push(text))
+        if (safeOut)
+          dispatch(reader.push(safeOut))
       }
       if (!discardingUntilNewline) {
         const tail = decoder.decode()
@@ -538,6 +592,9 @@ export class Runner {
     const id = 'id' in options ? options.id : `${op[0] ?? 'q'}${++this.counter}`
     const key = options.key ?? id ?? `${op}:${++this.counter}`
     const requestPayload = id !== undefined ? { op, id, ...payload } : { op, ...payload }
+    const wire = `${JSON.stringify(requestPayload)}\n`
+    if (Buffer.byteLength(wire, 'utf8') > MAX_REQUEST_BYTES)
+      return Promise.reject(new RunnerProtocolError(`Request "${op}" exceeds the 16 MiB wire limit.`, id))
 
     return new Promise<T>((resolve, reject) => {
       const timer = setTimeout(() => {
@@ -556,7 +613,7 @@ export class Runner {
         timer,
       })
 
-      if (!this.send(`${JSON.stringify(requestPayload)}\n`)) {
+      if (!this.send(wire)) {
         clearTimeout(timer)
         this.pendingRequests.delete(key)
         reject(new RunnerExited(this.proc.exitCode, this.stderrTail))
@@ -565,7 +622,7 @@ export class Runner {
   }
 
   /** Evaluate a legacy fallback snippet and decode its serialized result into plain JSON data. */
-  private async evalPlain(code: string): Promise<unknown> {
+  private async evalPlain(code: string, timeoutMs = 15_000): Promise<unknown> {
     let resultValue: unknown
     let hasResult = false
     let errorMessage = ''
@@ -578,7 +635,7 @@ export class Runner {
       else if (seen.type === 'error') {
         errorMessage = seen.error?.message ?? 'Evaluation failed.'
       }
-    })
+    }, { timeoutMs })
     if (errorMessage)
       throw new Error(errorMessage)
     return hasResult ? resultValue : undefined
@@ -591,6 +648,17 @@ export class Runner {
     const id = options.id ?? `r${++this.counter}`
     if (this.handlers.has(id))
       return Promise.reject(new RunnerProtocolError(`Evaluation "${id}" is already in progress.`, id))
+    const request: Record<string, unknown> = { op: 'eval', id, code }
+    if (typeof options.settle === 'boolean')
+      request.settle = options.settle
+    if (options.sandbox === true)
+      request.sandbox = true
+    if (options.readOnly === true)
+      request.readOnly = true
+    const wire = `${JSON.stringify(request)}\n`
+    if (Buffer.byteLength(wire, 'utf8') > MAX_REQUEST_BYTES)
+      return Promise.reject(new RunnerProtocolError('Evaluation code exceeds the 16 MiB wire limit.', id))
+
     return new Promise((resolve, reject) => {
       let timer: ReturnType<typeof setTimeout> | undefined
       if (options.timeoutMs && options.timeoutMs > 0) {
@@ -609,14 +677,7 @@ export class Runner {
       }
       this.handlers.set(id, { onFrame, done: error => error ? reject(error) : resolve(), timer })
       this.activeRuns.push(id)
-      const request: Record<string, unknown> = { op: 'eval', id, code }
-      if (typeof options.settle === 'boolean')
-        request.settle = options.settle
-      if (options.sandbox === true)
-        request.sandbox = true
-      if (options.readOnly === true)
-        request.readOnly = true
-      if (!this.send(`${JSON.stringify(request)}\n`)) {
+      if (!this.send(wire)) {
         if (timer)
           clearTimeout(timer)
         this.handlers.delete(id)
@@ -664,7 +725,7 @@ export class Runner {
     catch (error) {
       if (!(error instanceof RunnerUnsupportedOpError))
         throw error
-      const legacy = await this.evalPlain(DRIVER_BOOTSTRAP) as { name?: string, hasPanels?: boolean, panels?: boolean, path?: string } | null | undefined
+      const legacy = await this.evalPlain(driverBootstrapSnippet(options.reload === true), timeoutMs) as { name?: string, hasPanels?: boolean, panels?: boolean, path?: string } | null | undefined
       if (!legacy || typeof legacy !== 'object')
         return null
       return {
@@ -687,7 +748,7 @@ export class Runner {
     catch (error) {
       if (!(error instanceof RunnerUnsupportedOpError))
         throw error
-      const legacy = await this.evalPlain(PANELS_SNIPPET)
+      const legacy = await this.evalPlain(PANELS_SNIPPET, timeoutMs)
       return toPanels(legacy)
     }
   }
@@ -704,7 +765,7 @@ export class Runner {
     catch (error) {
       if (!(error instanceof RunnerUnsupportedOpError))
         throw error
-      const legacy = await this.evalPlain(ROUTES_FALLBACK_SNIPPET)
+      const legacy = await this.evalPlain(ROUTES_FALLBACK_SNIPPET, timeoutMs)
       return toRoutes(legacy)
     }
   }
@@ -726,7 +787,7 @@ export class Runner {
     catch (error) {
       if (!(error instanceof RunnerUnsupportedOpError))
         throw error
-      const legacy = await this.evalPlain(schemaFallbackSnippet(table))
+      const legacy = await this.evalPlain(schemaFallbackSnippet(table), timeoutMs)
       return toTables(legacy)
     }
   }
@@ -753,7 +814,7 @@ export class Runner {
     catch (error) {
       if (!(error instanceof RunnerUnsupportedOpError))
         throw error
-      const legacy = await this.evalPlain(configFallbackSnippet(section))
+      const legacy = await this.evalPlain(configFallbackSnippet(section), timeoutMs)
       if (hasSecretSegment && legacy !== undefined)
         return CONFIG_REDACTED
       return redactConfigValue(legacy)
@@ -804,7 +865,7 @@ export class Runner {
   async sql(query: string, params?: unknown[], options: TinkerSqlOptions & { timeoutMs?: number } = {}): Promise<TinkerSqlResult> {
     const timeoutMs = options.timeoutMs ?? 30_000
     try {
-      const frame = await this.sendRequest<{ type: 'sql', id?: string, rows: Record<string, unknown>[], columns: string[], durationMs: number, sandboxed?: boolean, rolledBack?: boolean, readOnly?: boolean }>(
+      const frame = await this.sendRequest<{ type: 'sql', id?: string, rows: Record<string, unknown>[], columns: string[], durationMs: number, truncated?: boolean, totalRows?: number, sandboxed?: boolean, rolledBack?: boolean, readOnly?: boolean }>(
         'sql',
         {
           query,
@@ -819,6 +880,7 @@ export class Runner {
         rows: Array.isArray(frame.rows) ? frame.rows : [],
         columns: Array.isArray(frame.columns) ? frame.columns : [],
         durationMs: typeof frame.durationMs === 'number' ? frame.durationMs : 0,
+        ...(frame.truncated ? { truncated: true, ...(typeof frame.totalRows === 'number' ? { totalRows: frame.totalRows } : {}) } : {}),
         ...(frame.sandboxed ? { sandboxed: true, rolledBack: frame.rolledBack } : {}),
         ...(frame.readOnly ? { readOnly: true } : {}),
       }
@@ -828,7 +890,7 @@ export class Runner {
         throw error
       if (options.sandbox || options.readOnly)
         throw new Error('This older target does not support sandboxed or read-only SQL execution.')
-      const legacy = await this.evalPlain(sqlFallbackSnippet(query, params)) as Partial<TinkerSqlResult> | undefined
+      const legacy = await this.evalPlain(sqlFallbackSnippet(query, params), timeoutMs) as Partial<TinkerSqlResult> | undefined
       return {
         rows: Array.isArray(legacy?.rows) ? legacy.rows : [],
         columns: Array.isArray(legacy?.columns) ? legacy.columns : [],
@@ -897,7 +959,7 @@ export class Runner {
   async cancel(id?: string, timeoutMs = 4000): Promise<{ cancelled: boolean, supported: boolean }> {
     const targetId = id ?? this.activeRuns[0]
     try {
-      await this.sendRequest<{ type: 'cancelled', id?: string }>(
+      const frame = await this.sendRequest<{ type: 'cancelled', id?: string, aborted?: boolean }>(
         'cancel',
         {},
         'cancelled',
@@ -907,7 +969,7 @@ export class Runner {
           key: targetId ? `cancel:${targetId}` : `cancel:__any__${++this.counter}`,
         },
       )
-      return { cancelled: true, supported: true }
+      return { cancelled: frame.aborted !== false, supported: true }
     }
     catch (error) {
       if (error instanceof RunnerUnsupportedOpError)
@@ -955,28 +1017,10 @@ export class Runner {
       // Graceful exit wait (~300ms) -> SIGTERM -> (~250ms) -> SIGKILL (+ Windows process tree kill)
       if (await waitExit(300))
         return
-      try {
-        this.proc.kill('SIGTERM')
-      }
-      catch {
-        // Already exited.
-      }
+      killProcessTree(this.proc, 'SIGTERM')
       if (await waitExit(250))
         return
-      if (process.platform === 'win32' && this.proc.pid) {
-        try {
-          Bun.spawnSync(['taskkill', '/T', '/F', '/PID', String(this.proc.pid)], { stdout: 'ignore', stderr: 'ignore', windowsHide: true })
-        }
-        catch {
-          // Fall through to direct SIGKILL.
-        }
-      }
-      try {
-        this.proc.kill('SIGKILL')
-      }
-      catch {
-        // Already exited.
-      }
+      killProcessTree(this.proc, 'SIGKILL')
       await waitExit(250)
     })()
     return this.stopPromise

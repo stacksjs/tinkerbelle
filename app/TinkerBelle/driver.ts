@@ -27,15 +27,16 @@ export type PanelSection = TinkerPanelSection
 export type Panel = TinkerPanel
 export type DriverInfo = TinkerDriverInfo
 
-/** Legacy eval fallback when talking to an older target without `{ op: 'driver' }`. */
-export const DRIVER_BOOTSTRAP = `
+export function driverBootstrapSnippet(reload = false): string {
+  return `
 await (async () => {
   const { existsSync } = await import('node:fs')
   const { join } = await import('node:path')
   const { pathToFileURL } = await import('node:url')
   const file = ['.tinkerbelle/driver.ts', '.tinkerbelle/driver.js'].map(name => join(process.cwd(), name)).find(existsSync)
   if (!file) return null
-  const loaded = await import(pathToFileURL(file).href)
+  const href = ${reload ? `pathToFileURL(file).href + '?t=' + Date.now()` : `pathToFileURL(file).href`}
+  const loaded = await import(href)
   const driver = loaded.default ?? loaded
   if (typeof driver.boot === 'function') await driver.boot()
   if (typeof driver.globals === 'function') Object.assign(globalThis, await driver.globals() ?? {})
@@ -43,6 +44,10 @@ await (async () => {
   return { name: typeof driver.name === 'string' ? driver.name : '', hasPanels: typeof driver.panels === 'function', panels: typeof driver.panels === 'function', path: file }
 })()
 `
+}
+
+/** Legacy eval fallback when talking to an older target without `{ op: 'driver' }`. */
+export const DRIVER_BOOTSTRAP = driverBootstrapSnippet(false)
 
 /**
  * Legacy eval fallback when talking to an older target without `{ op: 'panels' }`.
@@ -256,7 +261,17 @@ await (async () => {
   } else if (typeof handle.query === 'function') {
     const s = handle.query(q)
     if (s && typeof s.all === 'function') {
-      try { raw = s.all(...p) } catch { raw = typeof s.run === 'function' ? (s.run(...p), []) : [] }
+      try {
+        raw = s.all(...p)
+      } catch (allErr) {
+        const msg = allErr instanceof Error ? allErr.message : String(allErr)
+        if (typeof s.run === 'function' && /does not return|no rows|not a query|use run/i.test(msg)) {
+          s.run(...p)
+          raw = []
+        } else {
+          throw allErr
+        }
+      }
     } else raw = await s
   } else if (typeof handle.execute === 'function') {
     raw = await handle.execute(q, p)

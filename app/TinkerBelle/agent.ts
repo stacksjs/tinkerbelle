@@ -45,6 +45,7 @@ export interface AgentHandle {
   csrfToken: string
   /** Resolves when the window has made its first authorized call. */
   windowReady: Promise<void>
+  setPendingActivationKey: (key: string) => void
   stop: () => Promise<void>
 }
 
@@ -72,6 +73,7 @@ export async function startAgent(options: {
   storePath?: string
   secrets?: SecretStore
   open?: Connection
+  activationKey?: string
   licensing?: LicensingOptions
   requireProjectTrust?: boolean
   launchTokenTtlMs?: number
@@ -124,103 +126,123 @@ export async function startAgent(options: {
 
   const { serve } = await import('bun-plugin-stx/serve')
   let serveError: unknown
-  // serve() keeps the process alive and does not resolve; it is not awaited.
-  void Promise.resolve(serve({
-    patterns: [join(root, 'resources/desktop')],
-    port,
-    hostname: '127.0.0.1',
-    // The component library answers first here. The framework's defaults
-    // ship dashboard components under some of the same names (its own
-    // CodeEditor among them), and a desktop screen wants the library's.
-    componentsDir: join(root, 'node_modules/@stacksjs/components/src/ui'),
-    additionalComponentsDirs: [join(root, 'resources/desktop/components')],
-    quiet: options.quiet !== false,
-    onRequest: async (request: Request, server?: { requestIP?: (req: Request) => { address?: string } | null, stop?: (closeActive?: boolean) => void }) => {
-      if (server && !capturedServer)
-        capturedServer = server
+  const startServerOn = (targetPort: number): void => {
+    serveError = undefined
+    // serve() keeps the process alive and does not resolve; it is not awaited.
+    void Promise.resolve(serve({
+      patterns: [join(root, 'resources/desktop')],
+      port: targetPort,
+      hostname: '127.0.0.1',
+      idleTimeout: 0,
+      // The component library answers first here. The framework's defaults
+      // ship dashboard components under some of the same names (its own
+      // CodeEditor among them), and a desktop screen wants the library's.
+      componentsDir: join(root, 'node_modules/@stacksjs/components/src/ui'),
+      additionalComponentsDirs: [join(root, 'resources/desktop/components')],
+      quiet: options.quiet !== false,
+      onRequest: async (request: Request, server?: { requestIP?: (req: Request) => { address?: string } | null, stop?: (closeActive?: boolean) => void }) => {
+        if (server && !capturedServer)
+          capturedServer = server
 
-      // Reject any non-loopback peer IP even if the underlying server bound wildcard interfaces.
-      const peer = server?.requestIP?.(request)
-      if (peer?.address && !LOOPBACK_IPS.has(peer.address))
-        return new Response('Forbidden', { status: 403, headers: SECURITY_HEADERS })
+        // Reject any non-loopback peer IP even if the underlying server bound wildcard interfaces.
+        const peer = server?.requestIP?.(request)
+        if (peer?.address && !LOOPBACK_IPS.has(peer.address))
+          return new Response('Forbidden', { status: 403, headers: SECURITY_HEADERS })
 
-      const url = new URL(request.url)
-      if (!hosts.has((request.headers.get('host') ?? '').toLowerCase()))
-        return new Response('Forbidden', { status: 403, headers: SECURITY_HEADERS })
+        const url = new URL(request.url)
+        if (!hosts.has((request.headers.get('host') ?? '').toLowerCase()))
+          return new Response('Forbidden', { status: 403, headers: SECURITY_HEADERS })
 
-      // Internal per-boot readiness probe so we verify OUR handler bound the port (never a foreign server).
-      if (url.pathname === '/__tinkerbelle/ready-probe' && request.headers.get('x-tinkerbelle-probe') === bootProbeNonce)
-        return new Response('ok', { status: 200, headers: { 'x-tinkerbelle-probe': bootProbeNonce, ...SECURITY_HEADERS } })
+        // Internal per-boot readiness probe so we verify OUR handler bound the port (never a foreign server).
+        if (url.pathname === '/__tinkerbelle/ready-probe' && request.headers.get('x-tinkerbelle-probe') === bootProbeNonce)
+          return new Response('ok', { status: 200, headers: { 'x-tinkerbelle-probe': bootProbeNonce, ...SECURITY_HEADERS } })
 
-      // An AI tool's door has its own bearer token: the window's cookie does not open it.
-      if (PUBLIC_PATHS.includes(url.pathname))
-        return tinkerbelle.handle(request)
+        // An AI tool's door has its own bearer token: the window's cookie does not open it.
+        if (PUBLIC_PATHS.includes(url.pathname))
+          return tinkerbelle.handle(request)
 
-      // The window's first GET request on a page path: trade the single-use, short-TTL launch token for the session cookie.
-      const givenLaunch = url.searchParams.get('session')
-      if (givenLaunch !== null && !url.pathname.startsWith('/__tinkerbelle/')) {
-        if (request.method !== 'GET')
-          return new Response('Method Not Allowed', { status: 405, headers: SECURITY_HEADERS })
-        if (launchToken && Date.now() <= launchToken.expiresAt && safeEquals(givenLaunch, launchToken.value)) {
-          // Delete immediately so the launch URL can never be replayed.
-          launchToken = null
-          url.searchParams.delete('session')
-          const safePath = /^\/(?![/\\])/.test(url.pathname) ? url.pathname : '/'
-          return new Response(null, {
-            status: 302,
-            headers: {
-              'location': `${safePath}${url.search}`,
-              'set-cookie': `${cookieName}=${sessionSecret}; Path=/; HttpOnly; SameSite=Strict`,
-              'cache-control': 'no-store',
-              ...SECURITY_HEADERS,
-            },
-          })
+        // The window's first GET request on a page path: trade the single-use, short-TTL launch token for the session cookie.
+        const givenLaunch = url.searchParams.get('session')
+        if (givenLaunch !== null && !url.pathname.startsWith('/__tinkerbelle/')) {
+          if (request.method !== 'GET')
+            return new Response('Method Not Allowed', { status: 405, headers: SECURITY_HEADERS })
+          if (launchToken && Date.now() <= launchToken.expiresAt && safeEquals(givenLaunch, launchToken.value)) {
+            // Delete immediately so the launch URL can never be replayed.
+            launchToken = null
+            url.searchParams.delete('session')
+            const safePath = /^\/(?![/\\])/.test(url.pathname) ? url.pathname : '/'
+            return new Response(null, {
+              status: 302,
+              headers: {
+                'location': `${safePath}${url.search}`,
+                'set-cookie': `${cookieName}=${sessionSecret}; Path=/; HttpOnly; SameSite=Strict`,
+                'cache-control': 'no-store',
+                ...SECURITY_HEADERS,
+              },
+            })
+          }
+          return new Response('Launch token expired or already used.', { status: 401, headers: SECURITY_HEADERS })
         }
-        return new Response('Launch token expired or already used.', { status: 401, headers: SECURITY_HEADERS })
+
+        if (url.pathname.startsWith('/__tinkerbelle/')) {
+          const fetchSite = request.headers.get('sec-fetch-site')
+          if (fetchSite !== null && fetchSite !== 'same-origin')
+            return new Response(JSON.stringify({ error: 'Forbidden: cross-site or cross-port request rejected.' }), { status: 403, headers: { 'content-type': 'application/json', ...SECURITY_HEADERS } })
+          if (!authorized(request))
+            return new Response(JSON.stringify({ error: 'This is TinkerBelle\'s own window only.' }), { status: 401, headers: { 'content-type': 'application/json', ...SECURITY_HEADERS } })
+          markWindowReady()
+          return tinkerbelle.handle(request)
+        }
+
+        // Pages too: nothing here is for another program to read.
+        if (!authorized(request) && !isSafeStaticSubpath(url.pathname))
+          return new Response('Open TinkerBelle to use this.', { status: 401, headers: SECURITY_HEADERS })
+
+        return undefined
+      },
+    } as Parameters<typeof serve>[0])).then((returned: unknown) => {
+      if (returned && typeof (returned as { stop?: unknown }).stop === 'function' && !capturedServer)
+        capturedServer = returned as { stop?: (closeActive?: boolean) => void }
+    }).catch((error) => {
+      serveError = error
+    })
+  }
+
+  const probeReady = async (targetPort: number): Promise<boolean> => {
+    for (let attempt = 0; attempt < 100; attempt++) {
+      if (serveError)
+        return false
+      try {
+        const probeRes = await fetch(`http://127.0.0.1:${targetPort}/__tinkerbelle/ready-probe`, {
+          headers: { 'x-tinkerbelle-probe': bootProbeNonce },
+          signal: AbortSignal.timeout(500),
+        })
+        if (probeRes.ok && probeRes.headers.get('x-tinkerbelle-probe') === bootProbeNonce)
+          return true
+        await Bun.sleep(50)
       }
-
-      if (url.pathname.startsWith('/__tinkerbelle/')) {
-        const fetchSite = request.headers.get('sec-fetch-site')
-        if (fetchSite !== null && fetchSite !== 'same-origin')
-          return new Response(JSON.stringify({ error: 'Forbidden: cross-site or cross-port request rejected.' }), { status: 403, headers: { 'content-type': 'application/json', ...SECURITY_HEADERS } })
-        if (!authorized(request))
-          return new Response(JSON.stringify({ error: 'This is TinkerBelle\'s own window only.' }), { status: 401, headers: { 'content-type': 'application/json', ...SECURITY_HEADERS } })
-        markWindowReady()
-        return tinkerbelle.handle(request)
+      catch {
+        await Bun.sleep(50)
       }
+    }
+    return false
+  }
 
-      // Pages too: nothing here is for another program to read.
-      if (!authorized(request) && !isSafeStaticSubpath(url.pathname))
-        return new Response('Open TinkerBelle to use this.', { status: 401, headers: SECURITY_HEADERS })
-
-      return undefined
-    },
-  } as Parameters<typeof serve>[0])).then((returned: unknown) => {
-    if (returned && typeof (returned as { stop?: unknown }).stop === 'function' && !capturedServer)
-      capturedServer = returned as { stop?: (closeActive?: boolean) => void }
-  }).catch((error) => {
-    serveError = error
-  })
-
-  // serve() binds asynchronously. Verify OUR handler answered with our per-boot nonce before handing out the URL.
-  let ready = false
-  for (let attempt = 0; attempt < 100; attempt++) {
-    if (serveError)
-      break
+  startServerOn(port)
+  let ready = await probeReady(port)
+  // Retry once on a fresh ephemeral port if an implicit port raced with another process.
+  if (!ready && options.port === undefined) {
     try {
-      const probeRes = await fetch(`http://127.0.0.1:${port}/__tinkerbelle/ready-probe`, {
-        headers: { 'x-tinkerbelle-probe': bootProbeNonce },
-        signal: AbortSignal.timeout(500),
-      })
-      if (probeRes.ok && probeRes.headers.get('x-tinkerbelle-probe') === bootProbeNonce) {
-        ready = true
-        break
-      }
-      await Bun.sleep(50)
+      capturedServer?.stop?.(true)
     }
-    catch {
-      await Bun.sleep(50)
-    }
+    catch {}
+    capturedServer = undefined
+    port = await freePort()
+    hosts.clear()
+    hosts.add(`127.0.0.1:${port}`)
+    hosts.add(`localhost:${port}`)
+    startServerOn(port)
+    ready = await probeReady(port)
   }
   const stopAll = async (): Promise<void> => {
     await tinkerbelle.stop().catch(() => {})
@@ -241,6 +263,8 @@ export async function startAgent(options: {
     tinkerbelle.store.setSetting('agent.port', port)
 
   // Started with a project to open (`tinkerbelle ./my-app`): connect before the window asks.
+  if (options.activationKey)
+    tinkerbelle.setPendingActivationKey(options.activationKey)
   if (options.open) {
     try {
       await tinkerbelle.open(options.open)
@@ -256,6 +280,7 @@ export async function startAgent(options: {
     port,
     csrfToken,
     windowReady,
+    setPendingActivationKey: (key: string) => tinkerbelle.setPendingActivationKey(key),
     stop: stopAll,
   }
 }

@@ -4,6 +4,7 @@ import { resolve } from 'node:path'
 import process from 'node:process'
 import { startAgent } from './agent'
 import { VERSION } from './build'
+import { killProcessTree, parseTinkerBelleUrl } from './process'
 
 /**
  * Open TinkerBelle: start the agent, then a Craft window on it.
@@ -75,20 +76,17 @@ if (parsed.unknownFlag) {
 }
 
 let projectPath: string | undefined
+let activationKey: string | undefined
 if (parsed.url) {
-  try {
-    const u = new URL(parsed.url)
-    const dir = u.searchParams.get('path') || (u.hostname === 'open' ? decodeURIComponent(u.pathname) : '')
-    if (dir) {
-      const candidate = resolve(process.cwd(), dir)
-      if (existsSync(candidate) && statSync(candidate).isDirectory())
-        projectPath = candidate
-    }
-  }
-  catch {
+  const parsedUrl = parseTinkerBelleUrl(parsed.url, process.cwd())
+  if (!parsedUrl) {
     process.stderr.write(`tinkerbelle: invalid URL "${parsed.url}".\n`)
     process.exit(1)
   }
+  if (parsedUrl.projectPath)
+    projectPath = parsedUrl.projectPath
+  if (parsedUrl.activationKey)
+    activationKey = parsedUrl.activationKey
 }
 if (!projectPath && parsed.project) {
   const candidate = resolve(process.cwd(), parsed.project)
@@ -109,12 +107,7 @@ const cleanup = async (exitCode: number): Promise<never> => {
     return new Promise(() => {})
   shuttingDown = true
   if (craft) {
-    try {
-      craft.kill()
-    }
-    catch {
-      // Already exited.
-    }
+    killProcessTree(craft, 'SIGTERM')
     let killTimer: ReturnType<typeof setTimeout> | undefined
     const exited = await Promise.race([
       craft.exited.then(() => true).catch(() => true),
@@ -125,14 +118,8 @@ const cleanup = async (exitCode: number): Promise<never> => {
     ])
     if (killTimer)
       clearTimeout(killTimer)
-    if (!exited) {
-      try {
-        craft.kill('SIGKILL')
-      }
-      catch {
-        // Already exited.
-      }
-    }
+    if (!exited)
+      killProcessTree(craft, 'SIGKILL')
   }
   await agent?.stop().catch(() => {})
   process.exit(exitCode)
@@ -150,6 +137,7 @@ process.on('uncaughtException', (error) => {
 agent = await startAgent({
   launchTokenTtlMs: 15_000,
   ...(projectPath ? { open: { kind: 'local', path: projectPath } } : {}),
+  ...(activationKey ? { activationKey } : {}),
 })
 
 try {

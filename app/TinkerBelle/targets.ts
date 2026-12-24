@@ -2,7 +2,7 @@ import type { KubeLocator } from './remote'
 import type { RunnerCommand } from './runner'
 import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { basename, isAbsolute, join, resolve } from 'node:path'
+import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
 import process from 'node:process'
 import { dockerCommand, kubeCommand, localCommand, sshCommand } from './remote'
 
@@ -69,10 +69,10 @@ const JUMP = /^[\w.@:,\[\]-]+$/
 const HAS_CONTROL = /[\x00-\x1F\x7F]/
 const UNSAFE_SHELL_CHARS = /[`$;|&<>\\]/
 const UNSAFE_LOCAL_FILE_CHARS = /[`$;|&<>]/
-const HAS_TRAVERSAL = /(?:^|\/)\.\.(?:\/|$)/
+const HAS_TRAVERSAL = /(?:^|[\\/])\.\.(?:[\\/]|$)/
 
 function isSafeLocalFilePath(value: string): boolean {
-  if (!value || HAS_CONTROL.test(value) || value.startsWith('-'))
+  if (!value || HAS_CONTROL.test(value) || value.startsWith('-') || HAS_TRAVERSAL.test(value))
     return false
   if (process.platform === 'win32') {
     if (UNSAFE_LOCAL_FILE_CHARS.test(value))
@@ -116,8 +116,17 @@ export function validate(connection: Connection): void {
 
   if (typeof connection.directory !== 'string' || !connection.directory.startsWith('/') || HAS_CONTROL.test(connection.directory) || UNSAFE_SHELL_CHARS.test(connection.directory))
     fail('Give the project directory on the target as a safe absolute path.')
-  if (connection.envFile !== undefined && (typeof connection.envFile !== 'string' || HAS_CONTROL.test(connection.envFile) || UNSAFE_SHELL_CHARS.test(connection.envFile) || HAS_TRAVERSAL.test(connection.envFile) || connection.envFile.startsWith('-')))
-    fail('The env file name is not valid.')
+  if (connection.envFile !== undefined) {
+    const validEnvFile = typeof connection.envFile === 'string'
+      && Boolean(connection.envFile)
+      && !HAS_CONTROL.test(connection.envFile)
+      && !UNSAFE_SHELL_CHARS.test(connection.envFile)
+      && !HAS_TRAVERSAL.test(connection.envFile)
+      && !connection.envFile.startsWith('-')
+      && (!connection.envFile.startsWith('/') || /(?:^|\/)\.env(?:[.\w-]+)?$/.test(connection.envFile))
+    if (!validEnvFile)
+      fail('The env file name is not valid.')
+  }
 
   if (connection.kind === 'ssh') {
     if (typeof connection.host !== 'string' || !HOSTNAME.test(connection.host) || connection.host.startsWith('-'))
@@ -188,28 +197,40 @@ export function summarize(connection: Connection): ConnectionSummary {
   return { kind: 'kube', label, path: connection.directory, where, key: `kube:${where}:${connection.directory}` }
 }
 
-export function projectLocalHooks(root: string): { hasPinnedBun: boolean, hasDriver: boolean, hasBunfigPreload: boolean, isStacks: boolean } {
+export function projectLocalHooks(root: string): { hasPinnedBun: boolean, hasDriver: boolean, hasBunfigPreload: boolean, hasLocalLsp: boolean, isStacks: boolean } {
   const canonical = resolve(root)
   const pinned = join(canonical, 'pantry/.bin', process.platform === 'win32' ? 'bun.exe' : 'bun')
   const hasDriver = existsSync(join(canonical, '.tinkerbelle/driver.ts')) || existsSync(join(canonical, '.tinkerbelle/driver.js'))
+  const lspBinNames = process.platform === 'win32' ? ['home.exe', 'home.cmd', 'home'] : ['home']
+  const hasLocalLsp = ['pantry/.bin', 'node_modules/.bin'].some(dir => lspBinNames.some(name => existsSync(join(canonical, dir, name))))
   let hasBunfigPreload = false
-  for (const bunfigName of ['bunfig.toml', '.bunfig.toml']) {
-    const bunfigPath = join(canonical, bunfigName)
-    if (!existsSync(bunfigPath))
-      continue
-    try {
-      const content = readFileSync(bunfigPath, 'utf8')
-      if (/^\s*(?:[\w.-]+\.)?preload\s*=/m.test(content)) {
+  // Bun walks ancestor directories for `bunfig.toml` / `.bunfig.toml`, so inspect the project and its ancestors too.
+  let probe = canonical
+  for (let depth = 0; depth < 32; depth++) {
+    for (const bunfigName of ['bunfig.toml', '.bunfig.toml']) {
+      const bunfigPath = join(probe, bunfigName)
+      if (!existsSync(bunfigPath))
+        continue
+      try {
+        const content = readFileSync(bunfigPath, 'utf8')
+        if (/^\s*(?:[\w.-]+\.)?['"]?preload['"]?\s*=/m.test(content)) {
+          hasBunfigPreload = true
+          break
+        }
+      }
+      catch {
         hasBunfigPreload = true
         break
       }
     }
-    catch {
-      hasBunfigPreload = true
+    if (hasBunfigPreload)
       break
-    }
+    const parent = dirname(probe)
+    if (parent === probe)
+      break
+    probe = parent
   }
-  return { hasPinnedBun: existsSync(pinned), hasDriver, hasBunfigPreload, isStacks: projectKind(canonical) === 'stacks' }
+  return { hasPinnedBun: existsSync(pinned), hasDriver, hasBunfigPreload, hasLocalLsp, isStacks: projectKind(canonical) === 'stacks' }
 }
 
 export async function commandFor(

@@ -84,8 +84,9 @@ export class Store {
       }
     }
     this.db = new Database(filePath)
-    this.db.exec('PRAGMA journal_mode = WAL')
+    // Set busy_timeout BEFORE journal_mode = WAL so concurrent startups wait instead of immediately failing with SQLITE_BUSY.
     this.db.exec('PRAGMA busy_timeout = 5000')
+    this.db.exec('PRAGMA journal_mode = WAL')
     this.db.exec('PRAGMA synchronous = NORMAL')
     this.db.exec('PRAGMA foreign_keys = ON')
     this.db.exec(`
@@ -99,6 +100,7 @@ export class Store {
       );
       CREATE INDEX IF NOT EXISTS history_connection ON history (connection, id);
       CREATE INDEX IF NOT EXISTS history_connection_recent ON history (connection, created_at DESC, id DESC);
+      CREATE INDEX IF NOT EXISTS history_recent ON history (created_at DESC, id DESC);
       CREATE TABLE IF NOT EXISTS snippets (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         title TEXT NOT NULL,
@@ -129,6 +131,7 @@ export class Store {
         created_at TEXT NOT NULL
       );
       CREATE INDEX IF NOT EXISTS sql_history_connection_recent ON sql_history (connection, created_at DESC, id DESC);
+      CREATE INDEX IF NOT EXISTS sql_history_recent ON sql_history (created_at DESC, id DESC);
       CREATE TABLE IF NOT EXISTS chat_history (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         connection TEXT NOT NULL,
@@ -182,6 +185,15 @@ export class Store {
     run.immediate()
   }
 
+  private walHardened = false
+
+  private ensureWalPermissions(): void {
+    if (this.walHardened)
+      return
+    this.walHardened = true
+    this.hardenPermissions()
+  }
+
   /** Record a run. Running the same code again moves it to the top instead of repeating it. */
   recordRun(connection: string, code: string, ok: boolean, durationMs: number | null): void {
     if (this.closed)
@@ -201,9 +213,12 @@ export class Store {
       this.db.query('DELETE FROM history WHERE id NOT IN (SELECT id FROM history ORDER BY created_at DESC, id DESC LIMIT ?)').run(HISTORY_LIMIT)
     })
     tx.immediate()
+    this.ensureWalPermissions()
   }
 
   history(options: { connection?: string, search?: string, limit?: number } = {}): HistoryEntry[] {
+    if (this.closed)
+      return []
     const where: string[] = []
     const params: Array<string | number> = []
     if (options.connection) {
@@ -227,6 +242,8 @@ export class Store {
   }
 
   clearHistory(connection?: string): void {
+    if (this.closed)
+      return
     if (connection)
       this.db.query('DELETE FROM history WHERE connection = ?').run(connection)
     else
@@ -234,11 +251,15 @@ export class Store {
   }
 
   deleteHistoryEntry(id: number): boolean {
+    if (this.closed)
+      return false
     const res = this.db.query('DELETE FROM history WHERE id = ?').run(id)
     return res.changes > 0
   }
 
   saveSnippet(input: { id?: number, title: string, code: string, connection?: string | null, tags?: string[] }): Snippet | undefined {
+    if (this.closed)
+      return undefined
     const now = new Date().toISOString()
     const title = (input.title.trim() || 'Untitled').slice(0, MAX_TITLE_CHARS)
     const code = input.code.slice(0, MAX_CODE_CHARS)
@@ -292,6 +313,8 @@ export class Store {
 
   /** Snippets for a project, with the ones available everywhere after them. */
   snippets(connection?: string, limit = 500): Snippet[] {
+    if (this.closed)
+      return []
     const safeLimit = Math.min(Math.max(1, Math.floor(limit)), 1000)
     const rows = connection
       ? this.db.query('SELECT * FROM snippets WHERE connection = ? OR connection IS NULL ORDER BY connection IS NULL, updated_at DESC LIMIT ?').all(connection, safeLimit)
@@ -300,6 +323,8 @@ export class Store {
   }
 
   deleteSnippet(id: number): boolean {
+    if (this.closed)
+      return false
     const res = this.db.query('DELETE FROM snippets WHERE id = ?').run(id)
     return res.changes > 0
   }
@@ -325,6 +350,8 @@ export class Store {
   }
 
   touchConnection(connection: { key: string, kind: string, label: string, path?: string | null, where?: string | null, environment?: string | null, spec?: unknown }): void {
+    if (this.closed)
+      return
     const tx = this.db.transaction(() => {
       this.db.query(`
         INSERT INTO connections (key, kind, label, path, location, environment, spec, last_used_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
@@ -342,20 +369,27 @@ export class Store {
       this.db.query('DELETE FROM connections WHERE key NOT IN (SELECT key FROM connections ORDER BY last_used_at DESC LIMIT ?)').run(CONNECTIONS_LIMIT)
     })
     tx.immediate()
+    this.ensureWalPermissions()
   }
 
   connectionByKey(key: string): RecentConnection | undefined {
+    if (this.closed)
+      return undefined
     const row = this.db.query('SELECT key, kind, label, path, location, environment, spec, last_used_at FROM connections WHERE key = ?').get(key) as Record<string, unknown> | null
     return row ? this.toRecentConnection(row) : undefined
   }
 
   recentConnections(limit = 12): RecentConnection[] {
+    if (this.closed)
+      return []
     const safeLimit = Math.min(Math.max(1, Math.floor(limit)), CONNECTIONS_LIMIT)
     const rows = this.db.query('SELECT key, kind, label, path, location, environment, spec, last_used_at FROM connections ORDER BY last_used_at DESC LIMIT ?').all(safeLimit) as Array<Record<string, unknown>>
     return rows.map(row => this.toRecentConnection(row))
   }
 
   forgetConnection(key: string): void {
+    if (this.closed)
+      return
     this.db.query('DELETE FROM connections WHERE key = ?').run(key)
   }
 
@@ -390,7 +424,31 @@ export class Store {
     if (!trimmed)
       return
     const bounded = query.slice(0, MAX_CODE_CHARS)
-    const paramsJson = params?.length ? JSON.stringify(params).slice(0, 16_000) : null
+    let paramsJson: string | null = null
+    if (params?.length) {
+      try {
+        const serialized = JSON.stringify(params, (_k, v) => typeof v === 'bigint' ? v.toString() : v)
+        if (serialized.length <= 16_000) {
+          paramsJson = serialized
+        }
+        else {
+          // Keep valid JSON when params exceed 16 KB instead of slicing mid-JSON.
+          const trimmedParams: unknown[] = []
+          let size = 2
+          for (const item of params) {
+            const itemJson = JSON.stringify(item, (_k, v) => typeof v === 'bigint' ? v.toString() : v) ?? 'null'
+            if (size + itemJson.length + 1 > 15_900)
+              break
+            trimmedParams.push(typeof item === 'bigint' ? item.toString() : item)
+            size += itemJson.length + 1
+          }
+          paramsJson = JSON.stringify(trimmedParams)
+        }
+      }
+      catch {
+        paramsJson = null
+      }
+    }
     const now = new Date().toISOString()
     const tx = this.db.transaction(() => {
       const last = this.db.query('SELECT id, query, params FROM sql_history WHERE connection = ? ORDER BY created_at DESC, id DESC LIMIT 1').get(connection) as { id: number, query: string, params: string | null } | null
@@ -401,6 +459,7 @@ export class Store {
       this.db.query('DELETE FROM sql_history WHERE id NOT IN (SELECT id FROM sql_history ORDER BY created_at DESC, id DESC LIMIT 500)').run()
     })
     tx.immediate()
+    this.ensureWalPermissions()
   }
 
   sqlHistory(connection?: string, limit = 50): Array<{ id: number, connection: string, query: string, params: unknown[], ok: boolean, durationMs: number | null, createdAt: string }> {
@@ -515,6 +574,8 @@ export class Store {
   }
 
   trustProject(root: string): string[] {
+    if (this.closed)
+      return []
     const canonical = canonicalProjectPath(root)
     const tx = this.db.transaction(() => {
       const next = [...new Set([...this.trustedProjects(), canonical])]
@@ -525,6 +586,8 @@ export class Store {
   }
 
   untrustProject(root: string): string[] {
+    if (this.closed)
+      return []
     const canonical = canonicalProjectPath(root)
     const lexical = resolve(root)
     const tx = this.db.transaction(() => {

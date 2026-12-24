@@ -73,6 +73,8 @@ export interface TinkerSqlResult {
   rows: Record<string, unknown>[]
   columns: string[]
   durationMs: number
+  truncated?: boolean
+  totalRows?: number
   sandboxed?: boolean
   rolledBack?: boolean
   readOnly?: boolean
@@ -137,7 +139,7 @@ export interface TinkerFeatureFlag {
 
 export type TinkerExtendedFrame =
   | TinkerFrame
-  | { type: 'cancelled', id: string }
+  | { type: 'cancelled', id: string, aborted?: boolean }
 
 export type TinkerExtendedRequest =
   | { op: 'eval', id?: string, code: string, settle?: boolean, sandbox?: boolean, readOnly?: boolean }
@@ -170,12 +172,12 @@ export type TinkerExtendedWireFrame =
   | { type: 'config', id?: string, config: unknown }
   | { type: 'completions', id?: string, items: TinkerCompletionItem[] }
   | { type: 'reset', id?: string, ok: true }
-  | { type: 'sql', id?: string, rows: Record<string, unknown>[], columns: string[], durationMs: number, sandboxed?: boolean, rolledBack?: boolean, readOnly?: boolean }
+  | { type: 'sql', id?: string, rows: Record<string, unknown>[], columns: string[], durationMs: number, truncated?: boolean, totalRows?: number, sandboxed?: boolean, rolledBack?: boolean, readOnly?: boolean }
   | ({ type: 'explain', id?: string } & TinkerExplainResult)
   | { type: 'queue', id?: string, status: TinkerQueueStatus }
   | { type: 'cache', id?: string, result: TinkerCacheInspection }
   | { type: 'features', id?: string, features: TinkerFeatureFlag[] }
-  | { type: 'cancelled', id?: string }
+  | { type: 'cancelled', id?: string, aborted?: boolean }
   | { type: 'protocol-error', id?: string, message: string }
 
 export const CONFIG_REDACTED = '[REDACTED]'
@@ -212,7 +214,10 @@ export function redactUrlCredentials(value: string): string {
   return value
     .replace(/([a-z][a-z0-9+.-]*:\/\/[^:\s/@]*:)([^@\s/]+)(@)/gi, `$1${CONFIG_REDACTED}$3`)
     .replace(/(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}/gi, `$1${CONFIG_REDACTED}`)
-    .replace(/([?&](?:token|api_?key|access_?token|password|passwd|secret|auth)=)([^&\s#]+)/gi, `$1${CONFIG_REDACTED}`)
+    .replace(/(Basic\s+)[A-Za-z0-9+/=]{8,}/gi, `$1${CONFIG_REDACTED}`)
+    .replace(/([?&](?:token|api_?key|access_?token|refresh_?token|client_?secret|password|passwd|secret|auth|key|sig|signature|x-amz-security-token|x-amz-credential|x-amz-signature)=)([^&\s#]+)/gi, `$1${CONFIG_REDACTED}`)
+    .replace(/\b(?:sk-ant-[A-Za-z0-9_-]{16,}|sk-(?:proj-|live-|test-)?[A-Za-z0-9_-]{20,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16})\b/g, CONFIG_REDACTED)
+    .replace(/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g, CONFIG_REDACTED)
 }
 
 export function redactConfigValue(value: unknown, seen: WeakSet<object> = new WeakSet<object>(), depth = 0): unknown {
@@ -380,6 +385,16 @@ const MUTATING_SQL_FUNCTIONS = new Set([
   'PG_CANCEL_BACKEND',
   'PG_RELOAD_CONF',
   'PG_ROTATE_LOGFILE',
+  'PG_STAT_RESET',
+  'PG_STAT_RESET_SHARED',
+  'PG_STAT_RESET_SINGLE_TABLE_COUNTERS',
+  'PG_STAT_RESET_SINGLE_FUNCTION_COUNTERS',
+  'PG_SWITCH_WAL',
+  'PG_CREATE_RESTORE_POINT',
+  'PG_CREATE_PHYSICAL_REPLICATION_SLOT',
+  'PG_CREATE_LOGICAL_REPLICATION_SLOT',
+  'PG_COPY_LOGICAL_REPLICATION_SLOT',
+  'PG_DROP_REPLICATION_SLOT',
   'PG_ADVISORY_LOCK',
   'PG_ADVISORY_UNLOCK',
   'PG_ADVISORY_XACT_LOCK',
@@ -387,12 +402,18 @@ const MUTATING_SQL_FUNCTIONS = new Set([
   'PG_FILE_WRITE',
   'PG_FILE_UNLINK',
   'PG_FILE_RENAME',
+  'PG_READ_FILE',
+  'PG_READ_BINARY_FILE',
+  'PG_LS_DIR',
+  'PG_STAT_FILE',
   'LO_IMPORT',
   'LO_EXPORT',
   'LO_UNLINK',
   'LO_CREATE',
   'LO_FROM_BYTEA',
   'LO_PUT',
+  'LO_TRUNCATE',
+  'LO_TRUNCATE64',
   'NEXTVAL',
   'SETVAL',
   'LOAD_EXTENSION',
@@ -521,12 +542,15 @@ function tokenizeSqlForGuard(sql: string, mode: SqlLexMode): SqlLexResult {
       const useBackslash = mode.backslashEscape && quote === '"'
       i++
       let closed = false
+      let identText = ''
       while (i < len) {
         if (useBackslash && sql[i] === '\\' && i + 1 < len) {
+          identText += sql[i + 1]!
           i += 2
           continue
         }
         if (sql[i] === quote && sql[i + 1] === quote) {
+          identText += quote
           i += 2
           continue
         }
@@ -535,13 +559,14 @@ function tokenizeSqlForGuard(sql: string, mode: SqlLexMode): SqlLexResult {
           closed = true
           break
         }
+        identText += sql[i]!
         i++
       }
       if (!closed) {
         unterminated = true
         break
       }
-      tokens.push(useBackslash ? '__STR__' : '__IDENT__')
+      tokens.push(useBackslash ? '__STR__' : `__IDENT__:${identText.toUpperCase()}`)
       continue
     }
     if (ch === '=') {
@@ -632,10 +657,11 @@ function validateReadOnlyTokens(lexed: SqlLexResult): void {
   }
   for (let i = firstIdx; i < tokens.length; i++) {
     const tok = tokens[i]!
+    const identName = tok.startsWith('__IDENT__:') ? tok.slice('__IDENT__:'.length) : tok
     if (SQL_WRITE_VERBS.has(tok) && !isBenignWriteVerbToken(tokens, i, firstIdx))
       throw new Error(`Read-only mode rejects mutating SQL verb: ${tok}`)
-    if (MUTATING_SQL_FUNCTIONS.has(tok) && tokens[i + 1] === '(')
-      throw new Error(`Read-only mode rejects mutating SQL function: ${tok}()`)
+    if (MUTATING_SQL_FUNCTIONS.has(identName) && tokens[i + 1] === '(')
+      throw new Error(`Read-only mode rejects mutating SQL function: ${identName}()`)
     if (leading === 'EXPLAIN' && tok === 'ANALYZE')
       throw new Error('Read-only mode rejects EXPLAIN ANALYZE because it executes the statement.')
     if (tok === 'INTO' && i > firstIdx && tokens[i - 1] !== 'INSERT')
@@ -670,27 +696,29 @@ export function assertReadOnlySql(query: string): void {
   // Reject queries where disabling dollar-quoting exposes multiple statements, dangerous statement verbs, or mutating calls.
   if (query.includes('$')) {
     const noDollar = tokenizeSqlForGuard(query, { hashComment: false, backslashEscape: false, nestedBlockComments: false, dollarQuoting: false })
-    const DOLLAR_DANGEROUS_STATEMENTS = new Set(['PRAGMA', 'SET', 'DO', 'PREPARE', 'COPY'])
+    const DOLLAR_DANGEROUS_STATEMENTS = new Set([
+      'PRAGMA', 'SET', 'DO', 'PREPARE', 'COPY', 'CALL', 'EXEC', 'EXECUTE',
+      'ATTACH', 'DETACH', 'GRANT', 'REVOKE', 'DROP', 'ALTER', 'CREATE', 'TRUNCATE',
+    ])
     if (noDollar.hasMultipleStatements) {
-      // Allow benign single-value dollar strings like `SELECT $$a;b$$ AS s`, while rejecting any statement verb after `;`.
-      let afterSemi = false
+      // Allow benign single-value dollar strings like `SELECT $$a;b$$ AS s`, while rejecting any statement verb or mutating call.
       for (let i = 0; i < noDollar.tokens.length; i++) {
         const tok = noDollar.tokens[i]!
+        const identName = tok.startsWith('__IDENT__:') ? tok.slice('__IDENT__:'.length) : tok
         if (SQL_WRITE_VERBS.has(tok) && !isBenignWriteVerbToken(noDollar.tokens, i, 0))
           throw new Error(`Read-only mode rejects mutating SQL verb inside dollar-delimited text: ${tok}`)
         if (DOLLAR_DANGEROUS_STATEMENTS.has(tok))
           throw new Error(`Read-only mode rejects statement keyword inside dollar-delimited text: ${tok}`)
-        if (MUTATING_SQL_FUNCTIONS.has(tok) && noDollar.tokens[i + 1] === '(')
-          throw new Error(`Read-only mode rejects mutating SQL function inside dollar-delimited text: ${tok}()`)
-        if (tok === ';') afterSemi = true
-        void afterSemi
+        if (MUTATING_SQL_FUNCTIONS.has(identName) && noDollar.tokens[i + 1] === '(')
+          throw new Error(`Read-only mode rejects mutating SQL function inside dollar-delimited text: ${identName}()`)
       }
     }
     else {
       for (let i = 0; i < noDollar.tokens.length; i++) {
         const tok = noDollar.tokens[i]!
-        if (MUTATING_SQL_FUNCTIONS.has(tok) && noDollar.tokens[i + 1] === '(')
-          throw new Error(`Read-only mode rejects mutating SQL function inside dollar-delimited text: ${tok}()`)
+        const identName = tok.startsWith('__IDENT__:') ? tok.slice('__IDENT__:'.length) : tok
+        if (MUTATING_SQL_FUNCTIONS.has(identName) && noDollar.tokens[i + 1] === '(')
+          throw new Error(`Read-only mode rejects mutating SQL function inside dollar-delimited text: ${identName}()`)
       }
     }
   }

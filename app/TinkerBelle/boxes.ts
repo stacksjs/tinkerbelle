@@ -1,8 +1,9 @@
 import type { Connection } from './targets'
-import { existsSync } from 'node:fs'
+import { accessSync, constants, existsSync } from 'node:fs'
 import { dirname, isAbsolute, join, resolve } from 'node:path'
 import process from 'node:process'
 import { ownEnvKeys, sessionEnvironment } from './environment'
+import { killProcessTree } from './process'
 import { projectBun, validate } from './targets'
 
 export interface BoxTarget {
@@ -112,7 +113,7 @@ function extractInventoryJson(out: string): { sites?: InventorySite[], warnings?
   // Fallback when non-JSON preamble contained a stray `{`: match backwards from each `}` to earlier `{`.
   const lastClose = out.lastIndexOf('}')
   if (lastClose !== -1) {
-    for (let pos = out.lastIndexOf('{', lastClose); pos !== -1 && attempts < 64; pos = out.lastIndexOf('{', pos - 1)) {
+    for (let pos = out.lastIndexOf('{', lastClose); pos !== -1 && attempts < 64;) {
       attempts++
       try {
         const parsed = JSON.parse(out.slice(pos, lastClose + 1))
@@ -122,6 +123,9 @@ function extractInventoryJson(out: string): { sites?: InventorySite[], warnings?
       catch {
         // Keep scanning.
       }
+      if (pos === 0)
+        break
+      pos = out.lastIndexOf('{', pos - 1)
     }
   }
   return null
@@ -188,8 +192,16 @@ function resolveBuddyCommand(root: string, environment: string): string[] {
     const cli = cliCandidates.find(candidate => existsSync(candidate))
     if (cli)
       return [bunBin, cli, 'cloud:targets', '--json', '--env', environment]
+    throw new BoxesUnavailable('Could not locate the Stacks Buddy CLI entrypoint in this project on Windows.')
   }
-  return [join(root, 'buddy'), 'cloud:targets', '--json', '--env', environment]
+  const buddy = join(root, 'buddy')
+  try {
+    accessSync(buddy, constants.X_OK)
+    return [buddy, 'cloud:targets', '--json', '--env', environment]
+  }
+  catch {
+    return ['sh', buddy, 'cloud:targets', '--json', '--env', environment]
+  }
 }
 
 async function readBoundedText(stream: ReadableStream<Uint8Array>, maxBytes: number): Promise<string> {
@@ -257,19 +269,9 @@ export async function listBoxes(projectPath: string, environment = 'production',
   let timedOut = false
   let killTimer: ReturnType<typeof setTimeout> | undefined
   const killProc = (): void => {
-    try {
-      proc.kill()
-    }
-    catch {
-      // Already exited.
-    }
+    killProcessTree(proc, 'SIGTERM')
     killTimer = setTimeout(() => {
-      try {
-        proc.kill('SIGKILL')
-      }
-      catch {
-        // Already exited.
-      }
+      killProcessTree(proc, 'SIGKILL')
     }, 1000)
     killTimer.unref?.()
   }

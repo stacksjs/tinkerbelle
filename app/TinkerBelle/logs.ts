@@ -3,6 +3,7 @@ import { existsSync, lstatSync, readdirSync, realpathSync, statSync } from 'node
 import { dirname, isAbsolute, join, resolve, sep } from 'node:path'
 import process from 'node:process'
 import { ownEnvKeys, sessionEnvironment } from './environment'
+import { killProcessTree } from './process'
 import { kubeSelectionArgs, shellQuote, sshArguments } from './remote'
 
 /**
@@ -123,7 +124,26 @@ export interface LogSource {
 
 // eslint-disable-next-line no-control-regex
 const LOG_HAS_CONTROL = /[\x00-\x1F\x7F]/
-const LOG_HAS_TRAVERSAL = /(?:^|\/)\.\.(?:\/|$)/
+const LOG_HAS_TRAVERSAL = /(?:^|[\\/])\.\.(?:[\\/]|$)/
+
+/**
+ * Only permit reading files inside `storage/logs/` or ending with `.log`,
+ * and always reject dotfiles (`.env`, `.env.local`, `.git/...`) so the log
+ * viewer cannot be abused as an arbitrary secret file reader.
+ */
+function isAllowedLogFilePath(file: string): boolean {
+  if (!file || LOG_HAS_CONTROL.test(file) || file.startsWith('-') || LOG_HAS_TRAVERSAL.test(file))
+    return false
+  const normalized = file.replaceAll('\\', '/').replace(/^\.\//, '')
+  const segments = normalized.split('/').filter(Boolean)
+  if (!segments.length)
+    return false
+  if (segments.some(seg => seg.startsWith('.')))
+    return false
+  if (normalized.startsWith(`${LOG_DIRECTORY}/`))
+    return true
+  return normalized.toLowerCase().endsWith('.log')
+}
 
 const CASE_INSENSITIVE_FS = process.platform === 'win32' || process.platform === 'darwin'
 
@@ -201,7 +221,7 @@ function kubectlReadOnlyExecArgs(locator: { pod: string, namespace?: string, con
 export function logCommand(connection: Connection, source: LogSource): string[] | undefined {
   const rawLines = typeof source.lines === 'number' && Number.isFinite(source.lines) ? Math.floor(source.lines) : 200
   const lines = String(Math.min(Math.max(rawLines, 0), 5000))
-  if (source.file !== undefined && (LOG_HAS_CONTROL.test(source.file) || source.file.startsWith('-')))
+  if (source.file !== undefined && !isAllowedLogFilePath(source.file))
     return undefined
 
   if (connection.kind === 'sandbox')
@@ -229,14 +249,14 @@ export function logCommand(connection: Connection, source: LogSource): string[] 
     return ['tail', '-n', lines, '-F', target]
   }
 
-  if (source.file !== undefined && (source.file.startsWith('/') || LOG_HAS_TRAVERSAL.test(source.file)))
+  if (source.file !== undefined && source.file.startsWith('/'))
     return undefined
 
   const directory = connection.directory.replace(/\/$/, '')
   const fallbackLog = `${directory}/${LOG_DIRECTORY}/stacks.log`
-  // On a target the newest file is chosen there, by the shell, when the follow starts.
-  // Feature-test `tail -F` once before `exec` so SIGTERM on disconnect never triggers a fallback `|| tail -f` zombie.
-  const execTail = `if tail -n 0 -F /dev/null 2>/dev/null; then exec tail -n ${lines} -F "$f"; else exec tail -n ${lines} -f "$f"; fi`
+  // Non-blocking `-F` capability probe (never `tail -F /dev/null`, which blocks forever waiting for EOF/data!),
+  // then `exec` directly so SIGTERM on disconnect terminates `tail` without leaving a fallback zombie.
+  const execTail = `if (tail --help 2>&1 || tail -? 2>&1) | grep -q -- '-F'; then exec tail -n ${lines} -F "$f"; else exec tail -n ${lines} -f "$f"; fi`
   const tail = source.file !== undefined
     ? `f=${shellQuote(`${directory}/${source.file}`)}; ${execTail}`
     : `f="$(ls -t ${shellQuote(`${directory}/${LOG_DIRECTORY}`)}/*.log 2>/dev/null | head -n 1)"; [ -n "$f" ] || f=${shellQuote(fallbackLog)}; ${execTail}`
@@ -255,6 +275,7 @@ export function logCommand(connection: Connection, source: LogSource): string[] 
   }
 
   // SSH: the host itself, or a container or pod reached through it.
+  // Wrap plain-host shell snippets in `sh -c` so non-POSIX login shells (fish/csh/tcsh) execute them cleanly.
   let remote: string
   if (connection.container) {
     remote = source.from === 'runtime'
@@ -268,7 +289,7 @@ export function logCommand(connection: Connection, source: LogSource): string[] 
       : `kubectl ${kubectlReadOnlyExecArgs(connection.pod, tail).map(shellQuote).join(' ')}`
   }
   else {
-    remote = tail
+    remote = `sh -c ${shellQuote(tail)}`
   }
   return ['ssh', ...sshArguments(connection), '--', remote]
 }
@@ -308,7 +329,7 @@ export function followLog(
     try {
       for await (const chunk of stream) {
         pending += decoder.decode(chunk, { stream: true })
-        const lines = pending.split('\n')
+        const lines = pending.split(/\r?\n/)
         pending = lines.pop() ?? ''
         for (const line of lines)
           handleLine(line.length > MAX_PENDING_LOG_CHARS ? line.slice(0, MAX_PENDING_LOG_CHARS) : line, isError)
@@ -326,6 +347,7 @@ export function followLog(
     }
   }
 
+  let stopped = false
   let killTimer: ReturnType<typeof setTimeout> | undefined
   const done = Promise.all([pump(proc.stdout, false), pump(proc.stderr, true), proc.exited]).finally(() => {
     if (killTimer)
@@ -333,24 +355,18 @@ export function followLog(
   })
   return {
     stop: () => {
-      try {
-        proc.kill()
-      }
-      catch {
-        // Already exited.
-      }
+      stopped = true
+      killProcessTree(proc, 'SIGTERM')
       if (!killTimer) {
         killTimer = setTimeout(() => {
-          try {
-            proc.kill('SIGKILL')
-          }
-          catch {
-            // Already exited.
-          }
+          killProcessTree(proc, 'SIGKILL')
         }, 1000)
         killTimer.unref?.()
       }
     },
-    ended: done.then(([, , code]) => ({ code, error: code === 0 ? '' : errorTail.trim() })),
+    ended: done.then(([, , code]) => ({
+      code: stopped ? 0 : code,
+      error: stopped || code === 0 ? '' : errorTail.trim(),
+    })),
   }
 }

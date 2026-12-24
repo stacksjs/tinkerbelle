@@ -66,12 +66,14 @@ export const CODE_FONTS: Record<Preferences['codeFont'], string> = {
 /** A line's height as a multiple of the code size. */
 export const LINE_HEIGHTS: Record<Preferences['lineHeight'], number> = { compact: 1.45, normal: 1.7, relaxed: 1.95 }
 
-  /** The editor's size and typeface as CSS variables, for the element the editor sits in. */
+/** The editor's size and typeface as CSS variables, for the element the editor sits in. */
 export function editorStyle(preferences: Pick<Preferences, 'fontSize' | 'codeFont' | 'lineHeight'>): string {
   const raw = typeof preferences.fontSize === 'number' && Number.isFinite(preferences.fontSize) ? preferences.fontSize : DEFAULT_PREFERENCES.fontSize
   const size = Math.min(FONT_SIZE.max, Math.max(FONT_SIZE.min, Math.round(raw)))
-  const line = Math.round(size * (LINE_HEIGHTS[preferences.lineHeight] ?? LINE_HEIGHTS.normal))
-  return `--tb-code-size: ${size}px; --tb-code-line: ${line}px; --tb-code-font: ${CODE_FONTS[preferences.codeFont] ?? CODE_FONTS.default}`
+  const mult = Object.hasOwn(LINE_HEIGHTS, preferences.lineHeight) ? LINE_HEIGHTS[preferences.lineHeight] : LINE_HEIGHTS.normal
+  const font = Object.hasOwn(CODE_FONTS, preferences.codeFont) ? CODE_FONTS[preferences.codeFont] : CODE_FONTS.default
+  const line = Math.round(size * mult)
+  return `--tb-code-size: ${size}px; --tb-code-line: ${line}px; --tb-code-font: ${font}`
 }
 
 /** The first of `candidates` that is one of `allowed`: what was sent, else what was stored, else the default. */

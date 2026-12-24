@@ -1,5 +1,5 @@
 import { productionOrigin } from '../../config/address' with { type: 'macro' }
-import project from '../../package.json'
+import { version } from '../../package.json'
 
 /**
  * What this build is. The version is the project's own (package.json), which
@@ -7,7 +7,7 @@ import project from '../../package.json'
  */
 
 /** Stays on 0.x until the owner approves a 1.0. */
-export const VERSION: string = project.version
+export const VERSION: string = version
 
 /**
  * When this build was released, baked in at release time. A standard license

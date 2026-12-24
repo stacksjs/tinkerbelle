@@ -25,7 +25,7 @@ const ENV_FILES = [
   '.env.test.local',
 ]
 
-const INTERNAL_SECRET_ENV = /^(?:DOTENV_PRIVATE_KEY|DESKTOP_SIGNING_|DESKTOP_UPDATE_PRIVATE_KEY|TINKERBELLE_)/
+const INTERNAL_SECRET_ENV = /^(?:DOTENV_PRIVATE_KEY|DESKTOP_SIGNING_|DESKTOP_UPDATE_PRIVATE_KEY|TINKERBELLE_|CRAFT_BIN$|CRAFT_RELAUNCH_|HOME_LSP_BIN$|HOME_BE_TOOL$)/i
 
 let cachedOwnKeys: Set<string> | undefined
 
@@ -69,11 +69,11 @@ export function declaredEnvKeys(root: string): Set<string> {
 /** `base` without the variables an app declared for itself, plus `extra`. */
 export function sessionEnvironment(ownKeys: Set<string>, extra: Record<string, string | undefined> = {}, base: Record<string, string | undefined> = process.env): Record<string, string | undefined> {
   const environment: Record<string, string | undefined> = {}
-  const extraLower = process.platform === 'win32'
-    ? new Set(Object.keys(extra).map(k => k.toLowerCase()))
-    : undefined
+  const isWin = process.platform === 'win32'
+  const ownLower = isWin ? new Set([...ownKeys].map(k => k.toLowerCase())) : undefined
+  const extraLower = isWin ? new Set(Object.keys(extra).map(k => k.toLowerCase())) : undefined
   for (const [key, value] of Object.entries(base)) {
-    if (ownKeys.has(key) || INTERNAL_SECRET_ENV.test(key))
+    if ((isWin ? ownLower!.has(key.toLowerCase()) : ownKeys.has(key)) || INTERNAL_SECRET_ENV.test(key))
       continue
     if (extraLower?.has(key.toLowerCase()))
       continue

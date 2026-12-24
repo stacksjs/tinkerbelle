@@ -4,6 +4,7 @@ import type { TinkerBelle } from '../TinkerBelle/core'
 import { existsSync, statSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { createTinkerBelle } from '../TinkerBelle/core'
+import { parseTinkerBelleUrl } from '../TinkerBelle/process'
 
 /**
  * TinkerBelle inside the framework's desktop launcher.
@@ -14,8 +15,6 @@ import { createTinkerBelle } from '../TinkerBelle/core'
  * folder" into an open connection.
  */
 
-const ACTIVATION_KEY_RE = /^[A-Za-z0-9._-]{8,128}$/
-
 let tinkerbelle: Promise<TinkerBelle> | undefined
 let ready: Promise<TinkerBelle> | undefined
 
@@ -24,6 +23,12 @@ export function projectIn(args: string[] = [], cwd = process.cwd()): string | un
   for (const argument of args) {
     if (!argument || argument.startsWith('-'))
       continue
+    if (/^tinkerbelle:\/\//i.test(argument)) {
+      const parsed = parseTinkerBelleUrl(argument, cwd)
+      if (parsed?.projectPath)
+        return parsed.projectPath
+      continue
+    }
     const path = resolve(cwd, argument)
     try {
       if (existsSync(path) && statSync(path).isDirectory())
@@ -38,23 +43,7 @@ export function projectIn(args: string[] = [], cwd = process.cwd()): string | un
 
 /** Extract and validate a license key from a `tinkerbelle://activate?key=...` deep link. */
 export function activationKeyFromUrl(rawUrl?: string): string | undefined {
-  if (!rawUrl)
-    return undefined
-  try {
-    const parsed = new URL(rawUrl)
-    if (parsed.protocol !== 'tinkerbelle:')
-      return undefined
-    const action = (parsed.hostname || parsed.pathname.replace(/^\/+|\/+$/g, '')).toLowerCase()
-    if (action !== 'activate')
-      return undefined
-    const key = parsed.searchParams.get('key')?.trim() ?? ''
-    if (!ACTIVATION_KEY_RE.test(key))
-      return undefined
-    return key
-  }
-  catch {
-    return undefined
-  }
+  return parseTinkerBelleUrl(rawUrl)?.activationKey
 }
 
 export default {
@@ -93,8 +82,9 @@ export default {
       throw error
     }
 
-    // Open initial CLI project asynchronously so slow project boot does not block window spawn.
-    const project = projectIn(launch?.args, launch?.cwd)
+    // Open initial CLI project or `tinkerbelle://open?path=...` deep link asynchronously so slow boot does not block window spawn.
+    const urlProject = parseTinkerBelleUrl(launch?.url, launch?.cwd)?.projectPath
+    const project = urlProject ?? projectIn(launch?.args, launch?.cwd)
     if (project) {
       void instance.open({ kind: 'local', path: project }).catch((error) => {
         console.error(`[agent] initial project open: ${error instanceof Error ? error.message : String(error)}`)
@@ -107,16 +97,16 @@ export default {
     return pending ? (await pending).handle(request) : undefined
   },
 
-  // A second `tinkerbelle <path>` or `tinkerbelle://activate?key=...` while the app is open.
+  // A second `tinkerbelle <path>` or `tinkerbelle://open?...` / `tinkerbelle://activate?key=...` while the app is open.
   async secondInstance({ args, cwd, url }) {
     const pending = ready ?? tinkerbelle
     if (!pending)
       return
     const instance = await pending
-    const key = activationKeyFromUrl(url)
-    if (key)
-      instance.setPendingActivationKey(key)
-    const project = projectIn(args, cwd)
+    const parsedUrl = parseTinkerBelleUrl(url, cwd)
+    if (parsedUrl?.activationKey)
+      instance.setPendingActivationKey(parsedUrl.activationKey)
+    const project = parsedUrl?.projectPath ?? projectIn(args, cwd)
     if (project)
       await instance.open({ kind: 'local', path: project })
   },
