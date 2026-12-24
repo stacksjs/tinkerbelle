@@ -470,7 +470,27 @@ function packageMacosApp(options: {
   }
 
   const plist = renderWebviewInfoPlist(config, { iconFile })
-  writeFileSync(join(appPath, 'Contents', 'Info.plist'), plist.xml)
+  const documentTypesBlock = [
+    '\t<key>CFBundleDocumentTypes</key>',
+    '\t<array>',
+    '\t\t<dict>',
+    '\t\t\t<key>CFBundleTypeName</key>',
+    '\t\t\t<string>Project Folder</string>',
+    '\t\t\t<key>CFBundleTypeRole</key>',
+    '\t\t\t<string>Viewer</string>',
+    '\t\t\t<key>LSHandlerRank</key>',
+    '\t\t\t<string>Alternate</string>',
+    '\t\t\t<key>LSItemContentTypes</key>',
+    '\t\t\t<array>',
+    '\t\t\t\t<string>public.folder</string>',
+    '\t\t\t</array>',
+    '\t\t</dict>',
+    '\t</array>',
+  ].join('\n')
+  const infoPlistXml = plist.xml.includes('<key>CFBundleDocumentTypes</key>')
+    ? plist.xml
+    : plist.xml.replace('</dict>\n</plist>', `${documentTypesBlock}\n</dict>\n</plist>`)
+  writeFileSync(join(appPath, 'Contents', 'Info.plist'), infoPlistXml)
 
   const entitlementsPath = join(outDir, `${config.appName}.entitlements`)
   writeFileSync(entitlementsPath, renderNonJitMacosEntitlements(config.macos?.entitlements))
@@ -575,6 +595,7 @@ function packageLinuxApp(options: {
     `Comment=${config.description ?? config.appName}`,
     `Exec=${slug} %U`,
     `Icon=${slug}`,
+    `StartupWMClass=${config.appName}`,
     'Terminal=false',
     `Categories=${categories};`,
     ...(mimeSchemes ? [`MimeType=${mimeSchemes}`] : []),
@@ -702,6 +723,7 @@ function packageLinuxApp(options: {
         'Release: 1',
         `Summary: ${(config.description ?? config.appName).replace(/%/g, '%%')}`,
         'License: MIT',
+        'Requires: gtk3, (webkit2gtk4.1 or webkit2gtk4.0)',
         `Source0: ${slug}`,
         'Source1: craft-runtime',
         `Source2: ${slug}.desktop`,
@@ -717,6 +739,12 @@ function packageLinuxApp(options: {
         `ln -s /usr/lib/${slug}/${slug} %{buildroot}/usr/bin/${slug}`,
         `install -m 644 %{SOURCE2} %{buildroot}/usr/share/applications/${slug}.desktop`,
         ...(hasIcon ? [`install -m 644 %{SOURCE3} %{buildroot}/usr/share/pixmaps/${slug}.png`] : []),
+        '',
+        '%post',
+        'if command -v update-desktop-database >/dev/null 2>&1; then update-desktop-database -q /usr/share/applications || true; fi',
+        '',
+        '%postun',
+        'if command -v update-desktop-database >/dev/null 2>&1; then update-desktop-database -q /usr/share/applications || true; fi',
         '',
         '%files',
         `/usr/lib/${slug}/${slug}`,
@@ -912,15 +940,23 @@ if (import.meta.main) {
     ])
 
     // Only execute `probeCraftFlags` on the matching host architecture; cross-targets use pinned Craft flags.
+    const probed = ['--single-instance', '--frame-autosave', '--titlebar-hidden', '--dark-mode', '--devtools']
     const runtimeFlags = target === hostDesktopTarget()
-      ? probeCraftFlags(craftRuntime)
-      : ['--single-instance']
+      ? probeCraftFlags(craftRuntime, probed)
+      : (platform === 'darwin'
+          ? ['--single-instance', '--frame-autosave', '--titlebar-hidden']
+          : ['--single-instance', '--frame-autosave'])
 
-    const manifest = webviewManifest(config, {
-      runtime: 'beside',
-      runtimeFlags,
-      sourceRevision,
-    })
+    const manifest = {
+      ...webviewManifest(config, {
+        runtime: 'beside',
+        runtimeFlags,
+        sourceRevision,
+      }),
+    }
+    const configuredAutosave = (config.window as { frameAutosave?: string }).frameAutosave
+    if (configuredAutosave)
+      (manifest.window as { frameAutosave?: string }).frameAutosave = configuredAutosave
 
     const entryPath = join(work, `entry-${target}.ts`)
     writeFileSync(entryPath, [

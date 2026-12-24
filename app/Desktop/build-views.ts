@@ -164,7 +164,9 @@ export function deduplicateHtmlStyles(html: string): string {
   })
 }
 
-const SCOPED_IIFE_RE = /^\s*\(function\(__scopeId\)\s*\{([\s\S]+)\}\)\((['"])([A-Za-z0-9_$-]+)\2\);?\s*$/
+const SCOPED_IIFE_RE = /^\s*\(function\(__scopeId\)\s*\{([\s\S]+)\}\)\((['"])([A-Za-z0-9_$-]+)\2(?:\s*,\s*([\s\S]+?))?\);?\s*$/
+
+const COMPONENT_FACTORY_CALL_RE = /^window\.__stxComponentFactories\[(["'][A-Za-z0-9_$-]+["'])\]\(([\s\S]*)\);?$/
 
 const SCRIPT_TAG_RE = /<script\b((?:[^>"']|"[^"]*"|'[^']*')*)>([\s\S]*?)<\/script>/gi
 
@@ -236,16 +238,77 @@ export function factorDuplicateScopedScripts(html: string): string {
     if (!iife)
       return full
     const scopeId = iife[3]!
+    const extraArgs = iife[4]?.trim()
     const body = parameterizeScopedBody(iife[1]!.trim(), scopeId)
     const key = sharedIdByBody.get(body)
     if (!key)
       return full
+    const callArgs = extraArgs ? `${JSON.stringify(scopeId)},${extraArgs}` : JSON.stringify(scopeId)
     if (!defined.has(key)) {
       defined.add(key)
-      return `<script${attrs}>(window.__stxSharedSetup=window.__stxSharedSetup||{})[${JSON.stringify(key)}]=function(__scopeId){${body}};window.__stxSharedSetup[${JSON.stringify(key)}](${JSON.stringify(scopeId)});</script>`
+      return `<script${attrs}>(window.__stxSharedSetup=window.__stxSharedSetup||{})[${JSON.stringify(key)}]=function(__scopeId){${body}};window.__stxSharedSetup[${JSON.stringify(key)}](${callArgs});</script>`
     }
-    return `<script${attrs}>window.__stxSharedSetup[${JSON.stringify(key)}](${JSON.stringify(scopeId)});</script>`
+    return `<script${attrs}>window.__stxSharedSetup[${JSON.stringify(key)}](${callArgs});</script>`
   })
+}
+
+/**
+ * Coalesce consecutive `<script ...>window.__stxComponentFactories[...](...)</script>`
+ * tags (which STX emits once per component instance) into a single `<script>` block
+ * so the browser parses one script tag instead of 100+.
+ */
+export function coalesceComponentFactoryCalls(html: string): string {
+  const tokenRe = /<script\b((?:[^>"']|"[^"]*"|'[^']*')*)>([\s\S]*?)<\/script>/gi
+  const matches: Array<{ start: number, end: number, attrs: string, call: string }> = []
+  let m: RegExpExecArray | null
+  while ((m = tokenRe.exec(html)) !== null) {
+    const attrs = m[1]!
+    if (!isExecutableJsScript(attrs))
+      continue
+    const trimmed = m[2]!.trim()
+    if (!COMPONENT_FACTORY_CALL_RE.test(trimmed))
+      continue
+    matches.push({ start: m.index, end: m.index + m[0].length, attrs, call: trimmed.replace(/;$/, '') })
+  }
+  if (matches.length < 2)
+    return html
+
+  let out = ''
+  let cursor = 0
+  let i = 0
+  while (i < matches.length) {
+    let j = i
+    while (j + 1 < matches.length && /^\s*$/.test(html.slice(matches[j]!.end, matches[j + 1]!.start)))
+      j++
+    if (j > i) {
+      out += html.slice(cursor, matches[i]!.start)
+      const calls = matches.slice(i, j + 1).map(item => `${item.call};`).join('')
+      out += `<script data-stx-scoped data-stx-run="always" client>${calls}</script>`
+      cursor = matches[j]!.end
+    }
+    i = j + 1
+  }
+  out += html.slice(cursor)
+  return out
+}
+
+/**
+ * Collapse inter-tag newline+indentation runs outside raw-text / preformatted
+ * elements (`<pre>`, `<textarea>`, `<script>`, `<style>`). Inline spaces on
+ * the same line are preserved untouched.
+ */
+export function minifyHtmlWhitespace(html: string): string {
+  const preservedRe = /<(pre|textarea|script|style)\b[^>]*>[\s\S]*?<\/\1>/gi
+  let out = ''
+  let last = 0
+  let m: RegExpExecArray | null
+  while ((m = preservedRe.exec(html)) !== null) {
+    out += html.slice(last, m.index).replace(/>[ \t]*\r?\n[ \t]*</g, '><')
+    out += m[0]
+    last = m.index + m[0].length
+  }
+  out += html.slice(last).replace(/>[ \t]*\r?\n[ \t]*</g, '><')
+  return out
 }
 
 const jsMinifier = typeof Bun !== 'undefined' && typeof Bun.Transpiler === 'function'
@@ -309,7 +372,9 @@ export function optimizeDesktopViews(outDir: string): { removedFiles: string[], 
         const before = readFileSync(file, 'utf8')
         let after = deduplicateHtmlStyles(before)
         after = factorDuplicateScopedScripts(after)
+        after = coalesceComponentFactoryCalls(after)
         after = minifyInlineScripts(after)
+        after = minifyHtmlWhitespace(after)
         if (after.length < before.length) {
           writeFileSync(file, after)
           savedBytes += Buffer.byteLength(before, 'utf8') - Buffer.byteLength(after, 'utf8')
@@ -326,25 +391,52 @@ export function optimizeDesktopViews(outDir: string): { removedFiles: string[], 
         textCorpus.push(after)
       }
       else if (entry.endsWith('.js')) {
-        textCorpus.push(readFileSync(file, 'utf8'))
+        const before = readFileSync(file, 'utf8')
+        let after = before
+        if (jsMinifier && before.length >= 256) {
+          try {
+            const candidate = jsMinifier.transformSync(before).trim()
+            if (candidate.length > 0 && candidate.length < before.length) {
+              after = candidate
+              writeFileSync(file, after)
+              savedBytes += Buffer.byteLength(before, 'utf8') - Buffer.byteLength(after, 'utf8')
+            }
+          }
+          catch {
+            // Keep original JS file if transpiler rejects syntax.
+          }
+        }
+        textCorpus.push(after)
       }
     }
   }
   if (existsSync(outDir))
     walk(outDir)
 
-  // Drop copied assets under `assets/` that are never referenced by exact relative path in any HTML/CSS/JS view.
+  // Drop copied assets under `assets/` or unreferenced `_stx/*.js` bundles (e.g. `_stx/router.*.js`)
+  // that are never referenced by any built HTML/CSS/JS view.
   if (textCorpus.length > 0) {
+    const htmlCorpus = allFiles
+      .filter(f => f.endsWith('.html') && existsSync(f))
+      .map(f => readFileSync(f, 'utf8'))
+      .join('\n')
     const combined = textCorpus.join('\n')
     for (const file of allFiles) {
       const rel = relative(outDir, file).replace(/\\/g, '/')
-      if (!rel.startsWith('assets/'))
-        continue
-      const encodedRel = rel.split('/').map(encodeURIComponent).join('/')
-      if (!combined.includes(rel) && !combined.includes(encodedRel)) {
-        savedBytes += statSync(file).size
-        rmSync(file, { force: true })
-        removedFiles.push(rel)
+      if (rel.startsWith('assets/')) {
+        const encodedRel = rel.split('/').map(encodeURIComponent).join('/')
+        if (!combined.includes(rel) && !combined.includes(encodedRel)) {
+          savedBytes += statSync(file).size
+          rmSync(file, { force: true })
+          removedFiles.push(rel)
+        }
+      }
+      else if (rel.startsWith('_stx/') && rel.endsWith('.js')) {
+        if (!htmlCorpus.includes(rel)) {
+          savedBytes += statSync(file).size
+          rmSync(file, { force: true })
+          removedFiles.push(rel)
+        }
       }
     }
   }

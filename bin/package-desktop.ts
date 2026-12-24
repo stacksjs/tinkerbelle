@@ -8,7 +8,7 @@
  * executables with paths relative to itself, so the folder can be carried to
  * a Windows machine and packaged there without the project around it.
  */
-import { existsSync, readFileSync } from 'node:fs'
+import { copyFileSync, existsSync, readdirSync, readFileSync, rmSync } from 'node:fs'
 import { isAbsolute, join, resolve } from 'node:path'
 import process from 'node:process'
 import { packageApp } from 'craft-native'
@@ -50,10 +50,27 @@ for (const platform of ['windows', 'linux', 'macos']) {
 }
 
 let failed = false
+const outDir = typeof config.outDir === 'string' && config.outDir ? config.outDir : join(directory, 'packages')
+const baseName = config.name && config.version
+  ? `${String(config.name).replace(/[^\w.-]+/g, '-')}-${config.version}-win32-x64`
+  : ''
+
 try {
   for (const result of await packageApp(config as never)) {
     if (result.success && result.outputPath && existsSync(result.outputPath)) {
-      console.log(`${result.format}: ${result.outputPath}`)
+      let finalPath = result.outputPath
+      if (baseName && process.platform === 'win32') {
+        const ext = result.outputPath.slice(result.outputPath.lastIndexOf('.')).toLowerCase()
+        if (ext === '.msi' || ext === '.exe') {
+          const normalized = join(outDir, `${baseName}${ext}`)
+          if (resolve(result.outputPath) !== resolve(normalized)) {
+            copyFileSync(result.outputPath, normalized)
+            rmSync(result.outputPath, { force: true })
+            finalPath = normalized
+          }
+        }
+      }
+      console.log(`${result.format}: ${finalPath}`)
     }
     else if (result.success) {
       // Reported as made, and not where it was said to be: that is a failure, whatever the tool's exit code was.
@@ -63,6 +80,12 @@ try {
     else {
       failed = true
       console.error(`${result.format} failed: ${result.error}`)
+    }
+  }
+  if (existsSync(outDir)) {
+    for (const file of readdirSync(outDir)) {
+      if (file.endsWith('.wixpdb'))
+        rmSync(join(outDir, file), { force: true })
     }
   }
 }

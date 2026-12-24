@@ -21,7 +21,7 @@ export default {
     // 1024 pixels square; the build makes each platform's icon from it.
     icon: 'resources/brand/app-icon.png',
     // No title bar: the page's own bar carries the window buttons, like a terminal's.
-    window: { width: 1280, height: 800, titlebarHidden: true },
+    window: { width: 1280, height: 800, titlebarHidden: true, ...({ frameAutosave: 'main' } as Record<string, unknown>) },
     agent: {
       entry: 'app/Desktop/Agent.ts',
       views: 'resources/desktop',

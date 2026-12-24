@@ -1,5 +1,21 @@
 import { Buffer } from 'node:buffer'
+import { createHash } from 'node:crypto'
 import { gunzipSync } from 'node:zlib'
+
+const DESKTOP_CSP = [
+  "default-src 'self'",
+  "script-src 'self' 'unsafe-inline'",
+  "style-src 'self' 'unsafe-inline'",
+  "img-src 'self' data: blob:",
+  "font-src 'self' data:",
+  "connect-src 'self'",
+  "frame-src 'self' blob: data:",
+  "child-src 'self' blob: data:",
+  "object-src 'none'",
+  "base-uri 'self'",
+  "form-action 'self'",
+  "frame-ancestors 'none'",
+].join('; ')
 
 /**
  * Serves pre-gzipped desktop views embedded in the desktop bundle.
@@ -40,6 +56,16 @@ export function createCompressedViewsHandler(
 ): (request: Request) => Response | undefined {
   const gzCache = new Map<string, Uint8Array<ArrayBuffer>>()
   const rawCache = new Map<string, Uint8Array<ArrayBuffer>>()
+  const etagCache = new Map<string, string>()
+
+  const getEtag = (key: string, base64: string): string => {
+    let etag = etagCache.get(key)
+    if (!etag) {
+      etag = `"${createHash('sha256').update(base64).digest('hex').slice(0, 16)}"`
+      etagCache.set(key, etag)
+    }
+    return etag
+  }
 
   const toArrayBufferView = (bytes: Uint8Array): Uint8Array<ArrayBuffer> => {
     if (bytes.buffer instanceof ArrayBuffer && bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength)
@@ -91,8 +117,10 @@ export function createCompressedViewsHandler(
       if (!asset)
         continue
 
+      const etag = getEtag(candidate, asset.gzipBase64)
       const headers = new Headers({
         'content-type': asset.contentType,
+        'etag': etag,
         'vary': 'Accept-Encoding',
         'x-content-type-options': 'nosniff',
         'referrer-policy': 'no-referrer',
@@ -100,12 +128,18 @@ export function createCompressedViewsHandler(
       if (candidate.endsWith('.html')) {
         headers.set('cache-control', 'no-store')
         headers.set('x-frame-options', 'DENY')
+        headers.set('content-security-policy', DESKTOP_CSP)
       }
       else if (candidate.startsWith('/_stx/')) {
         headers.set('cache-control', 'public, max-age=31536000, immutable')
       }
       else if (candidate.startsWith('/assets/')) {
         headers.set('cache-control', 'public, max-age=86400')
+      }
+
+      const ifNoneMatch = request.headers.get('if-none-match')
+      if (!candidate.endsWith('.html') && ifNoneMatch && ifNoneMatch.split(',').some(tag => tag.trim().replace(/^W\//, '') === etag)) {
+        return new Response(null, { status: 304, headers })
       }
 
       if (acceptsGzip(request.headers.get('accept-encoding'))) {

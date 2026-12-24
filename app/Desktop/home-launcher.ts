@@ -39,6 +39,7 @@ export interface HomeWebviewManifest {
     darkMode?: boolean
     devtools?: boolean
     titlebarHidden?: boolean
+    frameAutosave?: string
     arguments?: string[]
   }
   port?: number
@@ -191,6 +192,17 @@ function spawnCraftWindow(command: string[], env: Record<string, string>) {
 export async function runHomeWebviewApp(options: RunHomeWebviewOptions): Promise<number> {
   const { manifest, module: agentModule } = options
   const smokeMode = process.env.TINKERBELLE_SMOKE_AGENT === '1'
+  const rawArgs = process.argv.slice(2)
+  if (!smokeMode) {
+    if (rawArgs.includes('--version') || rawArgs.includes('-v')) {
+      process.stdout.write(`${manifest.appName} ${manifest.version}\n`)
+      return 0
+    }
+    if (rawArgs.includes('--help') || rawArgs.includes('-h')) {
+      process.stdout.write(`Usage: ${manifest.appName.toLowerCase()} [project-directory | tinkerbelle://...]\n\nOptions:\n  -h, --help     Show this help message\n  -v, --version  Show the application version\n`)
+      return 0
+    }
+  }
 
   // Enable packaged unified `home` self-spawn LSP (`HOME_BE_TOOL=1`) when not running under `bun`.
   const execBase = basename(process.execPath).toLowerCase()
@@ -243,8 +255,17 @@ export async function runHomeWebviewApp(options: RunHomeWebviewOptions): Promise
   if (!lock.acquired) {
     const reached = await forwardToInstance(paths.lockFile, incoming)
     // Only invoke the Craft single-instance focus helper when handover succeeded so we never spawn an orphan `about:blank` window.
-    if (reached && process.platform !== 'darwin' && manifest.runtimeFlags?.includes('--single-instance'))
+    if (reached && process.platform === 'darwin') {
+      try {
+        Bun.spawnSync(['open', '-b', manifest.appId], { stdout: 'ignore', stderr: 'ignore' })
+      }
+      catch {
+        // Non-fatal if app bundle is not registered with LaunchServices yet.
+      }
+    }
+    else if (reached && process.platform !== 'darwin' && manifest.runtimeFlags?.includes('--single-instance')) {
       await spawnCraftWindow(craftWindowCommand(manifest as never, runtime, 'about:blank', incoming), {}).exited.catch(() => 0)
+    }
     console.log(reached ? `${tag} already running; handed over` : `${tag} already running`)
     cleanupSmokeDir()
     return 0
@@ -265,6 +286,7 @@ export async function runHomeWebviewApp(options: RunHomeWebviewOptions): Promise
     publicPaths: manifest.publicPaths,
     instanceSecret: lock.record.secret,
     appName: manifest.appName,
+    cookieName: 'tinkerbelle_desktop',
   })
 
   const updater = !smokeMode && manifest.updates
@@ -565,8 +587,16 @@ export async function runHomeWebviewApp(options: RunHomeWebviewOptions): Promise
   }
 
   console.log(`${tag} ${manifest.version} serving on http://127.0.0.1:${port}`)
+  const windowCmd = craftWindowCommand(manifest as never, runtime, launchUrl(manifest.startPath), incoming)
+  if (
+    manifest.window.frameAutosave
+    && manifest.runtimeFlags?.includes('--frame-autosave')
+    && !windowCmd.includes('--frame-autosave')
+  ) {
+    windowCmd.push('--frame-autosave', manifest.window.frameAutosave)
+  }
   const window = spawnCraftWindow(
-    craftWindowCommand(manifest as never, runtime, launchUrl(manifest.startPath), incoming),
+    windowCmd,
     {
       CRAFT_RELAUNCH_EXECUTABLE: process.execPath,
       CRAFT_RELAUNCH_ARGS: JSON.stringify([`${WAIT_PID_FLAG}${process.pid}`]),
@@ -574,12 +604,16 @@ export async function runHomeWebviewApp(options: RunHomeWebviewOptions): Promise
   )
 
   const hours = manifest.updates?.checkEveryHours ?? 24
+  let initialUpdateTimer: ReturnType<typeof setTimeout> | undefined
   let timer: ReturnType<typeof setInterval> | undefined
   if (updater && hours > 0) {
     const check = () => {
       updater.check().catch(() => {})
     }
-    void windowReady.then(check)
+    void windowReady.then(() => {
+      initialUpdateTimer = setTimeout(check, 10_000)
+      initialUpdateTimer.unref?.()
+    })
     timer = setInterval(check, hours * 3_600_000)
     timer.unref?.()
   }
@@ -589,6 +623,8 @@ export async function runHomeWebviewApp(options: RunHomeWebviewOptions): Promise
     if (stopped)
       return
     stopped = true
+    if (initialUpdateTimer)
+      clearTimeout(initialUpdateTimer)
     if (timer)
       clearInterval(timer)
     window.kill()
