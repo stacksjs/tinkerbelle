@@ -62,11 +62,12 @@ async function send(path, body, method, retried = false) {
 }
 
 async function loadPreferences() {
+  if (pendingPrefCommit) return
   const response = await fetch('/__tinkerbelle/preferences').catch(() => null)
   if (!response) return
   const headerToken = response.headers.get('x-tinkerbelle-csrf')
   if (headerToken) csrfToken = headerToken
-  if (response.ok) prefs.set(await response.json())
+  if (response.ok && !pendingPrefCommit) prefs.set(await response.json())
 }
 
 async function loadTrustedProjects() {
@@ -119,6 +120,9 @@ async function setPref(name, value, debounceMs = 0) {
   const previousValue = prefs()[name]
   prefs.set({ ...prefs(), [name]: value })
   if (debounceMs > 0) {
+    // Flush any different pending debounced preference before starting a new one so edits are never lost.
+    if (pendingPrefCommit && pendingPrefCommit.name !== name)
+      flushPendingPref()
     if (prefDebounceTimer) clearTimeout(prefDebounceTimer)
     const baseline = pendingPrefCommit && pendingPrefCommit.name === name ? pendingPrefCommit.previousValue : previousValue
     pendingPrefCommit = { name, value, previousValue: baseline }
@@ -131,13 +135,18 @@ async function setPref(name, value, debounceMs = 0) {
     return
   }
   let baseline = previousValue
-  if (pendingPrefCommit && pendingPrefCommit.name === name) {
-    if (prefDebounceTimer) {
-      clearTimeout(prefDebounceTimer)
-      prefDebounceTimer = null
+  if (pendingPrefCommit) {
+    if (pendingPrefCommit.name === name) {
+      if (prefDebounceTimer) {
+        clearTimeout(prefDebounceTimer)
+        prefDebounceTimer = null
+      }
+      baseline = pendingPrefCommit.previousValue
+      pendingPrefCommit = null
     }
-    baseline = pendingPrefCommit.previousValue
-    pendingPrefCommit = null
+    else {
+      flushPendingPref()
+    }
   }
   await commitPref(name, value, baseline)
 }
@@ -182,35 +191,56 @@ const SUGGEST_HINT = `Otherwise only when asked with ${ALT} \\.`
 
 // ---------- AI ----------
 const ai = state({ enabled: false, provider: 'anthropic', model: '', host: '', automatic: false, hasKey: false })
-const aiModels = state({ provider: 'anthropic', defaultModel: '', presets: [], discovered: [], reachable: undefined })
+const aiModels = state({ provider: 'anthropic', defaultModel: '', models: [], presets: [], discovered: [], reachable: undefined })
 const aiKey = state('')
 const aiBusy = state(false)
+const ollamaHostError = state('')
 const PROVIDERS = [{ value: 'anthropic', label: 'Anthropic' }, { value: 'openai', label: 'OpenAI' }, { value: 'ollama', label: 'Ollama (on this computer)' }]
 
 const modelOptions = derived(() => {
   const catalog = aiModels()
-  const list = catalog.provider === ai().provider
-    ? [...new Set([...(catalog.discovered || []), ...(catalog.presets || [])])]
-    : []
-  const opts = [{ value: '', label: catalog.defaultModel ? `Default (${catalog.defaultModel})` : 'Default' }]
-  for (const id of list)
-    opts.push({ value: id, label: id })
+  const opts = []
+  const seen = new Set()
+  if (catalog.provider === ai().provider && Array.isArray(catalog.models) && catalog.models.length > 0) {
+    for (const item of catalog.models) {
+      const id = typeof item === 'string' ? item : String(item.id ?? '')
+      const label = typeof item === 'string' ? item : String(item.label || item.id || 'Default')
+      if (seen.has(id)) continue
+      seen.add(id)
+      opts.push({ value: id, label })
+    }
+    if (!seen.has(''))
+      opts.unshift({ value: '', label: 'Default' })
+  }
+  else {
+    const list = catalog.provider === ai().provider
+      ? [...new Set([...(catalog.discovered || []), ...(catalog.presets || [])])]
+      : []
+    opts.push({ value: '', label: catalog.defaultModel ? `Default (${catalog.defaultModel})` : 'Default' })
+    seen.add('')
+    for (const id of list) {
+      if (seen.has(id)) continue
+      seen.add(id)
+      opts.push({ value: id, label: id })
+    }
+  }
   const current = (ai().model || '').trim()
-  if (current && !list.includes(current))
+  if (current && !seen.has(current))
     opts.push({ value: current, label: `${current} (custom)` })
   return opts
 })
 
 async function loadAiModels() {
-  const response = await fetch('/__tinkerbelle/ai/models').catch(() => null)
+  const response = await fetch(`/__tinkerbelle/ai/models?provider=${encodeURIComponent(ai().provider)}`).catch(() => null)
   if (response && response.ok) aiModels.set(await response.json())
 }
 
-async function loadAi() {
+async function loadAi(refreshModels = true) {
   const response = await fetch('/__tinkerbelle/ai').catch(() => null)
   if (response && response.ok) {
-    ai.set(await response.json())
-    void loadAiModels()
+    const next = await response.json()
+    ai.set(next)
+    if (refreshModels) void loadAiModels()
   }
 }
 
@@ -218,6 +248,7 @@ async function loadAi() {
 async function setAi(name, value) {
   aiNote.set('')
   if (name === 'host') {
+    ollamaHostError.set('')
     const trimmed = String(value || '').trim()
     if (trimmed) {
       try {
@@ -229,11 +260,13 @@ async function setAi(name, value) {
           throw new Error('Ollama address cannot include embedded credentials.')
         if ((parsed.pathname && parsed.pathname !== '/') || parsed.search || parsed.hash)
           throw new Error('Ollama address must be an origin only (for example http://127.0.0.1:11434).')
-        if (host.startsWith('169.254.') || host.startsWith('fe80:') || host === 'metadata.google.internal' || host === 'fd00:ec2::254')
+        if (host.startsWith('169.254.') || host.startsWith('::ffff:169.254.') || host === '100.100.100.200' || host.startsWith('fe80:') || host === 'metadata.google.internal' || host === 'fd00:ec2::254')
           throw new Error('Link-local and cloud metadata addresses cannot be used as an Ollama host.')
       }
       catch (cause) {
-        aiNote.set(cause instanceof Error ? cause.message : 'Enter a valid http:// or https:// Ollama address.')
+        const msg = cause instanceof Error ? cause.message : 'Enter a valid http:// or https:// Ollama address.'
+        ollamaHostError.set(msg)
+        aiNote.set(msg)
         return
       }
     }
@@ -356,7 +389,7 @@ let copiedTimer = null
 
 async function copyMcpConfig() {
   if (!mcp().token) {
-    mcpNote.set('The token is only shown once when AI Tools is turned on. Toggle it off and back on to generate a copyable token.')
+    mcpNote.set('The token is only shown once when AI Tools is turned on. Choose Rotate Token below to generate a new copyable token.')
     return
   }
   try {
@@ -380,6 +413,7 @@ function openSite(path) {
   if (license().site) void openExternal(license().site + path)
 }
 const licenseKey = state('')
+const licenseEmail = state('')
 const licenseNote = state('')
 const licenseBusy = state(false)
 const licenseRefreshing = state(false)
@@ -411,7 +445,7 @@ const licensed = derived(() => Boolean(license().standing && license().standing.
 async function loadLicense(fresh = false) {
   if (fresh) licenseRefreshing.set(true)
   try {
-    const qs = fresh ? '?fresh=1' : '?consume=1'
+    const qs = fresh ? '?fresh=1' : ''
     const response = await fetch(`/__tinkerbelle/license${qs}`).catch(() => null)
     if (response && response.ok) {
       const body = await response.json()
@@ -420,6 +454,7 @@ async function loadLicense(fresh = false) {
       if (body.pendingActivationKey && !licenseKey().trim()) {
         licenseKey.set(body.pendingActivationKey)
         componentApi('settings')?.showPane?.('license')
+        void send('/__tinkerbelle/license/consume', {})
       }
     }
   }
@@ -435,10 +470,12 @@ async function activateLicense() {
   licenseReleaseFailed.set(false)
   licenseDevices.set([])
   try {
-    const answer = await send('/__tinkerbelle/license', { key: licenseKey() })
+    const email = licenseEmail().trim()
+    const answer = await send('/__tinkerbelle/license', { key: licenseKey(), ...(email ? { email } : {}) })
     if (answer.body.ok) {
       license.set(answer.body.entitlements)
       licenseKey.set('')
+      licenseEmail.set('')
       licenseNote.set('This device is activated.')
     }
     else {
@@ -595,9 +632,23 @@ onDestroy(() => {
   stopPrefsChannel()
 })
 
+let lastFocusRefreshAt = 0
 useEventListener('pagehide', flushPendingPref)
 useEventListener('beforeunload', flushPendingPref)
-useEventListener('focus', () => { void loadPreferences(); void loadUpdate(); void loadLicense(); void loadTrustedProjects(); void loadAi(); void loadMcp(); void loadMcpAudit() })
+useEventListener('focus', () => {
+  const now = Date.now()
+  if (now - lastFocusRefreshAt < 3000) return
+  lastFocusRefreshAt = now
+  flushPendingPref()
+  void loadPreferences()
+  void loadUpdate()
+  void loadLicense()
+  void loadTrustedProjects()
+  // Skip redundant Ollama `/api/tags` probe on window focus unless the user is viewing the AI pane.
+  void loadAi(pane() === 'ai')
+  void loadMcp()
+  if (pane() === 'tools') void loadMcpAudit()
+})
 
 void ensureCsrf()
 void loadPreferences()
@@ -794,8 +845,8 @@ void loadUpdate()
               <TextInput variant="mac" :value="ai().model" :placeholder="aiModels().defaultModel || 'Default'" :disabled="!ai().enabled" @blur="setAi('model', $event.target.value)" @keydown.enter="setAi('model', $event.target.value)" />
             </SettingsRow>
             @if(ai().provider === 'ollama')
-              <SettingsRow label="Ollama address" :description="aiModels().provider === 'ollama' ? (aiModels().reachable ? `Connected (${(aiModels().discovered || []).length} local models found)` : 'Not reachable at this address.') : ''" setting="ai-host" :disabled="!ai().enabled">
-                <TextInput variant="mac" :value="ai().host" placeholder="http://127.0.0.1:11434" :disabled="!ai().enabled" @blur="setAi('host', $event.target.value)" @keydown.enter="setAi('host', $event.target.value)" />
+              <SettingsRow label="Ollama address" :description="aiModels().provider === 'ollama' ? (aiModels().reachable ? `Connected (${(aiModels().models || aiModels().discovered || []).length} local models found)` : 'Not reachable at this address.') : ''" setting="ai-host" :disabled="!ai().enabled">
+                <TextInput variant="mac" :value="ai().host" :error="Boolean(ollamaHostError())" placeholder="http://127.0.0.1:11434" :disabled="!ai().enabled" @blur="setAi('host', $event.target.value)" @keydown.enter="setAi('host', $event.target.value)" />
               </SettingsRow>
             @endif
             @if(aiNote())
@@ -845,13 +896,14 @@ void loadUpdate()
               </SettingsRow>
             </SettingsGroup>
           @endif
-          @if(mcpAudit().length > 0)
-            <SettingsGroup header="Recent MCP activity" footer="Most recent tool invocations received over MCP.">
-              @foreach(mcpAudit() as entry)
-                <SettingsRow :label="entry.tool" :description="(entry.connection || 'no connection') + (entry.summary ? ' — ' + entry.summary : '')" :value="(entry.ok ? 'OK' : 'Error') + (entry.durationMs !== null && entry.durationMs !== undefined ? ' · ' + entry.durationMs + ' ms' : '')" :destructive="!entry.ok" multiline></SettingsRow>
-              @endforeach
-            </SettingsGroup>
-          @endif
+          <SettingsGroup header="Recent MCP activity" footer="Most recent tool invocations received over MCP.">
+            <SettingsRow label="Activity log" :description="mcpAudit().length ? `${mcpAudit().length} recent call${mcpAudit().length === 1 ? '' : 's'}` : 'No MCP tool calls recorded yet.'">
+              <Button appearance="mac" @click="loadMcpAudit()">Refresh</Button>
+            </SettingsRow>
+            @foreach(mcpAudit() as entry)
+              <SettingsRow :label="entry.tool" :description="(entry.connection || 'no connection') + (entry.summary ? ' — ' + entry.summary : '')" :value="(entry.ok ? 'OK' : 'Error') + (entry.durationMs !== null && entry.durationMs !== undefined ? ' · ' + entry.durationMs + ' ms' : '')" :destructive="!entry.ok" multiline></SettingsRow>
+            @endforeach
+          </SettingsGroup>
         </SettingsPane>
 
         <SettingsPane id="license" title="License">
@@ -868,11 +920,14 @@ void loadUpdate()
               <Button appearance="mac" @click="openSite('/pricing')">See Plans</Button>
             </SettingsRow>
           </SettingsGroup>
-          <SettingsGroup header="License key" footer="A license covers two devices. Local projects and the sandbox are free.">
+          <SettingsGroup header="License key" footer="A license covers two devices. For team licenses, include your seat email. Local projects and the sandbox are free.">
             <SettingsRow label="Activate on this device" setting="license-key" keywords="activate pro purchase" layout="stacked">
-              <div class="flex gap-2 items-center">
-                <div class="flex-1 min-w-0"><TextInput variant="mac" :value="licenseKey()" :disabled="licenseBusy()" placeholder="XXXX-XXXX-XXXX-XXXX" @input="licenseKey.set($event.target ? $event.target.value : $event)" @keydown.enter="activateLicense()" /></div>
-                <Button appearance="mac" variant="primary" :disabled="licenseBusy() || !licenseKey().trim()" @click="activateLicense()">Activate</Button>
+              <div class="flex flex-col gap-2">
+                <div class="flex gap-2 items-center">
+                  <div class="flex-1 min-w-0"><TextInput variant="mac" :value="licenseKey()" :disabled="licenseBusy()" placeholder="XXXX-XXXX-XXXX-XXXX" @input="licenseKey.set($event.target ? $event.target.value : $event)" @keydown.enter="activateLicense()" /></div>
+                  <Button appearance="mac" variant="primary" :disabled="licenseBusy() || !licenseKey().trim()" @click="activateLicense()">Activate</Button>
+                </div>
+                <TextInput variant="mac" :value="licenseEmail()" :disabled="licenseBusy()" placeholder="Team seat email (optional)" @input="licenseEmail.set($event.target ? $event.target.value : $event)" @keydown.enter="activateLicense()" />
               </div>
             </SettingsRow>
             @if(licenseNote())

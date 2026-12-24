@@ -169,7 +169,18 @@ function cellValue(value: Described | undefined): unknown {
     return undefined
   if (value.t === 'null')
     return null
-  if (value.t === 'string' || value.t === 'number' || value.t === 'boolean')
+  if (value.t === 'number') {
+    if (value.v === '-0')
+      return -0
+    if (value.v === 'NaN')
+      return Number.NaN
+    if (value.v === 'Infinity')
+      return Number.POSITIVE_INFINITY
+    if (value.v === '-Infinity')
+      return Number.NEGATIVE_INFINITY
+    return typeof value.v === 'number' ? value.v : Number(value.v)
+  }
+  if (value.t === 'string' || value.t === 'boolean')
     return value.v
   return cellText(value)
 }

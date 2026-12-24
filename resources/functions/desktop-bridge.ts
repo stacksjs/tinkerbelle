@@ -184,8 +184,8 @@ export function dragWindowFrom(selector: string): () => void {
   const isHandle = (target: EventTarget | null): boolean => {
     if (!(target instanceof Element))
       return false
-    // Anything that can be pressed is not a handle, or a click released a pixel off would move the window.
-    if (target.closest('button, a, input, select, textarea, [role="button"], [role="tab"], [role="tablist"], [data-tab-pill], .stx-settings-search'))
+    // Anything that can be pressed or dragged is not a window drag handle.
+    if (target.closest('button, a, input, select, textarea, label, [role="button"], [role="tab"], [role="tablist"], [role="separator"], [data-split-separator], [role="switch"], [role="combobox"], [data-tab-pill], .stx-settings-search'))
       return false
     return Boolean(target.closest(selector))
   }

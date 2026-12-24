@@ -26,12 +26,13 @@ export interface QueryAnalysis {
   queries: AnalyzedQuery[]
 }
 
-/** Normalize SQL literals, numbered placeholders ($1), and IN-lists so repeated queries group together as duplicates / N+1. */
+/** Normalize SQL literals (including MySQL `\'` escapes), numbered/named params (`$1`, `:name`, `@name`), and IN-lists so repeated queries group together as duplicates / N+1. */
 export function normalizeSqlFingerprint(sql: string): string {
   return String(sql || '')
     .replace(/\s+/g, ' ')
-    .replace(/'(?:''|[^'])*'/g, '?')
+    .replace(/'(?:\\.|''|[^'\\])*'/g, '?')
     .replace(/\$\d+\b/g, '?')
+    .replace(/(?<![:\w])[:@][A-Za-z_][\w]*\b/g, '?')
     .replace(/\b0x[0-9a-f]+\b/gi, '?')
     .replace(/(?<![\w$])-?\d+(?:\.\d+)?\b/g, '?')
     .replace(/\bIN\s*\(\s*\?(?:\s*,\s*\?)*\s*\)/gi, 'IN (...)')
@@ -400,7 +401,25 @@ export function exportResultAs(format: 'json' | 'markdown' | 'sql' | 'report', c
     const tabular = extractRowsAndColumns(ctx)
     if (!tabular || !tabular.columns.length)
       return ctx.resultText || ''
-    const esc = (v: unknown): string => String(v === null || v === undefined ? '' : typeof v === 'object' ? JSON.stringify(v) : v).replaceAll('|', '\\|').replace(/\r?\n/g, ' ')
+    const replacer = (_k: string, v: unknown) => typeof v === 'bigint' ? String(v) : v
+    const esc = (v: unknown): string => {
+      let text = ''
+      if (v === null || v === undefined) {
+        text = ''
+      }
+      else if (typeof v === 'object') {
+        try {
+          text = JSON.stringify(v, replacer)
+        }
+        catch {
+          text = String(v)
+        }
+      }
+      else {
+        text = String(v)
+      }
+      return text.replaceAll('|', '\\|').replace(/\r?\n/g, ' ')
+    }
     const header = `| ${tabular.columns.map(esc).join(' | ')} |`
     const sep = `| ${tabular.columns.map(() => '---').join(' | ')} |`
     const body = tabular.rows.map(row => `| ${tabular.columns.map(c => esc(row[c])).join(' | ')} |`)

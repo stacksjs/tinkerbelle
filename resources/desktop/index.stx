@@ -87,6 +87,19 @@ const previousRunText = state('')
 const paletteHistory = state([])
 
 function extractErrorFrames(errorVal, failureText) {
+  if (errorVal && typeof errorVal === 'object' && Array.isArray(errorVal.frames) && errorVal.frames.length > 0) {
+    return errorVal.frames.slice(0, 12).map((f) => {
+      const file = String(f.file || '')
+      const isUserCode = Boolean(f.user ?? (!file.includes('node_modules') && !file.includes('remote-runner') && (file.includes('tinker') || file === '<anonymous>' || file === 'eval' || !file.startsWith('/'))))
+      return {
+        fn: String(f.fn || f.function || ''),
+        file,
+        line: Number(f.line) || 1,
+        column: Number(f.column) || 1,
+        isUserCode,
+      }
+    }).filter(f => f.line >= 1)
+  }
   const rawStack = (errorVal && typeof errorVal === 'object' && typeof errorVal.stack === 'string' && errorVal.stack)
     || String(failureText || '')
   if (!rawStack) return []
@@ -144,6 +157,7 @@ const paletteActive = state(0)
 const paletteInput = useRef('paletteInput')
 const paletteList = useRef('paletteList')
 const logsBox = useRef('logsBox')
+const chatBox = useRef('chatBox')
 const diagnostics = state([])
 const editorRef = useRef('editorRef')
 let checkTimer = 0
@@ -154,6 +168,59 @@ let signatureSerial = 0
 let completeAbort = null
 let hoverAbort = null
 let signatureAbort = null
+let paletteLastPointer = { x: -1, y: -1 }
+const renamingTabId = state('')
+const renamingTabText = state('')
+
+// Resizable side pane width (persisted in localStorage)
+const savedPaneWidth = (() => {
+  try {
+    const raw = Number(localStorage.getItem('tb_pane_width'))
+    return Number.isFinite(raw) && raw >= 320 && raw <= 960 ? Math.round(raw) : 520
+  }
+  catch {
+    return 520
+  }
+})()
+const paneWidth = state(savedPaneWidth)
+let splitDragging = false
+let splitStartX = 0
+let splitStartWidth = 520
+
+function persistPaneWidth(px) {
+  const clamped = Math.max(320, Math.min(960, Math.round(px)))
+  paneWidth.set(clamped)
+  try { localStorage.setItem('tb_pane_width', String(clamped)) } catch {}
+}
+
+function startSplitDrag(event) {
+  if (event.button !== 0) return
+  event.preventDefault()
+  splitDragging = true
+  splitStartX = event.clientX
+  splitStartWidth = paneWidth()
+  const onMove = (e) => {
+    if (!splitDragging) return
+    const delta = splitStartX - e.clientX
+    persistPaneWidth(splitStartWidth + delta)
+  }
+  const onUp = () => {
+    splitDragging = false
+    window.removeEventListener('pointermove', onMove)
+    window.removeEventListener('pointerup', onUp)
+    window.removeEventListener('pointercancel', onUp)
+  }
+  window.addEventListener('pointermove', onMove)
+  window.addEventListener('pointerup', onUp)
+  window.addEventListener('pointercancel', onUp)
+}
+
+function splitKeydown(event) {
+  if (event.key === 'ArrowLeft') { event.preventDefault(); persistPaneWidth(paneWidth() + 24) }
+  else if (event.key === 'ArrowRight') { event.preventDefault(); persistPaneWidth(paneWidth() - 24) }
+  else if (event.key === 'Home') { event.preventDefault(); persistPaneWidth(320) }
+  else if (event.key === 'End') { event.preventDefault(); persistPaneWidth(760) }
+}
 
 const view = state('result')
 // The window is the editor. The side pane opens when there is something to show in it.
@@ -166,6 +233,8 @@ const RUN_KEYS = MOD === 'Cmd' ? '\u2318\u21B5' : 'Ctrl+Enter'
 const logLines = state([])
 const logLevel = state('all')
 const logSource = state('file')
+const logTailLines = state(200)
+const logFileInput = state('')
 const logPaused = state(false)
 const logPausedCount = state(0)
 const logQuery = state('')
@@ -178,9 +247,13 @@ let logFlushRaf = 0
 
 const LOG_RANK = { debug: 0, info: 1, success: 1, warning: 2, error: 3 }
 const shownLogs = derived(() => {
-  const floor = logLevel() === 'all' ? -1 : LOG_RANK[logLevel()]
+  const floor = logLevel() === 'all' ? -1 : (LOG_RANK[logLevel()] ?? 1)
   const query = logQuery().trim().toLowerCase()
-  return logLines().filter(line => LOG_RANK[line.level] >= floor && (!query || line.raw.toLowerCase().includes(query)))
+  return logLines().filter((line) => {
+    const rank = LOG_RANK[line?.level] ?? 1
+    const hay = String(line?.raw || line?.message || '').toLowerCase()
+    return rank >= floor && (!query || hay.includes(query))
+  })
 })
 
 function scrollLogsToBottom(force = false) {
@@ -249,8 +322,12 @@ async function followLogs(clearExisting = false) {
   logAbort = new AbortController()
   logFollowing.set(true)
   try {
-    const qs = logSource() === 'runtime' ? '?from=runtime' : ''
-    const response = await fetch(`/__tinkerbelle/logs${qs}`, { signal: logAbort.signal })
+    const params = new URLSearchParams()
+    if (logSource() === 'runtime') params.set('from', 'runtime')
+    params.set('lines', String(logTailLines() || 200))
+    const customFile = logFileInput().trim()
+    if (logSource() !== 'runtime' && customFile) params.set('file', customFile)
+    const response = await fetch(`/__tinkerbelle/logs?${params.toString()}`, { signal: logAbort.signal })
     if (gen !== connectGen) return
     if (!response.ok || !response.body) {
       const body = await response.json().catch(() => ({}))
@@ -266,6 +343,10 @@ async function followLogs(clearExisting = false) {
         if (!part) continue
         try {
           const parsed = JSON.parse(part)
+          if (parsed && typeof parsed === 'object' && parsed.ended && parsed.message) {
+            logNote.set(String(parsed.message))
+            continue
+          }
           if (parsed && typeof parsed === 'object' && parsed.context && typeof parsed.context === 'object' && Object.keys(parsed.context).length)
             parsed.contextText = JSON.stringify(parsed.context)
           else if (parsed && typeof parsed === 'object')
@@ -332,12 +413,32 @@ const question = state('')
 const asking = state(false)
 const chatNote = state('')
 const chatDiffIdx = state(-1)
+const includeLastOutput = state(false)
 const ghost = state('')
 let ghostTimer = 0
 let ghostAbort = null
 let ghostFailures = 0
 let chatAbort = null
+let chatStreamRaf = 0
 let caret = { line: 0, column: 0, selectionText: '' }
+
+function scrollChatToBottom() {
+  void nextTick().then(() => {
+    const el = chatBox.value
+    if (el) el.scrollTop = el.scrollHeight
+  })
+}
+
+async function copyAiCode(snippet) {
+  if (!snippet || !navigator.clipboard || typeof navigator.clipboard.writeText !== 'function') return
+  try {
+    await navigator.clipboard.writeText(snippet)
+    notice.set('Copied AI code to clipboard.')
+  }
+  catch {
+    notice.set('Clipboard access unavailable.')
+  }
+}
 
 async function loadAi() {
   const response = await fetch('/__tinkerbelle/ai').catch(() => null)
@@ -488,9 +589,18 @@ async function ask(retryMessages) {
   const gen = connectGen
   asking.set(true)
   chatNote.set('')
+  scrollChatToBottom()
+  // Lazy-load DB schema once so the assistant knows table/column names even if the user hasn't opened Inspector.
+  if (connected() && schemaTables().length === 0 && !schemaLoading())
+    await loadSchema().catch(() => {})
+  if (gen !== connectGen || chatAbort?.signal.aborted) {
+    asking.set(false)
+    return
+  }
   const errorContext = buildErrorContext()
   const schemaContext = buildSchemaContext()
-  const lastOutput = [output(), result()].filter(Boolean).join('\n').slice(0, 2000)
+  // Only include recent run output when the user explicitly opts in (never send row data by default).
+  const lastOutput = includeLastOutput() ? [output(), result()].filter(Boolean).join('\n').slice(0, 2000) : ''
   try {
     const response = await apiFetch('/__tinkerbelle/ai/ask', {
       method: 'POST',
@@ -517,6 +627,7 @@ async function ask(retryMessages) {
         return
       }
       chat.set([...messages, { role: 'assistant', content: body.answer, code: body.code, model: body.model, usage: body.usage, truncated: body.truncated }])
+      scrollChatToBottom()
       return
     }
     const reader = response.body.getReader()
@@ -525,6 +636,13 @@ async function ask(retryMessages) {
     let streamed = ''
     let finalMeta = null
     chat.set([...messages, { role: 'assistant', content: '', streaming: true }])
+    scrollChatToBottom()
+    const flushStreamUi = () => {
+      chatStreamRaf = 0
+      if (gen !== connectGen || finalMeta) return
+      chat.set([...messages, { role: 'assistant', content: streamed, streaming: true }])
+      scrollChatToBottom()
+    }
     const handleFrame = (line) => {
       if (!line || gen !== connectGen) return
       let frame
@@ -532,10 +650,12 @@ async function ask(retryMessages) {
       catch { return }
       if (frame.type === 'delta' && typeof frame.text === 'string') {
         streamed += frame.text
-        chat.set([...messages, { role: 'assistant', content: streamed, streaming: true }])
+        if (!chatStreamRaf)
+          chatStreamRaf = requestAnimationFrame(flushStreamUi)
       }
       else if (frame.type === 'done') {
         finalMeta = frame
+        if (chatStreamRaf) { cancelAnimationFrame(chatStreamRaf); chatStreamRaf = 0 }
         chat.set([...messages, {
           role: 'assistant',
           content: frame.answer ?? streamed,
@@ -544,7 +664,9 @@ async function ask(retryMessages) {
           usage: frame.usage,
           finishReason: frame.finishReason,
           truncated: frame.truncated,
+          streaming: false,
         }])
+        scrollChatToBottom()
       }
       else if (frame.type === 'error') {
         chatNote.set(frame.error || 'The assistant could not finish.')
@@ -560,11 +682,19 @@ async function ask(retryMessages) {
     }
     pending += decoder.decode()
     if (pending.trim()) handleFrame(pending)
-    if (!finalMeta && gen === connectGen && streamed)
-      chat.set([...messages, { role: 'assistant', content: streamed }])
+    if (chatStreamRaf) { cancelAnimationFrame(chatStreamRaf); chatStreamRaf = 0 }
+    if (!finalMeta && gen === connectGen) {
+      if (streamed)
+        chat.set([...messages, { role: 'assistant', content: streamed, streaming: false }])
+      else
+        chat.set(messages)
+    }
   }
   catch (cause) {
+    if (chatStreamRaf) { cancelAnimationFrame(chatStreamRaf); chatStreamRaf = 0 }
     if (gen === connectGen) {
+      // Ensure no dangling `streaming: true` placeholder remains after abort or error.
+      chat.set(chat().map(m => m.streaming ? { ...m, streaming: false } : m).filter(m => m.role !== 'assistant' || String(m.content || '').trim()))
       if (cause && cause.name === 'AbortError')
         chatNote.set('Cancelled.')
       else
@@ -572,6 +702,7 @@ async function ask(retryMessages) {
     }
   }
   finally {
+    if (chatStreamRaf) { cancelAnimationFrame(chatStreamRaf); chatStreamRaf = 0 }
     chatAbort = null
     if (gen === connectGen) asking.set(false)
   }
@@ -785,9 +916,11 @@ async function loadPanels() {
 
 async function reloadDriver() {
   if (!connected()) return
+  const gen = connectGen
   panelsNote.set('')
   const response = await apiFetch('/__tinkerbelle/driver/reload', { method: 'POST', body: '{}' })
   const body = await response.json().catch(() => ({}))
+  if (gen !== connectGen) return
   if (!response.ok) {
     if (body.needsTrust && body.path)
       pendingTrust.set({ path: body.path, reasons: ['.tinkerbelle/driver'] })
@@ -796,7 +929,8 @@ async function reloadDriver() {
   }
   modelList.set(null)
   await loadPanels()
-  notice.set(body.driver ? `Reloaded driver${body.driver.name ? ` (${body.driver.name})` : ''}.` : 'No project driver found.')
+  if (gen === connectGen)
+    notice.set(body.driver ? `Reloaded driver${body.driver.name ? ` (${body.driver.name})` : ''}.` : 'No project driver found.')
 }
 
 async function loadRoutes() {
@@ -990,6 +1124,7 @@ async function executeSql(query) {
     sqlError.set(parsedParams.error)
     return
   }
+  const gen = connectGen
   sqlRunning.set(true)
   sqlError.set('')
   sqlExplain.set(null)
@@ -1004,6 +1139,7 @@ async function executeSql(query) {
       }),
     })
     const body = await response.json().catch(() => ({}))
+    if (gen !== connectGen) return
     if (!response.ok) {
       sqlError.set(body.error || 'The SQL query failed.')
       sqlResult.set(null)
@@ -1013,11 +1149,13 @@ async function executeSql(query) {
     void loadSqlHistory()
   }
   catch (cause) {
-    sqlError.set(cause instanceof Error ? cause.message : 'The SQL query failed.')
-    sqlResult.set(null)
+    if (gen === connectGen) {
+      sqlError.set(cause instanceof Error ? cause.message : 'The SQL query failed.')
+      sqlResult.set(null)
+    }
   }
   finally {
-    sqlRunning.set(false)
+    if (gen === connectGen) sqlRunning.set(false)
   }
 }
 
@@ -1035,6 +1173,7 @@ async function explainSql(query, params) {
     sqlError.set(parsedParams.error)
     return
   }
+  const gen = connectGen
   sqlExplaining.set(true)
   sqlError.set('')
   sqlResult.set(null)
@@ -1048,6 +1187,7 @@ async function explainSql(query, params) {
       }),
     })
     const body = await response.json().catch(() => ({}))
+    if (gen !== connectGen) return
     if (!response.ok) {
       sqlError.set(body.error || 'Could not explain the SQL query.')
       return
@@ -1055,10 +1195,11 @@ async function explainSql(query, params) {
     sqlExplain.set(body)
   }
   catch (cause) {
-    sqlError.set(cause instanceof Error ? cause.message : 'Could not explain the SQL query.')
+    if (gen === connectGen)
+      sqlError.set(cause instanceof Error ? cause.message : 'Could not explain the SQL query.')
   }
   finally {
-    sqlExplaining.set(false)
+    if (gen === connectGen) sqlExplaining.set(false)
   }
 }
 
@@ -1095,6 +1236,7 @@ const boxesLoading = state(false)
 
 // The servers this project is deployed to, as the project itself reports them.
 async function loadBoxes() {
+  const gen = connectGen
   boxesLoading.set(true)
   boxes.set([])
   boxesNote.set('')
@@ -1102,6 +1244,7 @@ async function loadBoxes() {
     const envName = boxesEnv().trim() || 'production'
     const response = await apiFetch('/__tinkerbelle/boxes', { method: 'POST', body: JSON.stringify({ environment: envName }) })
     const body = await response.json()
+    if (gen !== connectGen) return
     if (!response.ok) {
       if (body.needsTrust && body.path)
         pendingTrust.set({ path: body.path, reasons: ['buddy cloud:targets'] })
@@ -1112,10 +1255,11 @@ async function loadBoxes() {
     boxesNote.set((body.warnings || []).join(' ') || (body.targets && body.targets.length ? '' : `This project has no server deploys for ${envName}.`))
   }
   catch (cause) {
-    boxesNote.set(cause instanceof Error ? cause.message : 'The deploys could not be listed.')
+    if (gen === connectGen)
+      boxesNote.set(cause instanceof Error ? cause.message : 'The deploys could not be listed.')
   }
   finally {
-    boxesLoading.set(false)
+    if (gen === connectGen) boxesLoading.set(false)
   }
 }
 
@@ -1363,8 +1507,44 @@ const editorTheme = derived(() => themeClass())
 const editorStyle = derived(() => editorStyleOf(ui()))
 
 function tabTitle(tab) {
+  if (tab && typeof tab.customTitle === 'string' && tab.customTitle.trim())
+    return tab.customTitle.trim().slice(0, 32)
   const line = (tab.code || '').split('\n').find(part => part.trim()) || ''
   return line ? (line.length > 22 ? `${line.slice(0, 22)}...` : line) : 'Untitled'
+}
+
+function startRenameTab(tab) {
+  renamingTabId.set(tab.id)
+  renamingTabText.set(tab.customTitle || tabTitle(tab.id === activeTab() ? { ...tab, code: code() } : tab))
+}
+
+function commitRenameTab() {
+  const id = renamingTabId()
+  if (!id) return
+  const nextTitle = renamingTabText().trim().slice(0, 32)
+  tabs.set(tabs().map(t => t.id === id ? { ...t, customTitle: nextTitle || undefined } : t))
+  renamingTabId.set('')
+  scheduleSave()
+}
+
+function duplicateTab() {
+  clearTimeout(autoRunTimer)
+  clearTimeout(checkTimer)
+  abortGhost()
+  confirming.set('')
+  saveActiveTabState()
+  const cur = tabs().find(t => t.id === activeTab())
+  const curCode = code()
+  tabs.set(tabs().map(tab => tab.id === activeTab() ? { ...tab, code: curCode } : tab))
+  const id = `t${Date.now().toString(36)}${++tabCounter}`
+  const customTitle = cur?.customTitle ? `${cur.customTitle} copy` : undefined
+  tabs.set([...tabs(), { id, title: customTitle || tabTitle({ code: curCode }), ...(customTitle ? { customTitle } : {}), code: curCode }])
+  tabStates.set(id, emptyTabState())
+  activeTab.set(id)
+  code.set(curCode)
+  restoreTabState(id)
+  scheduleCheck()
+  scheduleSave()
 }
 
 function flushSave() {
@@ -1374,7 +1554,7 @@ function flushSave() {
   saveDirty = false
   const current = tabs().map((tab) => {
     const nextCode = tab.id === activeTab() ? code() : tab.code
-    return { ...tab, code: nextCode, title: tabTitle({ code: nextCode }) }
+    return { ...tab, code: nextCode, title: tabTitle({ ...tab, code: nextCode }) }
   })
   const payload = JSON.stringify({ tabs: current, active: activeTab() })
   // Dispatch synchronously when csrfToken is cached so pagehide/beforeunload keepalive is not dropped.
@@ -1660,9 +1840,8 @@ function snippetVarKeydown(event, idx) {
   if (event.key !== 'Enter') return
   const prompt = snippetPrompt()
   if (!prompt) return
-  // Only submit on Enter from the last field (or when all fields are filled); otherwise advance focus.
-  const hasEmptyAfter = prompt.vars.slice(idx + 1).some(v => !String(prompt.values[v] || '').trim())
-  if (hasEmptyAfter) {
+  // Step through all fields on Enter; only submit from the last field.
+  if (idx < prompt.vars.length - 1) {
     event.preventDefault()
     const inputs = event.currentTarget?.closest?.('[data-tinkerbelle-snippet-vars]')?.querySelectorAll?.('input')
     if (inputs && inputs[idx + 1]) inputs[idx + 1].focus()
@@ -1939,11 +2118,14 @@ async function loadState() {
     else if (ui().startup !== 'nothing') void connect({ kind: 'sandbox' })
   }
   const nextKey = (body.connection && body.connection.key) || ''
-  if (lastConnectionKey && nextKey && nextKey !== lastConnectionKey) {
+  if (lastConnectionKey && nextKey !== lastConnectionKey) {
     resetInspectorData()
-    if (paneOpen() && ['info', 'snippets', 'history', 'logs'].includes(view()))
-      showView(view())
-    scheduleCheck()
+    stopLogs()
+    if (nextKey) {
+      if (paneOpen() && ['info', 'snippets', 'history', 'logs'].includes(view()))
+        showView(view())
+      scheduleCheck()
+    }
   }
   lastConnectionKey = nextKey
   connection.set(body.connection)
@@ -1993,7 +2175,13 @@ const paletteItems = derived(() => {
     { kind: 'action', id: 'mcp', title: 'Let AI tools use TinkerBelle (MCP)', hint: mcp().enabled ? 'on' : 'off' },
     { kind: 'action', id: 'update', title: updateInstalled() ? 'Restart to finish updating' : updateReady() ? `Install TinkerBelle ${update().version}` : 'Check for updates', hint: update().currentVersion || license().version || '' },
     { kind: 'action', id: 'license', title: 'License', hint: license().source === 'license' ? 'Pro' : license().source === 'beta' ? 'beta' : 'free' },
-    { kind: 'action', id: 'new-tab', title: 'New buffer', hint: '' },
+    { kind: 'action', id: 'new-tab', title: 'New buffer', hint: `${MOD}+T` },
+    { kind: 'action', id: 'duplicate-tab', title: 'Duplicate current buffer', hint: '' },
+    { kind: 'action', id: 'format-code', title: 'Format buffer', hint: 'Shift+Alt+F' },
+    { kind: 'action', id: 'goto-definition', title: 'Go to definition', hint: 'F12' },
+    { kind: 'action', id: 'quick-fix', title: 'Quick fix / Code action', hint: `${MOD}+.` },
+    { kind: 'action', id: 'rename-symbol', title: 'Rename symbol', hint: 'F2' },
+    { kind: 'action', id: 'restart-lsp', title: 'Restart Language Server', hint: '' },
     { kind: 'action', id: 'theme-system', title: 'Theme: follow the system', hint: ui().theme === 'system' ? 'current' : '' },
     { kind: 'action', id: 'theme-light', title: 'Theme: light', hint: ui().theme === 'light' ? 'current' : '' },
     { kind: 'action', id: 'theme-dark', title: 'Theme: dark', hint: ui().theme === 'dark' ? 'current' : '' },
@@ -2113,6 +2301,24 @@ async function choose(item) {
   else if (item.id === 'new-tab') {
     newTab()
   }
+  else if (item.id === 'duplicate-tab') {
+    duplicateTab()
+  }
+  else if (item.id === 'format-code') {
+    await formatBuffer()
+  }
+  else if (item.id === 'goto-definition') {
+    await goToDefinition()
+  }
+  else if (item.id === 'quick-fix') {
+    await triggerQuickFix()
+  }
+  else if (item.id === 'rename-symbol') {
+    await triggerRenameSymbol()
+  }
+  else if (item.id === 'restart-lsp') {
+    await restartLanguageServer()
+  }
   else if (item.id.startsWith('theme-')) {
     setUi('theme', item.id.slice(6))
   }
@@ -2166,8 +2372,117 @@ function paletteKey(event) {
   const current = count ? Math.min(paletteActive(), count - 1) : 0
   if (event.key === 'ArrowDown') { event.preventDefault(); paletteActive.set(count ? (current + 1) % count : 0); scrollActivePaletteItem() }
   else if (event.key === 'ArrowUp') { event.preventDefault(); paletteActive.set(count ? (current - 1 + count) % count : 0); scrollActivePaletteItem() }
+  else if (event.key === 'Home') { event.preventDefault(); paletteActive.set(0); scrollActivePaletteItem() }
+  else if (event.key === 'End') { event.preventDefault(); paletteActive.set(Math.max(0, count - 1)); scrollActivePaletteItem() }
+  else if (event.key === 'PageDown') { event.preventDefault(); paletteActive.set(Math.min(Math.max(0, count - 1), current + 8)); scrollActivePaletteItem() }
+  else if (event.key === 'PageUp') { event.preventDefault(); paletteActive.set(Math.max(0, current - 8)); scrollActivePaletteItem() }
   else if (event.key === 'Enter') { event.preventDefault(); void choose(items[current]) }
   else if (event.key === 'Escape') { event.preventDefault(); closePalette() }
+}
+
+function applyTextEdits(edits) {
+  if (!Array.isArray(edits) || !edits.length) return false
+  const editor = getEditorApi()
+  if (editor && typeof editor.applyEdits === 'function') {
+    editor.applyEdits(edits.map(e => ({
+      start: e.start || e.range?.start,
+      end: e.end || e.range?.end,
+      newText: e.newText,
+    })))
+    scheduleCheck()
+    scheduleSave()
+    return true
+  }
+  // Fallback reverse-offset splice on `code()`
+  let next = code()
+  const normalized = edits
+    .map(e => ({
+      start: offsetOf(next, (e.start || e.range?.start)?.line ?? 0, (e.start || e.range?.start)?.column ?? 0),
+      end: offsetOf(next, (e.end || e.range?.end)?.line ?? 0, (e.end || e.range?.end)?.column ?? 0),
+      newText: String(e.newText ?? ''),
+    }))
+    .sort((a, b) => b.start - a.start || b.end - a.end)
+  for (const edit of normalized)
+    next = next.slice(0, edit.start) + edit.newText + next.slice(edit.end)
+  code.set(next)
+  scheduleCheck()
+  scheduleSave()
+  return true
+}
+
+async function formatBuffer() {
+  if (!connected()) return
+  const response = await apiFetch('/__tinkerbelle/language', {
+    method: 'POST',
+    body: JSON.stringify({ op: 'formatting', text: code(), tabSize: ui().tabSize, insertSpaces: ui().indentWith !== 'tabs' }),
+  }).catch(() => null)
+  const body = response && response.ok ? await response.json().catch(() => ({})) : {}
+  if (Array.isArray(body.edits) && body.edits.length) {
+    applyTextEdits(body.edits)
+    notice.set('Formatted buffer.')
+  }
+  else {
+    notice.set(body.available === false ? 'Language server is unavailable.' : 'No formatting changes.')
+  }
+}
+
+async function goToDefinition() {
+  if (!connected()) return
+  const body = await language('definition', code(), caret.line, caret.column)
+  const loc = Array.isArray(body.locations) ? body.locations[0] : null
+  if (!loc) {
+    notice.set('No definition found at cursor.')
+    return
+  }
+  if (loc.uri && loc.uri.includes('__tinkerbelle_scratch__') || loc.uri?.endsWith('/scratch.ts')) {
+    const editor = getEditorApi()
+    editor?.focus?.()
+    editor?.setCursor?.({ line: loc.range.start.line, column: loc.range.start.column })
+  }
+  else {
+    notice.set(`Defined at ${loc.uri.replace(/^file:\/\//, '')}:${loc.range.start.line + 1}:${loc.range.start.column + 1}`)
+  }
+}
+
+async function triggerQuickFix() {
+  if (!connected()) return
+  const response = await apiFetch('/__tinkerbelle/language', {
+    method: 'POST',
+    body: JSON.stringify({ op: 'codeAction', text: code(), line: caret.line, column: caret.column, endLine: caret.line, endColumn: caret.column }),
+  }).catch(() => null)
+  const body = response && response.ok ? await response.json().catch(() => ({})) : {}
+  const action = Array.isArray(body.actions) ? body.actions.find(a => Array.isArray(a.edits) && a.edits.length > 0) : null
+  if (!action) {
+    notice.set('No quick fixes available at cursor.')
+    return
+  }
+  applyTextEdits(action.edits)
+  notice.set(`Applied quick fix: ${action.title}`)
+}
+
+async function triggerRenameSymbol() {
+  if (!connected()) return
+  const nextName = typeof window !== 'undefined' && typeof window.prompt === 'function' ? window.prompt('Rename symbol to:') : null
+  if (!nextName || !nextName.trim()) return
+  const response = await apiFetch('/__tinkerbelle/language', {
+    method: 'POST',
+    body: JSON.stringify({ op: 'rename', text: code(), line: caret.line, column: caret.column, newName: nextName.trim() }),
+  }).catch(() => null)
+  const body = response && response.ok ? await response.json().catch(() => ({})) : {}
+  if (Array.isArray(body.edits) && body.edits.length) {
+    applyTextEdits(body.edits)
+    notice.set(`Renamed symbol (${body.edits.length} edits).`)
+  }
+  else {
+    notice.set('Could not rename symbol at cursor.')
+  }
+}
+
+async function restartLanguageServer() {
+  const response = await apiFetch('/__tinkerbelle/language/restart', { method: 'POST', body: '{}' }).catch(() => null)
+  const body = response && response.ok ? await response.json().catch(() => ({})) : {}
+  notice.set(body.available ? 'Language server restarted.' : 'Language server unavailable for this connection.')
+  if (body.available) scheduleCheck()
 }
 
 function isEditableTarget(target) {
@@ -2179,12 +2494,28 @@ function isEditableTarget(target) {
 
 function appKey(event) {
   if (event.defaultPrevented) return
-  if (event.altKey && event.code === 'Backslash') {
+  if (event.altKey && event.code === 'Backslash' && !isEditableTarget(event.target)) {
     event.preventDefault()
     void suggest(true)
     return
   }
+  if (event.shiftKey && event.altKey && event.key.toLowerCase() === 'f' && !isEditableTarget(event.target)) {
+    event.preventDefault()
+    void formatBuffer()
+    return
+  }
+  if (event.key === 'F12' && !event.metaKey && !event.ctrlKey && !event.altKey && !isEditableTarget(event.target)) {
+    event.preventDefault()
+    void goToDefinition()
+    return
+  }
+  if (event.key === 'F2' && !event.metaKey && !event.ctrlKey && !event.altKey && !isEditableTarget(event.target)) {
+    event.preventDefault()
+    void triggerRenameSymbol()
+    return
+  }
   if (event.key === 'Escape') {
+    if (renamingTabId()) { event.preventDefault(); renamingTabId.set(''); return }
     if (snippetPrompt()) { event.preventDefault(); snippetPrompt.set(null); return }
     if (snippetEditor()) { event.preventDefault(); snippetEditor.set(null); return }
     if (paletteOpen()) { event.preventDefault(); closePalette(); return }
@@ -2201,6 +2532,16 @@ function appKey(event) {
       event.preventDefault()
       void openSettingsWindow()
     }
+    return
+  }
+  if (key === 'enter' && !isEditableTarget(event.target)) {
+    event.preventDefault()
+    runAll()
+    return
+  }
+  if (key === '.' && !event.shiftKey && !event.altKey && !isEditableTarget(event.target)) {
+    event.preventDefault()
+    void triggerQuickFix()
     return
   }
   if (key === ',') {
@@ -2224,14 +2565,19 @@ function appKey(event) {
     event.preventDefault()
     newTab()
   }
-  else if (key === 'w' && tabs().length > 1) {
+  else if (key === 'w') {
     event.preventDefault()
     closeTab(activeTab())
   }
   else if (key === 's' && !event.shiftKey) {
     event.preventDefault()
-    showView('snippets')
-    openSnippetEditor(null)
+    if (snippetEditor()) {
+      void saveSnippetForm()
+    }
+    else {
+      showView('snippets')
+      openSnippetEditor(null)
+    }
   }
   else if (event.shiftKey && key === 'd') {
     event.preventDefault()
@@ -2660,9 +3006,11 @@ async function run(source, lineOffset = 0) {
   runAbort = new AbortController()
   running.set(true)
   runningTabId.set(runTabId)
-  view.set('result')
-  if (ui().openPaneOnRun) paneOpen.set(true)
-  stopLogs()
+  if (ui().openPaneOnRun) {
+    view.set('result')
+    paneOpen.set(true)
+    stopLogs()
+  }
   restoreTabState(runTabId)
   try {
     const response = await apiFetch('/__tinkerbelle/run', {
@@ -3017,7 +3365,10 @@ void loadUpdate()
         --stx-code-font: var(--tb-code-font, 'Zed Mono', 'JetBrains Mono', 'SF Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace);
         --stx-code-font-size: var(--tb-code-size, 13px); --stx-code-line-height: var(--tb-code-line, 22px);
       }
-      .tinkerbelle-pane { width: 44%; min-width: 320px; max-width: 760px; background: var(--tb-raised); border-left: 1px solid var(--tb-line); }
+      .tinkerbelle-pane { min-width: 320px; max-width: 960px; background: var(--tb-raised); border-left: 1px solid var(--tb-line); }
+      .tb-splitter { width: 5px; margin-left: -2px; margin-right: -3px; z-index: 10; cursor: col-resize; position: relative; flex-shrink: 0; background: transparent; }
+      .tb-splitter:hover::after, .tb-splitter:focus-visible::after { content: ''; position: absolute; inset: 0 2px; background: var(--stx-accent); opacity: 0.65; }
+      .tb-splitter:focus-visible { outline: none; }
       .tinkerbelle-float { box-shadow: var(--tb-shadow); }
     </style>
   </head>
@@ -3027,7 +3378,7 @@ void loadUpdate()
       <header class="flex gap-1 items-center shrink-0 tb-bar" data-window-drag data-tinkerbelle-bar>
         <div class="relative shrink-0">
           <button type="button" class="flex gap-2 items-center px-2 h-7 text-[13px] rounded-md tb-hover" aria-haspopup="dialog" :aria-expanded="switcherOpen() ? 'true' : 'false'" :title="'Open a project (' + MOD + '+O)'" @click="switcherOpen.set(!switcherOpen())" data-tinkerbelle-switch>
-            <span :class="dotClass()" class="h-1.5 w-1.5 rounded-full" aria-hidden="true"></span>
+            <span :class="dotClass()" class="h-1.5 w-1.5 rounded-full" role="img" :aria-label="connecting() ? 'Connecting' : connected() ? (sessionAlive() ? 'Connected' : 'Session stopped') : 'Disconnected'"></span>
             <span class="font-medium" data-tinkerbelle-target>{{ connecting() ? 'Connecting' : targetLabel() }}</span>
             @if(environmentLabel())
               <span :class="isProduction() ? 'font-medium text-[11px] tb-danger-fg ' : 'text-[11px] tb-fg-3'" data-tinkerbelle-environment>{{ environmentLabel() }}</span>
@@ -3076,13 +3427,17 @@ void loadUpdate()
         <div class="flex overflow-x-auto flex-1 gap-0.5 items-center px-1 min-w-0">
           <div class="flex gap-0.5 items-center min-w-0" role="tablist" aria-label="Buffers" data-tinkerbelle-tabs>
             @foreach(tabs() as tab)
-              <span data-tab-pill :class="tab.id === activeTab() ? 'flex items-center shrink-0 pl-2.5 pr-1 h-7 text-[12px] tb-fg tb-fill rounded-md' : 'flex items-center shrink-0 pl-2.5 pr-1 h-7 text-[12px] tb-fg-2 tb-hover-fg rounded-md'">
+              <span data-tab-pill :class="tab.id === activeTab() ? 'flex items-center shrink-0 pl-2.5 pr-1 h-7 text-[12px] tb-fg tb-fill rounded-md' : 'flex items-center shrink-0 pl-2.5 pr-1 h-7 text-[12px] tb-fg-2 tb-hover-fg rounded-md'" @auxclick="if ($event.button === 1) { $event.preventDefault(); closeTab(tab.id) }">
                 @if(running() && tab.id === runningTabId())
-                  <span class="shrink-0 mr-1.5 h-1.5 w-1.5 rounded-full tb-dot-info" aria-label="Running"></span>
+                  <span class="shrink-0 mr-1.5 h-1.5 w-1.5 rounded-full tb-dot-info" role="img" aria-label="Running"></span>
                 @endif
-                <button type="button" role="tab" :aria-selected="tab.id === activeTab() ? 'true' : 'false'" class="max-w-[14rem] font-mono truncate" @click="selectTab(tab.id)">{{ tab.id === activeTab() ? tabTitle({ code: code() }) : tabTitle(tab) }}</button>
+                @if(renamingTabId() === tab.id)
+                  <input type="text" :value="renamingTabText()" @input="renamingTabText.set($event.target.value)" @blur="commitRenameTab()" @keydown.enter="commitRenameTab()" @keydown.escape="renamingTabId.set('')" autofocus aria-label="Rename buffer" class="px-1 w-28 font-mono text-[12px] rounded tb-surface border tb-line focus:outline-none">
+                @else
+                  <button type="button" role="tab" :tabindex="tab.id === activeTab() ? 0 : -1" :aria-selected="tab.id === activeTab() ? 'true' : 'false'" class="max-w-[14rem] font-mono truncate" title="Double-click to rename, middle-click to close" @click="selectTab(tab.id)" @dblclick="startRenameTab(tab)">{{ tab.id === activeTab() ? tabTitle({ ...tab, code: code() }) : tabTitle(tab) }}</button>
+                @endif
                 @if(tabs().length > 1)
-                  <button type="button" class="flex items-center justify-center ml-1 h-5 w-5 rounded tb-fg-3 tb-hover-fg" :aria-label="'Close ' + (tab.id === activeTab() ? tabTitle({ code: code() }) : tabTitle(tab))" @click="closeTab(tab.id)"><span class="inline-block h-3 w-3 i-hugeicons-cancel-01" aria-hidden="true"></span></button>
+                  <button type="button" class="flex items-center justify-center ml-1 h-5 w-5 rounded tb-fg-3 tb-hover-fg" :aria-label="'Close ' + (tab.id === activeTab() ? tabTitle({ ...tab, code: code() }) : tabTitle(tab))" @click="closeTab(tab.id)"><span class="inline-block h-3 w-3 i-hugeicons-cancel-01" aria-hidden="true"></span></button>
                 @endif
               </span>
             @endforeach
@@ -3151,10 +3506,14 @@ void loadUpdate()
           />
         </section>
 
-        <aside :class="paneOpen() ? 'flex flex-col shrink-0 min-h-0 tinkerbelle-pane' : 'hidden'" aria-label="Result, log, assistant and connection" data-tinkerbelle-pane>
+        @if(paneOpen())
+          <div class="tb-splitter" role="separator" aria-orientation="vertical" aria-label="Resize side pane" tabindex="0" data-split-separator @pointerdown="startSplitDrag($event)" @keydown="splitKeydown($event)"></div>
+        @endif
+
+        <aside :class="paneOpen() ? 'flex flex-col shrink-0 min-h-0 tinkerbelle-pane' : 'hidden'" :style="'width: ' + paneWidth() + 'px'" aria-label="Result, log, assistant and connection" data-tinkerbelle-pane>
           <div class="flex overflow-x-auto gap-0.5 items-center shrink-0 px-2 h-9 border-b tb-line" role="tablist" aria-label="Side pane views">
             @foreach(PANE_VIEWS as item)
-              <button type="button" role="tab" :aria-selected="view() === item.id ? 'true' : 'false'" :class="view() === item.id ? 'shrink-0 px-2 h-6 text-[12px] font-medium tb-fg ' : 'shrink-0 px-2 h-6 text-[12px] tb-fg-3 tb-hover-fg '" @click="showView(item.id)" :data-tinkerbelle-view="item.id">{{ item.title }}</button>
+              <button type="button" role="tab" :tabindex="view() === item.id ? 0 : -1" :aria-selected="view() === item.id ? 'true' : 'false'" :class="view() === item.id ? 'shrink-0 px-2 h-6 text-[12px] font-medium tb-fg ' : 'shrink-0 px-2 h-6 text-[12px] tb-fg-3 tb-hover-fg '" @click="showView(item.id)" :data-tinkerbelle-view="item.id">{{ item.title }}</button>
             @endforeach
             @if(view() === 'result' && duration())
               <span class="shrink-0 ml-auto pr-1 font-mono text-[11px] tb-fg-3">{{ duration() }}</span>
@@ -3175,6 +3534,16 @@ void loadUpdate()
                 <option value="warning">Warnings and errors</option>
                 <option value="error">Errors</option>
               </select>
+              <select :value="String(logTailLines())" @change="logTailLines.set(Number($event.target.value) || 200); if (connected()) void followLogs(true)" aria-label="Tail lines" class="px-1 h-6 text-[11px] bg-transparent rounded focus:outline-none tb-fg-2">
+                <option value="100">100 lines</option>
+                <option value="200">200 lines</option>
+                <option value="500">500 lines</option>
+                <option value="1000">1000 lines</option>
+                <option value="2000">2000 lines</option>
+              </select>
+              @if(logSource() !== 'runtime')
+                <input type="text" :value="logFileInput()" @input="logFileInput.set($event.target.value)" @keydown.enter="if (connected()) void followLogs(true)" placeholder="storage/logs/*.log" aria-label="Log file path" class="px-2 h-6 w-32 font-mono text-[11px] rounded focus:outline-none tb-fill">
+              @endif
               <input type="text" :value="logQuery()" @input="logQuery.set($event.target.value)" placeholder="Filter" aria-label="Filter log lines" class="flex-1 px-2 h-6 min-w-[6rem] text-[11px] rounded focus:outline-none tb-fill">
               <button type="button" class="px-1.5 h-6 text-[10px] rounded tb-fg-2 tb-fill tb-hover-fg" @click="toggleLogPause()">{{ logPaused() ? (logPausedCount() ? 'Resume (' + logPausedCount() + ')' : 'Resume') : 'Pause' }}</button>
               @if(!logFollowing() && connected())
@@ -3276,7 +3645,9 @@ void loadUpdate()
                     <pre class="overflow-x-auto p-2.5 font-mono text-[11px] whitespace-pre-wrap border rounded-md tb-line tb-surface">{{ JSON.stringify(sqlExplain().plan, null, 2) }}</pre>
                   </div>
                 @elseif(sqlResult() && sqlResult().rows.length)
-                  <DataGrid label="SQL result" fileName="tinkerbelle-sql" height="calc(100vh - 18rem)" :rows="sqlResult().rows" :columns="sqlGridColumns()" />
+                  <div class="h-full min-h-[240px]">
+                    <DataGrid label="SQL result" fileName="tinkerbelle-sql" height="100%" :rows="sqlResult().rows" :columns="sqlGridColumns()" />
+                  </div>
                 @elseif(sqlResult())
                   <p class="p-3 text-xs tb-fg-2">Query returned 0 rows ({{ sqlResult().durationMs }} ms).</p>
                 @else
@@ -3617,7 +3988,7 @@ void loadUpdate()
                   <button type="button" class="ml-auto px-2 h-5 text-[10px] rounded tb-fg-2 tb-fill tb-hover-fg" @click="clearChat()">Clear</button>
                 </div>
               @endif
-              <div class="overflow-y-auto flex-1 p-3 space-y-3 min-h-0">
+              <div ref="chatBox" class="overflow-y-auto flex-1 p-3 space-y-3 min-h-0">
                 @if(!aiReady())
                   <div class="p-3 text-sm border rounded-lg tb-fg-2 tb-line tb-surface">
                     <p>The assistant uses your own API key (or local Ollama). Keys stay in this computer's keychain. Only your code, your question and the names of your models and columns are sent, never rows of data.</p>
@@ -3631,10 +4002,11 @@ void loadUpdate()
                       <p class="mt-1 text-[11px] tb-warn-fg">Response was truncated at the model token limit.</p>
                     @endif
                     @if(message.model || message.usage)
-                      <p class="mt-1 font-mono text-[10px] tb-fg-3">{{ [message.model, message.usage ? ((message.usage.inputTokens || 0) + ' in / ' + (message.usage.outputTokens || 0) + ' out') : ''].filter(Boolean).join(' · ') }}</p>
+                      <p class="mt-1 font-mono text-[10px] tb-fg-3">{{ [message.model, message.usage ? ((message.usage.inputTokens || message.usage.promptTokens || 0) + ' in / ' + (message.usage.outputTokens || message.usage.completionTokens || 0) + ' out') : ''].filter(Boolean).join(' · ') }}</p>
                     @endif
                     @if(message.code)
                       <div class="flex flex-wrap gap-1.5 mt-2">
+                        <button type="button" class="px-2 h-6 text-xs border rounded tb-hover tb-line" @click="copyAiCode(message.code)">Copy</button>
                         <button type="button" class="px-2 h-6 text-xs border rounded tb-hover tb-line" @click="insertCodeAtCursor(message.code)">Insert at cursor</button>
                         <button type="button" class="px-2 h-6 text-xs border rounded tb-hover tb-line" @click="useCode(message.code)">Replace buffer</button>
                         <button type="button" class="px-2 h-6 text-xs border rounded tb-hover tb-line" @click="chatDiffIdx.set(chatDiffIdx() === msgIdx ? -1 : msgIdx)">{{ chatDiffIdx() === msgIdx ? 'Hide diff' : 'Diff' }}</button>
@@ -3668,9 +4040,15 @@ void loadUpdate()
                   </div>
                 @endif
               </div>
-              <div class="flex gap-2 p-2 border-t tb-line">
-                <input type="text" :value="question()" @input="question.set($event.target.value)" @keydown.enter="ask()" placeholder="Describe what you want the code to do" aria-label="Question for the assistant" class="flex-1 px-2.5 h-8 text-sm border rounded-md focus:outline-none tb-focus tb-line tb-surface">
-                <button type="button" class="px-3 h-8 font-medium text-xs rounded-md disabled:opacity-40 tb-primary" :disabled="asking()" @click="ask()">Ask</button>
+              <div class="p-2 space-y-1.5 border-t tb-line">
+                <label class="flex gap-1.5 items-center text-[11px] tb-fg-3 select-none">
+                  <input type="checkbox" :checked="includeLastOutput()" @change="includeLastOutput.set($event.target.checked)">
+                  <span>Include last run output (redacted)</span>
+                </label>
+                <div class="flex gap-2">
+                  <input type="text" :value="question()" @input="question.set($event.target.value)" @keydown.enter="ask()" placeholder="Describe what you want the code to do" aria-label="Question for the assistant" class="flex-1 px-2.5 h-8 text-sm border rounded-md focus:outline-none tb-focus tb-line tb-surface">
+                  <button type="button" class="px-3 h-8 font-medium text-xs rounded-md disabled:opacity-40 tb-primary" :disabled="asking()" @click="ask()">Ask</button>
+                </div>
               </div>
             </div>
           @endif
@@ -3691,22 +4069,22 @@ void loadUpdate()
             <article class="border-b tb-line" data-tinkerbelle-result>
               <h2 class="flex flex-wrap gap-1 items-center pb-1 pt-2 px-3 text-[11px] tb-fg-2">
                 @if(inspectable())
-                  <button type="button" :class="resultView() === 'tree' ? VIEW_ON : VIEW_OFF" @click="resultView.set('tree')" data-tinkerbelle-view-tree>Inspect</button>
+                  <button type="button" :aria-pressed="resultView() === 'tree' ? 'true' : 'false'" :class="resultView() === 'tree' ? VIEW_ON : VIEW_OFF" @click="resultView.set('tree')" data-tinkerbelle-view-tree>Inspect</button>
                 @endif
                 @if(grid())
-                  <button type="button" :class="resultView() === 'table' ? VIEW_ON : VIEW_OFF" @click="resultView.set('table')" data-tinkerbelle-view-table>Table</button>
+                  <button type="button" :aria-pressed="resultView() === 'table' ? 'true' : 'false'" :class="resultView() === 'table' ? VIEW_ON : VIEW_OFF" @click="resultView.set('table')" data-tinkerbelle-view-table>Table</button>
                 @endif
                 @if(resultModels().length)
-                  <button type="button" :class="resultView() === 'graph' ? VIEW_ON : VIEW_OFF" @click="showGraph()" data-tinkerbelle-view-graph>Relations</button>
+                  <button type="button" :aria-pressed="resultView() === 'graph' ? 'true' : 'false'" :class="resultView() === 'graph' ? VIEW_ON : VIEW_OFF" @click="showGraph()" data-tinkerbelle-view-graph>Relations</button>
                 @endif
                 @if(previewMarkup())
-                  <button type="button" :class="resultView() === 'preview' ? VIEW_ON : VIEW_OFF" @click="resultView.set('preview')" data-tinkerbelle-view-preview>Preview</button>
+                  <button type="button" :aria-pressed="resultView() === 'preview' ? 'true' : 'false'" :class="resultView() === 'preview' ? VIEW_ON : VIEW_OFF" @click="resultView.set('preview')" data-tinkerbelle-view-preview>Preview</button>
                 @endif
                 @if(result())
-                  <button type="button" :class="resultView() === 'text' ? VIEW_ON : VIEW_OFF" @click="resultView.set('text')" data-tinkerbelle-view-text>Text</button>
+                  <button type="button" :aria-pressed="resultView() === 'text' ? 'true' : 'false'" :class="resultView() === 'text' ? VIEW_ON : VIEW_OFF" @click="resultView.set('text')" data-tinkerbelle-view-text>Text</button>
                 @endif
                 @if(pinnedBaseline())
-                  <button type="button" :class="resultView() === 'diff' ? VIEW_ON : VIEW_OFF" @click="resultView.set('diff')" data-tinkerbelle-view-diff>Diff (+{{ resultDiff() ? resultDiff().added : 0 }}/-{{ resultDiff() ? resultDiff().removed : 0 }})</button>
+                  <button type="button" :aria-pressed="resultView() === 'diff' ? 'true' : 'false'" :class="resultView() === 'diff' ? VIEW_ON : VIEW_OFF" @click="resultView.set('diff')" data-tinkerbelle-view-diff>Diff (+{{ resultDiff() ? resultDiff().added : 0 }}/-{{ resultDiff() ? resultDiff().removed : 0 }})</button>
                 @endif
                 @if(lastRunMeta().sandboxed)
                   <span class="px-1.5 py-0.5 text-[10px] rounded tb-fill tb-warn-fg">{{ lastRunMeta().rolledBack ? 'Rolled back' : 'Sandbox' }}</span>
@@ -3752,14 +4130,16 @@ void loadUpdate()
               @endif
 
               @if(resultView() === 'tree' && inspectable())
-                <div data-tinkerbelle-tree>
-                  <JsonTree label="Result" height="calc(100vh - 9.5rem)" depth="2" :tinker="lastValue()" @open="openNode($event)" />
+                <div class="h-[60vh] min-h-[260px]" data-tinkerbelle-tree>
+                  <JsonTree label="Result" height="100%" depth="2" :tinker="lastValue()" @open="openNode($event)" />
                 </div>
               @endif
 
               @if(resultView() === 'table' && grid())
-                <div data-tinkerbelle-table>
-                  <DataGrid label="Result rows" fileName="tinkerbelle-result" height="calc(100vh - 9.5rem)" :rows="grid().rows" :columns="grid().columns" />
+                <div class="flex flex-col h-[60vh] min-h-[260px]" data-tinkerbelle-table>
+                  <div class="flex-1 min-h-0">
+                    <DataGrid label="Result rows" fileName="tinkerbelle-result" height="100%" :rows="grid().rows" :columns="grid().columns" />
+                  </div>
                   @if(grid().more)
                     <p class="px-3 py-1.5 text-[11px] border-t tb-fg-3 tb-line">{{ grid().more }} more rows were not sent.</p>
                   @endif
@@ -3767,9 +4147,9 @@ void loadUpdate()
               @endif
 
               @if(resultView() === 'graph' && resultModels().length)
-                <div data-tinkerbelle-graph>
-                  @if(relations().nodes.length)
-                    <GraphView id="tinkerbelle-relations" label="Model relations" height="calc(100vh - 9.5rem)" :nodes="relations().nodes" :edges="relations().edges" @expand="expandRelations($event)" @open="openGraphModel($event)" />
+                <div class="h-[60vh] min-h-[260px]" data-tinkerbelle-graph>
+                  @if(relations().nodes.length && relations().edges.length > 0)
+                    <GraphView id="tinkerbelle-relations" label="Model relations" height="100%" :nodes="relations().nodes" :edges="relations().edges" @expand="expandRelations($event)" @open="openGraphModel($event)" />
                   @else
                     <p class="p-3 text-xs tb-fg-2">{{ modelList() ? 'This session lists no relations for that model.' : 'Reading the models...' }}</p>
                   @endif
@@ -3777,8 +4157,8 @@ void loadUpdate()
               @endif
 
               @if(resultView() === 'preview' && previewMarkup())
-                <div data-tinkerbelle-preview>
-                  <PreviewFrame title="Rendered preview" height="calc(100vh - 9.5rem)" :scheme="themeClass()" :html="previewMarkup()" />
+                <div class="h-[60vh] min-h-[260px]" data-tinkerbelle-preview>
+                  <PreviewFrame title="Rendered preview" height="100%" :scheme="themeClass()" :html="previewMarkup()" />
                 </div>
               @endif
 
@@ -3800,9 +4180,15 @@ void loadUpdate()
               @if(errorFrames().length > 0)
                 <div class="flex flex-wrap gap-1 px-3 pb-2.5" data-tinkerbelle-error-frames>
                   @foreach(errorFrames() as frame)
-                    <button type="button" class="px-1.5 py-0.5 font-mono text-[10px] border rounded tb-danger-line tb-surface tb-hover" :title="frame.file + ':' + frame.line + ':' + frame.column" @click="jumpToErrorFrame(frame)">
-                      {{ frame.fn ? frame.fn + ' · ' : '' }}Ln {{ frame.line }}:{{ frame.column }}
-                    </button>
+                    @if(frame.isUserCode)
+                      <button type="button" class="px-1.5 py-0.5 font-mono text-[10px] border rounded tb-danger-line tb-surface tb-hover" :title="frame.file + ':' + frame.line + ':' + frame.column" @click="jumpToErrorFrame(frame)">
+                        {{ frame.fn ? frame.fn + ' · ' : '' }}Ln {{ frame.line }}:{{ frame.column }}
+                      </button>
+                    @else
+                      <span class="px-1.5 py-0.5 font-mono text-[10px] border rounded tb-line tb-fg-3" :title="frame.file + ':' + frame.line + ':' + frame.column">
+                        {{ frame.fn ? frame.fn + ' · ' : '' }}{{ frame.file.split('/').pop() }}:{{ frame.line }}
+                      </span>
+                    @endif
                   @endforeach
                 </div>
               @endif
@@ -4020,7 +4406,7 @@ void loadUpdate()
                   :aria-selected="index === paletteActive() ? 'true' : 'false'"
                   :class="index === paletteActive() ? 'flex gap-3 items-baseline px-4 py-2 cursor-default tb-fill ' : 'flex gap-3 items-baseline px-4 py-2 cursor-default'"
                   @click="choose(item)"
-                  @mousemove="if (paletteActive() !== index) paletteActive.set(index)"
+                  @mousemove="if ($event.clientX !== paletteLastPointer.x || $event.clientY !== paletteLastPointer.y) { paletteLastPointer = { x: $event.clientX, y: $event.clientY }; if (paletteActive() !== index) paletteActive.set(index) }"
                 >
                   @if(item.kind !== 'action')
                     <span :class="PALETTE_ICONS[item.kind] || 'i-hugeicons-folder-01'" class="inline-block self-center shrink-0 h-4 w-4 tb-fg-3" aria-hidden="true"></span>
