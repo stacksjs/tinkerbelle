@@ -38,9 +38,11 @@ function lineStarts(text: string): number[] {
   return starts
 }
 
-function offsetAt(starts: number[], length: number, position: TextPosition): number {
+function offsetAt(starts: number[], text: string, position: TextPosition): number {
   const line = Math.min(Math.max(position.line, 0), starts.length - 1)
-  const end = line + 1 < starts.length ? starts[line + 1]! - 1 : length
+  let end = line + 1 < starts.length ? starts[line + 1]! - 1 : text.length
+  if (end > starts[line]! && text.charCodeAt(end - 1) === 13)
+    end -= 1
   return Math.min(starts[line]! + Math.max(position.column, 0), end)
 }
 
@@ -79,24 +81,25 @@ function apply(text: string, edits: ReadonlyArray<{ at: number, text: string }>)
  * what matters for a completion, the types of the names declared above it.
  */
 export function typeView(source: string, activeLine?: number): TypeView {
-  let { edits } = settleTopLevel(source, { wrap: SETTLE_TYPE_WRAP })
-  const sourceStarts = lineStarts(source)
+  const normalized = source.includes('\r') ? source.replace(/\r\n?/g, '\n') : source
+  let { edits } = settleTopLevel(normalized, { wrap: SETTLE_TYPE_WRAP })
+  const sourceStarts = lineStarts(normalized)
   if (!edits.length && activeLine !== undefined && activeLine >= 0 && activeLine < sourceStarts.length) {
     const from = sourceStarts[activeLine]!
-    const to = activeLine + 1 < sourceStarts.length ? sourceStarts[activeLine + 1]! - 1 : source.length
+    const to = activeLine + 1 < sourceStarts.length ? sourceStarts[activeLine + 1]! - 1 : normalized.length
     // Same length, so every offset outside the line means what it meant.
-    const blanked = source.slice(0, from) + ' '.repeat(to - from) + source.slice(to)
+    const blanked = normalized.slice(0, from) + ' '.repeat(to - from) + normalized.slice(to)
     edits = settleTopLevel(blanked, { wrap: SETTLE_TYPE_WRAP }).edits
   }
   if (!edits.length) {
     const same = (position: TextPosition): TextPosition => position
-    return { text: source, toView: same, toSource: same }
+    return { text: normalized, toView: same, toSource: same }
   }
-  const code = apply(source, edits)
+  const code = apply(normalized, edits)
   const viewStarts = lineStarts(code)
   return {
     text: code,
-    toView: position => positionAt(viewStarts, settledOffset(edits, offsetAt(sourceStarts, source.length, position))),
-    toSource: position => positionAt(sourceStarts, originalOffset(edits, offsetAt(viewStarts, code.length, position))),
+    toView: position => positionAt(viewStarts, settledOffset(edits, offsetAt(sourceStarts, normalized, position))),
+    toSource: position => positionAt(sourceStarts, originalOffset(edits, offsetAt(viewStarts, code, position))),
   }
 }

@@ -302,12 +302,12 @@ export async function createTinkerBelle(options: TinkerBelleOptions): Promise<Ti
     const cacheKey = `${project}\0${allowProjectLsp ? '1' : '0'}`
     if (missingLanguageRoots.has(cacheKey))
       return undefined
-    const binary = findLanguageServer(project, root, { allowProjectLsp })
-    if (!binary) {
+    const server = findLanguageServer(project, root, { allowProjectLsp })
+    if (!server) {
       missingLanguageRoots.add(cacheKey)
       return undefined
     }
-    return new LanguageService(project, binary, target.kind === 'local' ? 'app/__tinkerbelle_scratch__.ts' : 'scratch.ts')
+    return new LanguageService(project, server, target.kind === 'local' ? 'app/__tinkerbelle_scratch__.ts' : 'scratch.ts')
   }
 
   const keyOf = (target: Connection): string => summarize(target).key
