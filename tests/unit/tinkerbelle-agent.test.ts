@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test'
-import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { startAgent } from '../../app/TinkerBelle/agent'
@@ -31,8 +31,19 @@ async function api(path: string, init: RequestInit = {}): Promise<Response> {
   })
 }
 
+const tempDirs: string[] = []
+afterAll(() => {
+  for (const dir of tempDirs)
+    rmSync(dir, { recursive: true, force: true })
+})
+function tempDir(prefix: string): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix))
+  tempDirs.push(dir)
+  return dir
+}
+
 beforeAll(async () => {
-  const agent = await startAgent({ storePath: join(mkdtempSync(join(tmpdir(), 'tinkerbelle-agent-')), 'tinkerbelle.sqlite'), secrets })
+  const agent = await startAgent({ storePath: join(tempDir('tinkerbelle-agent-'), 'tinkerbelle.sqlite'), secrets })
   stop = agent.stop
   base = `http://127.0.0.1:${agent.port}`
   csrf = agent.csrfToken
@@ -63,7 +74,7 @@ describe('the agent', () => {
   }, 30_000)
 
   test('a project driver boots, adds globals and panels; panels are text only', async () => {
-    const project = mkdtempSync(join(tmpdir(), 'tinkerbelle-driven-'))
+    const project = tempDir('tinkerbelle-driven-')
     mkdirSync(join(project, '.tinkerbelle'))
     writeFileSync(join(project, 'package.json'), '{ "name": "driven" }')
     writeFileSync(join(project, '.tinkerbelle/driver.ts'), `export default {
@@ -204,7 +215,7 @@ describe('the agent', () => {
 describe('the agent with Pro locked', () => {
   test('local work is free; remote targets, AI and MCP answer 402 and say what they need', async () => {
     const locked = await startAgent({
-      storePath: join(mkdtempSync(join(tmpdir(), 'tinkerbelle-locked-')), 'tinkerbelle.sqlite'),
+      storePath: join(tempDir('tinkerbelle-locked-'), 'tinkerbelle.sqlite'),
       secrets,
       licensing: { openBeta: false, publicKeys: {} },
     })

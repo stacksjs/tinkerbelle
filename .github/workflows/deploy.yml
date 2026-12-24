@@ -27,6 +27,9 @@ concurrency:
   # activated, or services restarted against the previous release's env.
   cancel-in-progress: false
 
+permissions:
+  contents: read
+
 jobs:
   # Is the commit CI passed still the tip of main?
   #
@@ -38,6 +41,7 @@ jobs:
   current:
     if: github.event_name == 'workflow_run'
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     permissions:
       contents: read
     outputs:
@@ -76,6 +80,7 @@ jobs:
       github.event.workflow_run.head_repository.full_name == github.repository &&
       needs.current.outputs.latest == 'true'))
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     # Attach a GitHub Environment to get required reviewers and to scope these
     # secrets to it.
     environment: ${{ github.event.inputs.environment || 'production' }}
@@ -156,6 +161,7 @@ jobs:
           # fall back to defaults, which is how an app deploys with the wrong
           # APP_KEY and invalidates every session it had.
           DOTENV_PRIVATE_KEY_PRODUCTION: ${{ secrets.DOTENV_PRIVATE_KEY_PRODUCTION }}
+          HCLOUD_TOKEN: ${{ secrets.HCLOUD_TOKEN }}
           # DNS records are written through the registrar that administers the
           # zone, declared in config/cloud.ts. Keep these in the environment
           # even when they are also in .env.production — a missing one now
@@ -168,21 +174,14 @@ jobs:
           COPYFILE_DISABLE: '1'
 
       # A deploy that failed half way must not leave the half it finished live.
-      #
-      # Each site's own cutover already refuses a release that crashes, never
-      # takes its port or fails its health path, and puts the previous release
-      # back. What it cannot undo is the site deployed before the one that
-      # failed, left on a different commit from the rest. This rolls back every
-      # site whose live release is this commit, and only those, then fails the
-      # job. Add a smoke check after Deploy (give it `id: smoke`) and include it
-      # in the condition to roll back releases that are up but wrong as well.
-      #
-      # Needs @stacksjs/ts-cloud 0.16.34 or newer for --all and --only-if-live.
       - name: Roll back what this deploy made live
         if: failure() && steps.deploy.outcome == 'failure'
         run: |
-          ./buddy deploy:rollback --env ${{ github.event.inputs.environment || 'production' }} --all --only-if-live "$GITHUB_SHA" || echo "::error::The rollback did not complete; check which release each site serves."
-          echo "::error::Deploy of ${GITHUB_SHA::7} failed; sites it had switched were rolled back."
+          ./buddy deploy:rollback --env "${DEPLOY_ENV}" --all --only-if-live "${DEPLOY_SHA}" || echo "::error::The rollback did not complete; check which release each site serves."
+          echo "::error::Deploy of ${DEPLOY_SHA::7} failed; sites it had switched were rolled back."
           exit 1
         env:
+          DEPLOY_ENV: ${{ github.event.inputs.environment || 'production' }}
+          DEPLOY_SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
           DOTENV_PRIVATE_KEY_PRODUCTION: ${{ secrets.DOTENV_PRIVATE_KEY_PRODUCTION }}
+          HCLOUD_TOKEN: ${{ secrets.HCLOUD_TOKEN }}

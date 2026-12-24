@@ -1,9 +1,20 @@
-import { afterEach, describe, expect, test } from 'bun:test'
-import { mkdtempSync, readdirSync, writeFileSync } from 'node:fs'
+import { afterAll, afterEach, describe, expect, test } from 'bun:test'
+import { mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { dockerArguments, kubectlArguments, runnerPreamble, sessionScript, shellCommand, sshArguments, sshCommand, STDIN_LOADER, throughShell } from '../../app/TinkerBelle/remote'
 import { Runner } from '../../app/TinkerBelle/runner'
+
+const tempDirs: string[] = []
+afterAll(() => {
+  for (const dir of tempDirs)
+    rmSync(dir, { recursive: true, force: true })
+})
+function tempDir(prefix: string): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix))
+  tempDirs.push(dir)
+  return dir
+}
 
 let runner: Runner | undefined
 afterEach(() => {
@@ -23,7 +34,7 @@ describe('the stdin loader', () => {
   })
 
   test('a bare session runs through sh with nothing written to the directory', async () => {
-    const directory = mkdtempSync(join(tmpdir(), 'tinkerbelle-remote-'))
+    const directory = tempDir('tinkerbelle-remote-')
     writeFileSync(join(directory, 'mod.ts'), 'export const here = "there"\n')
     runner = new Runner(await shellCommand({ directory, boot: false }))
     const info = await runner.ready
@@ -42,7 +53,7 @@ describe('the stdin loader', () => {
 
   test('the same session survives the re-parse an SSH server does', async () => {
     // sshd hands the command string to the user's shell. `sh -c <string>` is that step.
-    const directory = mkdtempSync(join(tmpdir(), 'tinkerbelle it\'s "quoted" $HOME-'))
+    const directory = tempDir('tinkerbelle it\'s "quoted" $HOME-')
     const preamble = await runnerPreamble()
     runner = new Runner({ command: ['sh', '-c', throughShell(sessionScript({ directory, boot: false }))], preamble })
     expect((await runner.ready).cwd.endsWith(directory.split('/').pop()!)).toBe(true)
@@ -50,7 +61,7 @@ describe('the stdin loader', () => {
   }, 30_000)
 
   test('an env file is exported before the session starts', async () => {
-    const directory = mkdtempSync(join(tmpdir(), 'tinkerbelle-env-'))
+    const directory = tempDir('tinkerbelle-env-')
     writeFileSync(join(directory, '.env'), 'TINKERBELLE_TEST_VALUE="from the env file"\n')
     runner = new Runner(await shellCommand({ directory, boot: false, envFile: '.env' }))
     expect((await collect(runner, 'process.env.TINKERBELLE_TEST_VALUE')).find(f => f.type === 'result').value).toEqual({ t: 'string', v: 'from the env file' })

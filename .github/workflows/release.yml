@@ -11,7 +11,7 @@ on:
         required: true
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: release-${{ github.ref }}
@@ -19,8 +19,11 @@ concurrency:
 
 jobs:
   release:
-    name: Create GitHub Release
+    name: Create Draft GitHub Release
     runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
     outputs:
       tag: ${{ steps.resolve.outputs.tag }}
 
@@ -30,18 +33,26 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Resolve release tag
+      - name: Resolve and validate release tag
         id: resolve
         shell: bash
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
         run: |
-          TAG="${{ inputs.tag || github.ref_name }}"
+          set -euo pipefail
+          TAG="${INPUT_TAG:-$REF_NAME}"
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-.][A-Za-z0-9.]+)?$ ]]; then
+            echo "::error::Invalid release tag format: $TAG"
+            exit 1
+          fi
           PKG_VER="$(node -p "require('./package.json').version")"
           if [[ "$TAG" != "v${PKG_VER}" ]]; then
             echo "::warning::Release tag ($TAG) differs from package.json version (v${PKG_VER})"
           fi
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
 
-      - name: Ensure GitHub Release exists
+      - name: Ensure draft GitHub Release exists
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ steps.resolve.outputs.tag }}
@@ -51,13 +62,17 @@ jobs:
             gh release create "$TAG" \
               --repo "${{ github.repository }}" \
               --title "TinkerBelle ${TAG}" \
+              --draft \
               --generate-notes
           fi
 
   desktop:
     name: Build & Package Desktop (${{ matrix.target }})
+    needs: release
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
+    permissions:
+      contents: read
     strategy:
       fail-fast: false
       matrix:
@@ -72,6 +87,8 @@ jobs:
     steps:
       - name: Checkout Code
         uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.release.outputs.tag }}
 
       - name: Setup Bun
         uses: oven-sh/setup-bun@v2
@@ -120,9 +137,12 @@ jobs:
           if-no-files-found: error
 
   attach:
-    name: Attach macOS, Linux & Windows Apps to Release
+    name: Attach macOS, Linux & Windows Apps and Publish Release
     needs: [release, desktop]
     runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
 
     steps:
       - name: Download all 3 OS desktop installers
@@ -168,10 +188,11 @@ jobs:
           sha256sum * > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
-      - name: Upload desktop apps to GitHub Release
+      - name: Upload desktop apps and publish GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ needs.release.outputs.tag }}
         run: |
           set -euo pipefail
           gh release upload "$TAG" release-assets/* --repo "${{ github.repository }}" --clobber
+          gh release edit "$TAG" --repo "${{ github.repository }}" --draft=false

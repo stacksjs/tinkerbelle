@@ -1,10 +1,21 @@
-import { afterEach, describe, expect, test } from 'bun:test'
-import { mkdtempSync, writeFileSync } from 'node:fs'
+import { afterAll, afterEach, describe, expect, test } from 'bun:test'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { declaredEnvKeys, sessionEnvironment } from '../../app/TinkerBelle/environment'
 import { Runner, RunnerExited } from '../../app/TinkerBelle/runner'
 import { commandFor, ConnectionError, projectKind, summarize, validate } from '../../app/TinkerBelle/targets'
+
+const tempDirs: string[] = []
+afterAll(() => {
+  for (const dir of tempDirs)
+    rmSync(dir, { recursive: true, force: true })
+})
+function tempDir(prefix: string): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix))
+  tempDirs.push(dir)
+  return dir
+}
 
 let runner: Runner | undefined
 afterEach(() => {
@@ -60,7 +71,7 @@ describe('a command that is not a session', () => {
 
 describe('local project targets', () => {
   test('refuses a directory that is not a project, saying why', async () => {
-    const empty = mkdtempSync(join(tmpdir(), 'tinkerbelle-target-'))
+    const empty = tempDir('tinkerbelle-target-')
     await expect(commandFor({ kind: 'local', path: empty })).rejects.toBeInstanceOf(ConnectionError)
     await expect(commandFor({ kind: 'local', path: empty })).rejects.toThrow(/no package\.json/)
     await expect(commandFor({ kind: 'local', path: join(empty, 'missing') })).rejects.toThrow(/does not exist/)
@@ -73,7 +84,7 @@ describe('local project targets', () => {
     expect(stacks).toMatchObject({ cwd: root, env: { TINKERBELLE_BOOT: '1' } })
     expect(summarize({ kind: 'local', path: root })).toMatchObject({ kind: 'local', label: root.split('/').pop(), driver: 'stacks' })
 
-    const plain = mkdtempSync(join(tmpdir(), 'tinkerbelle-plain-'))
+    const plain = tempDir('tinkerbelle-plain-')
     writeFileSync(join(plain, 'package.json'), '{ "name": "plain" }')
     writeFileSync(join(plain, 'lib.ts'), 'export const answer = 41\n')
     expect(projectKind(plain)).toBe('bun')
@@ -108,7 +119,7 @@ describe('remote targets', () => {
 
 describe('a session\'s environment', () => {
   test('leaves out what this app declared for itself, by name', () => {
-    const root = mkdtempSync(join(tmpdir(), 'tinkerbelle-env-own-'))
+    const root = tempDir('tinkerbelle-env-own-')
     writeFileSync(join(root, '.env'), 'APP_NAME=TinkerBelle\nexport DB_CONNECTION="sqlite"\n# COMMENTED=1\n  lower_case=ok\n')
     writeFileSync(join(root, '.env.local'), 'SECRET_KEY=abc\n')
     const own = declaredEnvKeys(root)
@@ -118,7 +129,7 @@ describe('a session\'s environment', () => {
   })
 
   test('a project sees its own name, not this app\'s', async () => {
-    const project = mkdtempSync(join(tmpdir(), 'tinkerbelle-env-project-'))
+    const project = tempDir('tinkerbelle-env-project-')
     writeFileSync(join(project, 'package.json'), '{ "name": "other" }')
     writeFileSync(join(project, '.env'), 'APP_NAME=Other\n')
     runner = new Runner(await commandFor({ kind: 'local', path: project }))

@@ -14,7 +14,7 @@ on:
         default: ''
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: desktop-${{ github.sha }}
@@ -91,6 +91,9 @@ jobs:
     needs: build
     if: inputs.release_tag != ''
     runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
 
     steps:
       - name: Download all 3 OS desktop installers
@@ -105,6 +108,10 @@ jobs:
           TAG: ${{ inputs.release_tag }}
         run: |
           set -euo pipefail
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-.][A-Za-z0-9.]+)?$ ]]; then
+            echo "::error::Invalid release tag format: $TAG"
+            exit 1
+          fi
           cd release-assets
           sha256sum * > SHA256SUMS.txt
           gh release upload "$TAG" * --repo "${{ github.repository }}" --clobber

@@ -1,5 +1,5 @@
-import { afterEach, describe, expect, test } from 'bun:test'
-import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from 'node:fs'
+import { afterAll, afterEach, describe, expect, test } from 'bun:test'
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import process from 'node:process'
@@ -11,6 +11,17 @@ const STACKS_REPO = process.env.STACKS_REPO || join(homedir(), 'Code', 'stacks')
 const STACKS_TINKER_PROTOCOL = join(STACKS_REPO, 'storage/framework/core/tinker/src/protocol.ts')
 const HAS_STACKS_TINKER_CHECKOUT = existsSync(STACKS_TINKER_PROTOCOL)
   && existsSync(join(STACKS_REPO, 'node_modules/@babel/parser'))
+
+const tempDirs: string[] = []
+afterAll(() => {
+  for (const dir of tempDirs)
+    rmSync(dir, { recursive: true, force: true })
+})
+function tempDir(prefix: string): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix))
+  tempDirs.push(dir)
+  return dir
+}
 
 const runners: Runner[] = []
 function track(runner: Runner): Runner {
@@ -31,7 +42,7 @@ async function collect(runner: Runner, code: string): Promise<any[]> {
 
 describe('upgraded @stacksjs/tinker protocol ops via bundled runner', () => {
   test('driver, reload, panels, routes, schema, config, complete, sql, reset and cancel all work natively', async () => {
-    const project = mkdtempSync(join(tmpdir(), 'tinkerbelle-proto-'))
+    const project = tempDir('tinkerbelle-proto-')
     mkdirSync(join(project, '.tinkerbelle'))
     writeFileSync(join(project, 'package.json'), '{ "name": "proto-app" }')
     writeFileSync(join(project, '.tinkerbelle/driver.ts'), `
@@ -216,7 +227,7 @@ describe.skipIf(!HAS_STACKS_TINKER_CHECKOUT)('native Stacks serveTinker v2+ wire
 
 describe('graceful fallback against legacy @stacksjs/tinker targets', () => {
   test('falls back cleanly when target rejects unknown ops without request ids', async () => {
-    const project = mkdtempSync(join(tmpdir(), 'tinkerbelle-legacy-'))
+    const project = tempDir('tinkerbelle-legacy-')
     mkdirSync(join(project, '.tinkerbelle'))
     writeFileSync(join(project, '.tinkerbelle/driver.ts'), `
       export default {

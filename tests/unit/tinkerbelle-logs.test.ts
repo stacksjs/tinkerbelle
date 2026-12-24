@@ -1,5 +1,5 @@
-import { describe, expect, test } from 'bun:test'
-import { appendFileSync, mkdirSync, mkdtempSync, writeFileSync } from 'node:fs'
+import { afterAll, describe, expect, test } from 'bun:test'
+import { appendFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { followLog, logCommand, parseLogLine } from '../../app/TinkerBelle/logs'
@@ -52,9 +52,16 @@ describe('where a log comes from', () => {
   })
 })
 
+const tempDirs: string[] = []
+afterAll(() => {
+  for (const dir of tempDirs)
+    rmSync(dir, { recursive: true, force: true })
+})
+
 describe('following a file', () => {
   test('the newest dated file is followed, and lines arrive as they are appended', async () => {
     const root = mkdtempSync(join(tmpdir(), 'tinkerbelle-logs-'))
+    tempDirs.push(root)
     mkdirSync(join(root, 'storage/logs'), { recursive: true })
     writeFileSync(join(root, 'storage/logs/stacks-2026-01-01.log'), 'an older day\n')
     await Bun.sleep(20)

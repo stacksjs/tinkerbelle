@@ -1,5 +1,5 @@
-import { describe, expect, test } from 'bun:test'
-import { chmodSync, mkdtempSync, writeFileSync } from 'node:fs'
+import { afterAll, describe, expect, test } from 'bun:test'
+import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { boxesFromInventory, BoxesUnavailable, listBoxes } from '../../app/TinkerBelle/boxes'
@@ -15,8 +15,19 @@ const inventory = {
   warnings: ['Could not list servers (no token); answering from the state file.'],
 }
 
+const tempDirs: string[] = []
+afterAll(() => {
+  for (const dir of tempDirs)
+    rmSync(dir, { recursive: true, force: true })
+})
+function tempDir(prefix: string): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix))
+  tempDirs.push(dir)
+  return dir
+}
+
 function fakeProject(script: string): string {
-  const root = mkdtempSync(join(tmpdir(), 'tinkerbelle-boxes-'))
+  const root = tempDir('tinkerbelle-boxes-')
   writeFileSync(join(root, 'buddy'), `#!/bin/sh\n${script}\n`)
   chmodSync(join(root, 'buddy'), 0o755)
   return root
@@ -42,7 +53,7 @@ describe('Stacks boxes', () => {
   test('says why when the project cannot answer', async () => {
     const old = fakeProject('echo "[2026] development.ERROR: \\`buddy cloud:targets\\` needs @stacksjs/ts-cloud 0.16.126 or newer. Run \\`buddy upgrade\\`."; exit 1')
     await expect(listBoxes(old)).rejects.toThrow(/needs @stacksjs\/ts-cloud 0\.16\.126/)
-    await expect(listBoxes(mkdtempSync(join(tmpdir(), 'tinkerbelle-nobuddy-')))).rejects.toBeInstanceOf(BoxesUnavailable)
+    await expect(listBoxes(tempDir('tinkerbelle-nobuddy-'))).rejects.toBeInstanceOf(BoxesUnavailable)
     await expect(listBoxes(old, 'prod; rm -rf /')).rejects.toThrow(/environment name/)
   })
 })

@@ -12,12 +12,16 @@ on:
   # So a maintainer can ship without pushing an empty commit.
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 concurrency:
   group: ${{ github.workflow }}-${{ github.head_ref || github.run_id }}
   cancel-in-progress: true
 
 jobs:
   lint:
+    timeout-minutes: 15
     strategy:
       matrix:
         os: [ubuntu-latest]
@@ -51,6 +55,7 @@ jobs:
         run: bun buddy lint
 
   typecheck:
+    timeout-minutes: 15
     runs-on: ${{ matrix.os }}
 
     strategy:
@@ -87,6 +92,7 @@ jobs:
         run: bun buddy test:types
 
   test:
+    timeout-minutes: 20
     runs-on: ${{ matrix.os }}
 
     strategy:

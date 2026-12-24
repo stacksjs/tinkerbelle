@@ -1,5 +1,5 @@
-import { afterEach, describe, expect, test } from 'bun:test'
-import { mkdtempSync, writeFileSync } from 'node:fs'
+import { afterAll, afterEach, describe, expect, test } from 'bun:test'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import process from 'node:process'
@@ -13,8 +13,15 @@ afterEach(() => {
   }
 })
 
+const tempDirs: string[] = []
+afterAll(() => {
+  for (const dir of tempDirs)
+    rmSync(dir, { recursive: true, force: true })
+})
+
 function project(env: string): string {
   const root = mkdtempSync(join(tmpdir(), 'address-'))
+  tempDirs.push(root)
   writeFileSync(join(root, '.env.production'), env)
   return root
 }

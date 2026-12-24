@@ -1,5 +1,5 @@
-import { describe, expect, test } from 'bun:test'
-import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from 'node:fs'
+import { afterAll, describe, expect, test } from 'bun:test'
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -19,6 +19,17 @@ import {
   substituteTemplateVars,
 } from '../../resources/functions/power-tools'
 
+const tempDirs: string[] = []
+afterAll(() => {
+  for (const dir of tempDirs)
+    rmSync(dir, { recursive: true, force: true })
+})
+function tempDir(prefix: string): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix))
+  tempDirs.push(dir)
+  return dir
+}
+
 function memorySecrets() {
   const map = new Map<string, string>()
   return {
@@ -31,7 +42,7 @@ function memorySecrets() {
 describe('TinkerBelle security hardening', () => {
   test('blocks cross-port localhost CSRF, Sec-Fetch-Site same-site/cross-site, missing CSRF header, wrong Content-Type, and foreign MCP Origin', async () => {
     const agent = await startAgent({
-      storePath: join(mkdtempSync(join(tmpdir(), 'tb-csrf-')), 'tinkerbelle.sqlite'),
+      storePath: join(tempDir('tb-csrf-'), 'tinkerbelle.sqlite'),
       secrets: memorySecrets(),
     })
     try {
@@ -146,7 +157,7 @@ describe('TinkerBelle security hardening', () => {
 
   test('expired launch token is rejected', async () => {
     const agent = await startAgent({
-      storePath: join(mkdtempSync(join(tmpdir(), 'tb-ttl-')), 'tinkerbelle.sqlite'),
+      storePath: join(tempDir('tb-ttl-'), 'tinkerbelle.sqlite'),
       secrets: memorySecrets(),
       launchTokenTtlMs: 1,
     })
@@ -173,7 +184,7 @@ describe('TinkerBelle security hardening', () => {
     expect(existsSync(markerFile)).toBe(false)
 
     // Safe .env parsing: command substitution inside .env is NEVER executed!
-    const envDir = mkdtempSync(join(tmpdir(), 'tb-safe-env-'))
+    const envDir = tempDir('tb-safe-env-')
     const envMarker = join(envDir, 'pwned')
     writeFileSync(join(envDir, '.env'), [
       '# comment line',
@@ -219,7 +230,7 @@ describe('TinkerBelle security hardening', () => {
   })
 
   test('untrusted project gate skips .tinkerbelle/driver.ts until explicitly trusted via /__tinkerbelle/trust', async () => {
-    const project = mkdtempSync(join(tmpdir(), 'tb-untrusted-'))
+    const project = tempDir('tb-untrusted-')
     const marker = join(project, 'driver-ran.txt')
     mkdirSync(join(project, '.tinkerbelle'))
     writeFileSync(join(project, 'package.json'), '{"name":"untrusted"}')
@@ -233,7 +244,7 @@ describe('TinkerBelle security hardening', () => {
     `)
 
     const agent = await startAgent({
-      storePath: join(mkdtempSync(join(tmpdir(), 'tb-trust-store-')), 'tinkerbelle.sqlite'),
+      storePath: join(tempDir('tb-trust-store-'), 'tinkerbelle.sqlite'),
       secrets: memorySecrets(),
     })
     try {
@@ -288,7 +299,7 @@ describe('TinkerBelle security hardening', () => {
 describe('TinkerBelle Live Ops v3, sandbox/readOnly, MCP, and reliability', () => {
   test('sandbox rollback, readOnly, explain, queue, cache (redacted), features, and 404 snippet update work end-to-end', async () => {
     const agent = await startAgent({
-      storePath: join(mkdtempSync(join(tmpdir(), 'tb-v3-')), 'tinkerbelle.sqlite'),
+      storePath: join(tempDir('tb-v3-'), 'tinkerbelle.sqlite'),
       secrets: memorySecrets(),
     })
     try {
@@ -445,7 +456,7 @@ describe('TinkerBelle Live Ops v3, sandbox/readOnly, MCP, and reliability', () =
   })
 
   test('LanguageService uses pathToFileURL for paths with spaces/#/percent and handles corrupt LSP frames', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'tb lsp #1 %20-'))
+    const dir = tempDir('tb lsp #1 %20-')
     const fakeLsp = join(dir, 'fake-lsp.sh')
     writeFileSync(fakeLsp, `#!/bin/sh
 echo "stderr noise that must not deadlock" >&2

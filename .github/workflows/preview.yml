@@ -34,6 +34,7 @@ jobs:
     # this app's preview credentials and SSH access to the box.
     if: github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     environment: preview
     env:
       PREVIEW: pr-${{ github.event.pull_request.number }}
