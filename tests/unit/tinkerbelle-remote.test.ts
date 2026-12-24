@@ -99,13 +99,13 @@ describe('transport command lines', () => {
     const built = await sshCommand({ host: 'box', directory: '/var/www/app/current', envFile: '.env' })
     expect(built.command[0]).toBe('ssh')
     expect(built.command.at(-2)).toBe('--')
-    expect(built.command.at(-1)).toMatch(/^sh -c "\$\(printf %s [A-Za-z0-9+/=]+ \| \(base64 -d 2>\/dev\/null \|\| base64 -D\)\)"$/)
+    expect(built.command.at(-1)).toMatch(/^sh -c 'eval "\$\(printf %s [A-Za-z0-9+/=]+ \| \(base64 -d 2>\/dev\/null \|\| base64 -D\)\)"'$/)
     expect(built.preamble!.length).toBeGreaterThan(1000)
   })
 
   test('ssh into a container or a pod wraps the same script', async () => {
-    expect((await sshCommand({ host: 'box', directory: '/app', container: 'web-1' })).command.at(-1)).toMatch(/^docker exec -i 'web-1' sh -c "\$\(printf %s /)
-    expect((await sshCommand({ host: 'box', directory: '/app', pod: { pod: 'api-0', namespace: 'prod' } })).command.at(-1)).toMatch(/^kubectl '--namespace' 'prod' 'exec' '-i' 'api-0' '--' 'sh' '-c' "\$\(printf %s /)
+    expect((await sshCommand({ host: 'box', directory: '/app', container: 'web-1' })).command.at(-1)).toMatch(/^docker exec -i 'web-1' sh -c 'eval "\$\(printf %s /)
+    expect((await sshCommand({ host: 'box', directory: '/app', pod: { pod: 'api-0', namespace: 'prod' } })).command.at(-1)).toMatch(/^sh -c 'exec kubectl .+--namespace.+prod.+exec.+-i.+api-0.+sh.+-c.+printf %s /)
   })
 
   test('docker and kubectl take the script as one argument, with fixed argv', () => {

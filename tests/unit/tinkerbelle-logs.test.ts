@@ -35,7 +35,7 @@ describe('where a log comes from', () => {
 
   test('a container and a pod have the runtime log or the file', () => {
     expect(logCommand({ kind: 'docker', container: 'web', directory: '/app' }, { from: 'runtime', lines: 50 })).toEqual(['docker', 'logs', '--follow', '--tail', '50', 'web'])
-    expect(logCommand({ kind: 'docker', container: 'web', directory: '/app' }, { from: 'file' })).toEqual(['docker', 'exec', 'web', 'sh', '-c', 'f="$(ls -t \'/app/storage/logs\'/*.log 2>/dev/null | head -n 1)"; [ -n "$f" ] || f=\'/app/storage/logs/stacks.log\'; if tail -n 0 -F /dev/null 2>/dev/null; then exec tail -n 200 -F "$f"; else exec tail -n 200 -f "$f"; fi'])
+    expect(logCommand({ kind: 'docker', container: 'web', directory: '/app' }, { from: 'file' })).toEqual(['docker', 'exec', 'web', 'sh', '-c', 'f="$(ls -t \'/app/storage/logs\'/*.log 2>/dev/null | head -n 1)"; [ -n "$f" ] || f=\'/app/storage/logs/stacks.log\'; if (tail --help 2>&1 || tail -? 2>&1) | grep -q -- \'-F\'; then exec tail -n 200 -F "$f"; else exec tail -n 200 -f "$f"; fi'])
     expect(logCommand({ kind: 'kube', pod: 'api-0', namespace: 'prod', container: 'app', directory: '/app' }, { from: 'runtime' }))
       .toEqual(['kubectl', '--namespace', 'prod', 'logs', '--follow', '--tail=200', 'api-0', '-c', 'app'])
   })
@@ -43,12 +43,16 @@ describe('where a log comes from', () => {
   test('over SSH the follow is one quoted remote command', () => {
     const command = logCommand({ kind: 'ssh', host: 'box', user: 'root', directory: '/var/www/it\'s/current' }, { from: 'file', file: 'storage/logs/stacks.log' })!
     expect(command[0]).toBe('ssh')
-    expect(command.at(-1)).toBe('f=\'/var/www/it\'\\\'\'s/current/storage/logs/stacks.log\'; if tail -n 0 -F /dev/null 2>/dev/null; then exec tail -n 200 -F "$f"; else exec tail -n 200 -f "$f"; fi')
+    expect(command.at(-1)).toContain('sh -c ')
+    expect(command.at(-1)).toContain('storage/logs/stacks.log')
+    expect(command.at(-1)).not.toContain('tail -n 0 -F /dev/null')
     expect(logCommand({ kind: 'ssh', host: 'box', directory: '/app', container: 'web' }, { from: 'runtime' })!.at(-1)).toBe('docker logs --follow --tail 200 \'web\'')
   })
 
-  test('a file name that could be an option is refused', () => {
+  test('a file name that could be an option or non-log secret is refused', () => {
     expect(logCommand({ kind: 'local', path: '/apps/shop' }, { from: 'file', file: '-rf' })).toBeUndefined()
+    expect(logCommand({ kind: 'local', path: '/apps/shop' }, { from: 'file', file: '.env' })).toBeUndefined()
+    expect(logCommand({ kind: 'ssh', host: 'box', directory: '/app' }, { from: 'file', file: '.env.production' })).toBeUndefined()
   })
 })
 

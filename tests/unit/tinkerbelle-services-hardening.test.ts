@@ -132,8 +132,12 @@ describe('service hardening regressions', () => {
         ],
         code: 'const fence = "```";',
       })
-      expect(lastCall?.messages).toEqual([{ role: 'user', content: 'help me' }])
-      expect(lastCall?.system).toContain('````ts')
+      expect(lastCall?.messages).toHaveLength(1)
+      expect(lastCall?.messages[0]?.role).toBe('user')
+      expect(lastCall?.messages[0]?.content).toContain('<context>')
+      expect(lastCall?.messages[0]?.content).toContain('````ts')
+      expect(lastCall?.messages[0]?.content).toContain('help me')
+      expect(lastCall?.system).not.toContain('const fence')
       expect(reply.code).toBe('const x = 1')
       expect(extractCode('```ts title="x"\nconst a = 1\n')).toBe('const a = 1')
     }

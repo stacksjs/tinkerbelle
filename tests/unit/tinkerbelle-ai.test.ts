@@ -61,9 +61,13 @@ describe('the assistant', () => {
     const reply = await assistant.ask({ messages: [{ role: 'user', content: 'how many users?' }], code: 'const x = 1', models })
     expect(reply.code).toBe('await User.count()')
     const system = calls[0].options.system as string
+    const userContent = calls[0].messages[0].content as string
     expect(system).toContain('User(name, email); relations: hasMany Post')
-    expect(system).toContain('const x = 1')
     expect(system).toContain('do not invent it')
+    expect(system).not.toContain('const x = 1')
+    expect(userContent).toContain('<context>')
+    expect(userContent).toContain('const x = 1')
+    expect(userContent).toContain('how many users?')
   })
 
   test('ollama needs no key and is given its host', async () => {
