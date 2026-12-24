@@ -119,7 +119,7 @@ export function sessionScript(session: RemoteSession): string {
       `      _tb_k="\${_tb_l%%=*}"`,
       `      _tb_k="\${_tb_k%"\${_tb_k##*[! 	]}"}"`,
       `      _tb_v="\${_tb_l#*=}"`,
-      `      case "$_tb_k" in ''|[!A-Za-z_]*|*[!A-Za-z0-9_]*|LD_*|DYLD_*|PATH|IFS|ENV|BASH_ENV|TINKERBELLE_BOOT) continue ;; esac`,
+      `      case "$_tb_k" in ''|[!A-Za-z_]*|*[!A-Za-z0-9_]*|LD_*|DYLD_*|PATH|IFS|ENV|BASH_ENV|NODE_OPTIONS|BUN_OPTIONS|HOME|SHELL|SSL_CERT_FILE|NODE_EXTRA_CA_CERTS|TINKERBELLE_BOOT) continue ;; esac`,
       `      case "$_tb_v" in '"'*'"') _tb_v="\${_tb_v#\\"}"; _tb_v="\${_tb_v%\\"}" ;; "\$_tb_sq"*"\$_tb_sq") _tb_v="\${_tb_v#"\$_tb_sq"}"; _tb_v="\${_tb_v%"\$_tb_sq"}" ;; *) _tb_v="\${_tb_v%%[ 	]\\#*}"; _tb_v="\${_tb_v%"\${_tb_v##*[! 	]}"}" ;; esac`,
       `      export "\${_tb_k}=\${_tb_v}"`,
       `    ;; esac`,
@@ -191,7 +191,8 @@ export function sshArguments(target: Pick<SshTarget, 'host' | 'user' | 'port' | 
     args.push('-i', target.identityFile, '-o', 'IdentitiesOnly=yes')
   if (target.jump)
     args.push('-J', target.jump)
-  args.push(target.user ? `${target.user}@${target.host}` : target.host)
+  const bareHost = target.host.startsWith('[') && target.host.endsWith(']') ? target.host.slice(1, -1) : target.host
+  args.push(target.user ? `${target.user}@${bareHost}` : bareHost)
   return args
 }
 
@@ -321,7 +322,9 @@ async function readStreamBounded(stream: ReadableStream<Uint8Array>, maxBytes: n
 function sshControlArgs(): string[] {
   if (process.platform === 'win32')
     return []
-  const dir = join(tmpdir(), `tb-ssh-${process.getuid?.() ?? 'u'}`)
+  // macOS limits Unix domain socket sun_path to 104 bytes; `/var/folders/.../T/tb-ssh-.../%C` can exceed 104 bytes.
+  const base = process.platform === 'darwin' ? '/tmp' : tmpdir()
+  const dir = join(base, `tb-ssh-${process.getuid?.() ?? 'u'}`)
   try {
     mkdirSync(dir, { recursive: true, mode: 0o700 })
     chmodSync(dir, 0o700)

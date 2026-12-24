@@ -455,8 +455,8 @@ export class Runner {
           text = text.slice(nl + 1)
           pendingLineBytes = 0
         }
-        const lastNl = text.lastIndexOf('\n')
-        if (lastNl === -1) {
+        const firstNl = text.indexOf('\n')
+        if (firstNl === -1) {
           pendingLineBytes += Buffer.byteLength(text, 'utf8')
           if (pendingLineBytes > MAX_STDOUT_LINE_BYTES) {
             reader = createFrameReader()
@@ -467,7 +467,14 @@ export class Runner {
           }
         }
         else {
+          const headBytes = pendingLineBytes + Buffer.byteLength(text.slice(0, firstNl), 'utf8')
+          const lastNl = text.lastIndexOf('\n')
           pendingLineBytes = Buffer.byteLength(text.slice(lastNl + 1), 'utf8')
+          if (headBytes > MAX_STDOUT_LINE_BYTES) {
+            reader = createFrameReader()
+            text = text.slice(firstNl + 1)
+            safeDeliver(() => this.toCurrent({ type: 'stray', id: this.activeRuns[0] ?? '', stream: 'stderr', text: '[stdout line exceeded 32 MiB limit and was dropped]\n' }))
+          }
         }
         dispatch(reader.push(text))
       }

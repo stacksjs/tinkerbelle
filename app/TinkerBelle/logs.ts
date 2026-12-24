@@ -2,6 +2,7 @@ import type { Connection } from './targets'
 import { existsSync, lstatSync, readdirSync, realpathSync, statSync } from 'node:fs'
 import { dirname, isAbsolute, join, resolve, sep } from 'node:path'
 import process from 'node:process'
+import { ownEnvKeys, sessionEnvironment } from './environment'
 import { kubeSelectionArgs, shellQuote, sshArguments } from './remote'
 
 /**
@@ -234,10 +235,11 @@ export function logCommand(connection: Connection, source: LogSource): string[] 
   const directory = connection.directory.replace(/\/$/, '')
   const fallbackLog = `${directory}/${LOG_DIRECTORY}/stacks.log`
   // On a target the newest file is chosen there, by the shell, when the follow starts.
-  // Fall back to `-f` when Alpine/BusyBox `tail` does not support `-F`.
+  // Feature-test `tail -F` once before `exec` so SIGTERM on disconnect never triggers a fallback `|| tail -f` zombie.
+  const execTail = `if tail -n 0 -F /dev/null 2>/dev/null; then exec tail -n ${lines} -F "$f"; else exec tail -n ${lines} -f "$f"; fi`
   const tail = source.file !== undefined
-    ? `f=${shellQuote(`${directory}/${source.file}`)}; tail -n ${lines} -F "$f" 2>/dev/null || tail -n ${lines} -f "$f"`
-    : `f="$(ls -t ${shellQuote(`${directory}/${LOG_DIRECTORY}`)}/*.log 2>/dev/null | head -n 1)"; [ -n "$f" ] || f=${shellQuote(fallbackLog)}; tail -n ${lines} -F "$f" 2>/dev/null || tail -n ${lines} -f "$f"`
+    ? `f=${shellQuote(`${directory}/${source.file}`)}; ${execTail}`
+    : `f="$(ls -t ${shellQuote(`${directory}/${LOG_DIRECTORY}`)}/*.log 2>/dev/null | head -n 1)"; [ -n "$f" ] || f=${shellQuote(fallbackLog)}; ${execTail}`
 
   if (connection.kind === 'docker') {
     return source.from === 'runtime'
@@ -282,7 +284,7 @@ export function followLog(
   onLine: (line: LogLine) => void,
   options: { isRuntimeLogs?: boolean } = {},
 ): { stop: () => void, ended: Promise<{ code: number | null, error: string }> } {
-  const proc = Bun.spawn(command, { stdin: 'ignore', stdout: 'pipe', stderr: 'pipe', windowsHide: true })
+  const proc = Bun.spawn(command, { stdin: 'ignore', stdout: 'pipe', stderr: 'pipe', env: sessionEnvironment(ownEnvKeys()), windowsHide: true })
   let errorTail = ''
   const remoteTailCmd = command[0] === 'ssh' ? (command.at(-1) ?? '') : ''
   const isRuntimeLogs = options.isRuntimeLogs

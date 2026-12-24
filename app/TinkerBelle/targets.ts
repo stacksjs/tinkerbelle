@@ -1,6 +1,6 @@
 import type { KubeLocator } from './remote'
 import type { RunnerCommand } from './runner'
-import { chmodSync, existsSync, mkdirSync, readFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { basename, isAbsolute, join, resolve } from 'node:path'
 import process from 'node:process'
@@ -43,6 +43,14 @@ export class ConnectionError extends Error {}
 export function sandboxDirectory(): string {
   const directory = join(homedir(), '.tinkerbelle', 'sandbox')
   mkdirSync(directory, { recursive: true, mode: 0o700 })
+  // Place an empty bunfig.toml in the sandbox so Bun never walks up to an ancestor bunfig.toml preload.
+  const bunfig = join(directory, 'bunfig.toml')
+  if (!existsSync(bunfig)) {
+    try {
+      writeFileSync(bunfig, '# Isolated sandbox configuration.\n', { mode: 0o600 })
+    }
+    catch {}
+  }
   if (process.platform !== 'win32') {
     try {
       chmodSync(directory, 0o700)
@@ -185,14 +193,20 @@ export function projectLocalHooks(root: string): { hasPinnedBun: boolean, hasDri
   const pinned = join(canonical, 'pantry/.bin', process.platform === 'win32' ? 'bun.exe' : 'bun')
   const hasDriver = existsSync(join(canonical, '.tinkerbelle/driver.ts')) || existsSync(join(canonical, '.tinkerbelle/driver.js'))
   let hasBunfigPreload = false
-  const bunfigPath = join(canonical, 'bunfig.toml')
-  if (existsSync(bunfigPath)) {
+  for (const bunfigName of ['bunfig.toml', '.bunfig.toml']) {
+    const bunfigPath = join(canonical, bunfigName)
+    if (!existsSync(bunfigPath))
+      continue
     try {
       const content = readFileSync(bunfigPath, 'utf8')
-      hasBunfigPreload = /^\s*preload\s*=/m.test(content)
+      if (/^\s*(?:[\w.-]+\.)?preload\s*=/m.test(content)) {
+        hasBunfigPreload = true
+        break
+      }
     }
     catch {
       hasBunfigPreload = true
+      break
     }
   }
   return { hasPinnedBun: existsSync(pinned), hasDriver, hasBunfigPreload, isStacks: projectKind(canonical) === 'stacks' }
@@ -210,7 +224,7 @@ export async function commandFor(
   if (connection.kind === 'kube')
     return kubeCommand(connection)
   if (connection.kind === 'sandbox') {
-    // The same loader a project gets, with no project behind it, so the built app needs no source file to start one.
+    // The same loader a project gets, with no project behind it (isolated via sandbox/bunfig.toml).
     return localCommand({ directory: sandboxDirectory(), boot: false, bun: resolveBunExecutable() })
   }
 

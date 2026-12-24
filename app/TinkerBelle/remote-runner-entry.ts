@@ -29,7 +29,7 @@ import { createRequire } from 'node:module'
 import { join } from 'node:path'
 import process from 'node:process'
 import { pathToFileURL } from 'node:url'
-import { createTinkerSession, encodeFrame, listModels, PROTOCOL_VERSION, serveTinker } from '@stacksjs/tinker'
+import { createTinkerSession, encodeFrame, listModels, PROTOCOL_VERSION, serialize, serveTinker } from '@stacksjs/tinker'
 import { assertReadOnlySql, CONFIG_REDACTED, isSecretCacheKey, isSecretKey, lookupConfigPath, redactConfigValue, redactUrlCredentials } from './protocol'
 
 interface ExtendedTinkerSession extends TinkerSession {
@@ -154,8 +154,17 @@ async function runRawSql(handle: unknown, query: string, params: unknown[] = [])
       try {
         raw = stmt.all(...params)
       }
-      catch {
-        raw = typeof stmt.run === 'function' ? (stmt.run(...params), []) : []
+      catch (allError) {
+        const msg = allError instanceof Error ? allError.message : String(allError)
+        // Only fall back to `stmt.run` when `stmt.all` rejected a non-row-returning statement,
+        // preventing double-execution of DML statements on constraint/runtime errors.
+        if (typeof stmt.run === 'function' && /does not return|no rows|not a query|use run/i.test(msg)) {
+          stmt.run(...params)
+          raw = []
+        }
+        else {
+          throw allError
+        }
       }
     }
     else {
@@ -188,6 +197,7 @@ async function execControlSql(handle: unknown, sql: string): Promise<void> {
 }
 
 interface DbGuardHandle {
+  handle: unknown
   sandboxed: boolean
   rolledBack: boolean
   readOnly: boolean
@@ -197,7 +207,7 @@ interface DbGuardHandle {
 async function enterDbGuards(handle: unknown, opts: { sandbox?: boolean, readOnly?: boolean, requireHandle?: boolean }): Promise<DbGuardHandle> {
   const sandbox = opts.sandbox === true
   const readOnly = opts.readOnly === true
-  const state: DbGuardHandle = { sandboxed: false, rolledBack: false, readOnly: false, cleanup: async () => {} }
+  const state: DbGuardHandle = { handle, sandboxed: false, rolledBack: false, readOnly: false, cleanup: async () => {} }
   if (!sandbox && !readOnly)
     return state
   if (!handle) {
@@ -232,6 +242,7 @@ async function enterDbGuards(handle: unknown, opts: { sandbox?: boolean, readOnl
     }
   }
 
+  state.handle = activeHandle
   state.sandboxed = sandbox
   state.readOnly = readOnly
 
@@ -239,6 +250,7 @@ async function enterDbGuards(handle: unknown, opts: { sandbox?: boolean, readOnl
   let txStarted = false
   let sqliteQueryOnlyPrev: number | null = null
   let setSqliteQueryOnly = false
+  let isSqlite = false
   const releaseReserved = async (): Promise<void> => {
     if (swappedGlobalDb) {
       globals.db = prevGlobalDb
@@ -260,14 +272,13 @@ async function enterDbGuards(handle: unknown, opts: { sandbox?: boolean, readOnl
       const prevRows = await runRawSql(activeHandle, 'PRAGMA query_only')
       const prevVal = prevRows[0] ? Number(Object.values(prevRows[0])[0] ?? 0) : 0
       sqliteQueryOnlyPrev = Number.isFinite(prevVal) ? prevVal : 0
-      await execControlSql(activeHandle, 'PRAGMA query_only = ON')
-      setSqliteQueryOnly = true
+      isSqlite = true
     }
     catch {
-      // Non-SQLite handle.
+      isSqlite = false
     }
   }
-  if (readOnly && !setSqliteQueryOnly) {
+  if (readOnly && !isSqlite) {
     // PostgreSQL supports `BEGIN TRANSACTION READ ONLY`; MySQL requires `SET TRANSACTION READ ONLY` BEFORE `START TRANSACTION`.
     let readOnlyTxStarted = false
     try {
@@ -314,8 +325,30 @@ async function enterDbGuards(handle: unknown, opts: { sandbox?: boolean, readOnl
       throw new Error('Sandbox mode could not start a rollback transaction on this connection.')
     }
   }
+  if (readOnly && isSqlite) {
+    try {
+      await execControlSql(activeHandle, 'PRAGMA query_only = ON')
+      setSqliteQueryOnly = true
+    }
+    catch {
+      if (txStarted) {
+        await execControlSql(activeHandle, usedSavepoint ? 'ROLLBACK TO SAVEPOINT __tinker_sandbox' : 'ROLLBACK').catch(() => {})
+      }
+      await releaseReserved()
+      throw new Error('Read-only mode could not enable SQLite PRAGMA query_only.')
+    }
+  }
 
   state.cleanup = async () => {
+    // Restore PRAGMA query_only BEFORE rolling back so SQLite rollback/savepoint release never hits query_only.
+    if (setSqliteQueryOnly) {
+      try {
+        await execControlSql(activeHandle, sqliteQueryOnlyPrev ? 'PRAGMA query_only = ON' : 'PRAGMA query_only = OFF')
+      }
+      catch {
+        // Best-effort restore.
+      }
+    }
     if (txStarted) {
       try {
         if (usedSavepoint) {
@@ -330,14 +363,6 @@ async function enterDbGuards(handle: unknown, opts: { sandbox?: boolean, readOnl
       }
       catch {
         // Do not claim rollback succeeded if ROLLBACK threw (e.g. user committed manually).
-      }
-    }
-    if (setSqliteQueryOnly) {
-      try {
-        await execControlSql(activeHandle, sqliteQueryOnlyPrev ? 'PRAGMA query_only = ON' : 'PRAGMA query_only = OFF')
-      }
-      catch {
-        // Best-effort restore.
       }
     }
     await releaseReserved()
@@ -552,12 +577,26 @@ async function serveTinkerCompat(options: ServeOptions = {}): Promise<{ ok: bool
   const source = input ?? (Bun.stdin.stream() as unknown as AsyncIterable<Uint8Array>)
   interface EvalEntry { id: string, controller: AbortController, promise: Promise<void>, cancelled: boolean }
   const pendingEvals = new Set<Promise<void>>()
+  const pendingOps = new Set<Promise<void>>()
   const activeEvals = new Map<string, EvalEntry>()
   let needsFreshSession = false
   let sessionRecreatePromise: Promise<void> | undefined
   let dbGuardChain: Promise<void> = Promise.resolve()
   let evalCounter = 0
   let driverReloadSeq = 0
+  const wasEverBooted = session.info.booted
+  const reattachedDisposers: Array<() => void> = []
+
+  const disposeReattached = (): void => {
+    while (reattachedDisposers.length > 0) {
+      try {
+        reattachedDisposers.pop()?.()
+      }
+      catch {
+        // Ignore hook disposal errors.
+      }
+    }
+  }
 
   const withDbGuardLock = async <T>(fn: () => Promise<T>): Promise<T> => {
     const prev = dbGuardChain
@@ -579,42 +618,90 @@ async function serveTinkerCompat(options: ServeOptions = {}): Promise<{ ok: bool
       return
     if (!sessionRecreatePromise) {
       sessionRecreatePromise = (async () => {
-        const wasBooted = session.info.booted
+        disposeReattached()
         session.dispose()
-        // Recreate with a no-op boot function when previously booted so `@stacksjs/tinker` does not
-        // re-run full app boot while we re-attach query/log hooks if available.
+        // Recreate with `boot: false` when previously booted so `@stacksjs/tinker` does not
+        // re-run full app boot while we cleanly re-attach query and log hooks.
         session = await createTinkerSession({
           ...sessionOptions,
           boot: false,
           onFrame,
         }) as ExtendedTinkerSession
-        if (wasBooted) {
-          // Re-attach SQL query hooks dropped by `session.dispose()` when `@stacksjs/query-builder` is present.
+        if (wasEverBooted) {
           try {
             const qbMod = '@stacksjs/query-builder'
-            const qb = await import(qbMod) as { registerPersistentQueryHooks?: (hooks: { onQuery?: (entry: { sql?: string, query?: string, params?: unknown[], duration?: number, durationMs?: number }) => void }) => void }
+            const qb = await import(qbMod) as {
+              registerPersistentQueryHooks?: (hooks: {
+                onQueryEnd?: (entry: { sql: string, params?: unknown[], kind?: string, durationMs: number, rowCount?: number }) => void
+                onQueryError?: (entry: { sql: string, params?: unknown[], kind?: string, durationMs: number, error: unknown }) => void
+              }) => (() => void) | void
+            }
             if (typeof qb.registerPersistentQueryHooks === 'function') {
-              qb.registerPersistentQueryHooks({
-                onQuery: (entry) => {
+              const disposeQb = qb.registerPersistentQueryHooks({
+                onQueryEnd: (entry) => {
                   const head = [...activeEvals.keys()][0]
-                  if (!head)
-                    return
-                  const sqlText = entry.sql ?? entry.query ?? ''
-                  if (!sqlText)
+                  if (!head || !entry.sql)
                     return
                   onFrame({
                     type: 'query',
                     id: head,
-                    sql: sqlText,
-                    ...(Array.isArray(entry.params) ? { params: entry.params } : {}),
-                    durationMs: entry.durationMs ?? entry.duration ?? 0,
+                    sql: entry.sql,
+                    ...(entry.params?.length ? { params: serialize(entry.params) } : {}),
+                    ...(entry.kind ? { kind: entry.kind } : {}),
+                    durationMs: entry.durationMs,
+                    ...(entry.rowCount !== undefined ? { rowCount: entry.rowCount } : {}),
+                  } as unknown as TinkerFrame)
+                },
+                onQueryError: (entry) => {
+                  const head = [...activeEvals.keys()][0]
+                  if (!head || !entry.sql)
+                    return
+                  onFrame({
+                    type: 'query',
+                    id: head,
+                    sql: entry.sql,
+                    ...(entry.params?.length ? { params: serialize(entry.params) } : {}),
+                    ...(entry.kind ? { kind: entry.kind } : {}),
+                    durationMs: entry.durationMs,
+                    error: entry.error instanceof Error ? entry.error.message : String(entry.error),
                   } as unknown as TinkerFrame)
                 },
               })
+              if (typeof disposeQb === 'function')
+                reattachedDisposers.push(disposeQb)
             }
           }
           catch {
             // Query builder absent in plain Bun projects.
+          }
+          try {
+            const logMod = '@stacksjs/logging'
+            const logging = await import(logMod) as {
+              registerTransport?: (transport: { name: string, log: (record: { level: string, message: string, timestamp: string, context?: unknown }) => void }) => (() => void) | void
+            }
+            if (typeof logging.registerTransport === 'function') {
+              const disposeLog = logging.registerTransport({
+                name: 'tinker',
+                log(record) {
+                  const head = [...activeEvals.keys()][0]
+                  if (!head)
+                    return
+                  onFrame({
+                    type: 'log',
+                    id: head,
+                    level: record.level,
+                    message: record.message,
+                    timestamp: record.timestamp,
+                    ...(record.context ? { context: serialize(record.context) } : {}),
+                  } as unknown as TinkerFrame)
+                },
+              })
+              if (typeof disposeLog === 'function')
+                reattachedDisposers.push(disposeLog)
+            }
+          }
+          catch {
+            // Logging package absent in plain Bun projects.
           }
         }
         needsFreshSession = false
@@ -1025,7 +1112,9 @@ async function serveTinkerCompat(options: ServeOptions = {}): Promise<{ ok: bool
       const dbGuard = await enterDbGuards(handle, { ...sqlOptions, requireHandle: true })
       const started = performance.now()
       try {
-        const rows = await runRawSql(handle, query, params)
+        const allRows = await runRawSql(dbGuard.handle, query, params)
+        const MAX_SQL_ROWS = 5_000
+        const rows = allRows.length > MAX_SQL_ROWS ? allRows.slice(0, MAX_SQL_ROWS) : allRows
         const durationMs = Math.round((performance.now() - started) * 100) / 100
         const columnSet = new Set<string>()
         for (const row of rows) {
@@ -1037,6 +1126,7 @@ async function serveTinkerCompat(options: ServeOptions = {}): Promise<{ ok: bool
           rows,
           columns: [...columnSet],
           durationMs,
+          ...(allRows.length > MAX_SQL_ROWS ? { truncated: true, totalRows: allRows.length } : {}),
           ...(dbGuard.sandboxed ? { sandboxed: true, rolledBack: dbGuard.rolledBack } : {}),
           ...(dbGuard.readOnly ? { readOnly: true } : {}),
         }
@@ -1051,15 +1141,29 @@ async function serveTinkerCompat(options: ServeOptions = {}): Promise<{ ok: bool
   const stripLeadingSqlComments = (sql: string): string => {
     let s = sql.trimStart()
     for (;;) {
-      if (s.startsWith('--')) {
+      if (s.startsWith('--') || s.startsWith('#')) {
         const nl = s.indexOf('\n')
         s = nl === -1 ? '' : s.slice(nl + 1).trimStart()
       }
       else if (s.startsWith('/*')) {
-        const end = s.indexOf('*/')
-        if (end === -1)
+        let depth = 1
+        let idx = 2
+        while (idx < s.length && depth > 0) {
+          if (s[idx] === '/' && s[idx + 1] === '*') {
+            depth++
+            idx += 2
+          }
+          else if (s[idx] === '*' && s[idx + 1] === '/') {
+            depth--
+            idx += 2
+          }
+          else {
+            idx++
+          }
+        }
+        if (depth > 0)
           break
-        s = s.slice(end + 2).trimStart()
+        s = s.slice(idx).trimStart()
       }
       else {
         break
@@ -1084,7 +1188,7 @@ async function serveTinkerCompat(options: ServeOptions = {}): Promise<{ ok: bool
         let dialect: TinkerExplainResult['dialect'] = 'unknown'
         let plan: Record<string, unknown>[]
         const runStandardExplain = async (): Promise<Record<string, unknown>[]> => {
-          const rows = await runRawSql(handle, `EXPLAIN ${stripped}`, params)
+          const rows = await runRawSql(dbGuard.handle, `EXPLAIN ${stripped}`, params)
           const sample = rows[0] ?? {}
           if ('QUERY PLAN' in sample || 'query plan' in sample)
             dialect = 'postgres'
@@ -1100,22 +1204,22 @@ async function serveTinkerCompat(options: ServeOptions = {}): Promise<{ ok: bool
           // rolls back cleanly instead of leaving the read-only transaction in `25P02` aborted state.
           let savepointActive = false
           try {
-            await execControlSql(handle, 'SAVEPOINT __tinker_explain')
+            await execControlSql(dbGuard.handle, 'SAVEPOINT __tinker_explain')
             savepointActive = true
           }
           catch {
             // Standalone SQLite connection outside a transaction.
           }
           try {
-            plan = await runRawSql(handle, `EXPLAIN QUERY PLAN ${stripped}`, params)
+            plan = await runRawSql(dbGuard.handle, `EXPLAIN QUERY PLAN ${stripped}`, params)
             dialect = 'sqlite'
             if (savepointActive)
-              await execControlSql(handle, 'RELEASE SAVEPOINT __tinker_explain').catch(() => {})
+              await execControlSql(dbGuard.handle, 'RELEASE SAVEPOINT __tinker_explain').catch(() => {})
           }
           catch {
             if (savepointActive) {
-              await execControlSql(handle, 'ROLLBACK TO SAVEPOINT __tinker_explain').catch(() => {})
-              await execControlSql(handle, 'RELEASE SAVEPOINT __tinker_explain').catch(() => {})
+              await execControlSql(dbGuard.handle, 'ROLLBACK TO SAVEPOINT __tinker_explain').catch(() => {})
+              await execControlSql(dbGuard.handle, 'RELEASE SAVEPOINT __tinker_explain').catch(() => {})
             }
             plan = await runStandardExplain()
           }
@@ -1577,13 +1681,24 @@ async function serveTinkerCompat(options: ServeOptions = {}): Promise<{ ok: bool
       const sandbox = request.sandbox === true
       const readOnly = request.readOnly === true
       const runEvalBody = async (): Promise<void> => {
+        const abortRace = new Promise<never>((_resolve, reject) => {
+          if (controller.signal.aborted) {
+            reject(new Error('Evaluation cancelled'))
+            return
+          }
+          controller.signal.addEventListener('abort', () => reject(new Error('Evaluation cancelled')), { once: true })
+        })
+        abortRace.catch(() => {})
+
         if (hasNativeV3) {
-          await (session.evaluate as (code: string, opts?: Record<string, unknown>) => Promise<{ ok: boolean }>)(request.code, {
+          const evalP = (session.evaluate as (code: string, opts?: Record<string, unknown>) => Promise<{ ok: boolean }>)(request.code, {
             id: evalId,
             ...(typeof request.settle === 'boolean' ? { settle: request.settle } : {}),
             ...(sandbox ? { sandbox: true } : {}),
             ...(readOnly ? { readOnly: true } : {}),
           })
+          evalP.catch(() => {})
+          await Promise.race([evalP, abortRace])
           recordNewSessionVariables(beforeKeys)
           return
         }
@@ -1602,10 +1717,12 @@ async function serveTinkerCompat(options: ServeOptions = {}): Promise<{ ok: bool
           })
         }
         try {
-          await session.evaluate(request.code, {
+          const evalP = session.evaluate(request.code, {
             id: evalId,
             ...(typeof request.settle === 'boolean' ? { settle: request.settle } : {}),
           })
+          evalP.catch(() => {})
+          await Promise.race([evalP, abortRace])
           recordNewSessionVariables(beforeKeys)
         }
         finally {
@@ -1627,7 +1744,9 @@ async function serveTinkerCompat(options: ServeOptions = {}): Promise<{ ok: bool
         }
       }
 
-      const runEval = (): Promise<void> => (sandbox || readOnly) ? withDbGuardLock(runEvalBody) : runEvalBody()
+      // Always serialize evals through `withDbGuardLock` so concurrent evals never clobber
+      // `__tinkerAbortSignal`, `beforeKeys`, or an active guarded DB transaction.
+      const runEval = (): Promise<void> => withDbGuardLock(runEvalBody)
 
       const evalPromise = runEval().catch((error) => {
         if (!entry.cancelled) {
@@ -1663,173 +1782,218 @@ async function serveTinkerCompat(options: ServeOptions = {}): Promise<{ ok: bool
       return true
     }
 
-    await drainPending()
+    // Queue non-eval requests asynchronously behind active evals instead of awaiting inside the
+    // sequential stdin reader loop, so `cancel`, `ping`, and `exit` are never deadlocked.
+    const dispatchNonEval = async (): Promise<void> => {
+      await drainPending()
+      if (request.op === 'models') {
+        send({ type: 'models', ...withId(request.id), models: session.models() })
+        return
+      }
+      if (request.op === 'driver') {
+        try {
+          const driver = await loadDriver(request.reload === true)
+          send({ type: 'driver', ...withId(request.id), driver })
+        }
+        catch (error) {
+          send({ type: 'protocol-error', ...withId(request.id), message: error instanceof Error ? error.message : String(error) })
+        }
+        return
+      }
+      if (request.op === 'panels') {
+        try {
+          const panels = await getPanels()
+          send({ type: 'panels', ...withId(request.id), panels })
+        }
+        catch (error) {
+          send({ type: 'protocol-error', ...withId(request.id), message: error instanceof Error ? error.message : String(error) })
+        }
+        return
+      }
+      if (request.op === 'routes') {
+        try {
+          const routes = await getRoutes()
+          send({ type: 'routes', ...withId(request.id), routes })
+        }
+        catch (error) {
+          send({ type: 'protocol-error', ...withId(request.id), message: error instanceof Error ? error.message : String(error) })
+        }
+        return
+      }
+      if (request.op === 'schema') {
+        try {
+          const tables = await getSchema(request.table)
+          send({ type: 'schema', ...withId(request.id), tables })
+        }
+        catch (error) {
+          send({ type: 'protocol-error', ...withId(request.id), message: error instanceof Error ? error.message : String(error) })
+        }
+        return
+      }
+      if (request.op === 'config') {
+        try {
+          const config = await getConfig(request.section)
+          send({ type: 'config', ...withId(request.id), config })
+        }
+        catch (error) {
+          send({ type: 'protocol-error', ...withId(request.id), message: error instanceof Error ? error.message : String(error) })
+        }
+        return
+      }
+      if (request.op === 'complete' && typeof request.code === 'string') {
+        const items = getCompletions(request.code, request.cursor)
+        send({ type: 'completions', ...withId(request.id), items })
+        return
+      }
+      if (request.op === 'reset') {
+        resetSession()
+        send({ type: 'reset', ...withId(request.id), ok: true })
+        return
+      }
+      if (request.op === 'sql' && typeof request.query === 'string') {
+        try {
+          const result = await runSql(request.query, request.params, {
+            ...(request.sandbox === true ? { sandbox: true } : {}),
+            ...(request.readOnly === true ? { readOnly: true } : {}),
+          })
+          send({ type: 'sql', ...withId(request.id), ...result })
+        }
+        catch (error) {
+          send({ type: 'protocol-error', ...withId(request.id), message: error instanceof Error ? error.message : String(error) })
+        }
+        return
+      }
+      if (request.op === 'explain' && typeof request.query === 'string') {
+        try {
+          const result = await runExplain(request.query, request.params)
+          send({ type: 'explain', ...withId(request.id), ...result })
+        }
+        catch (error) {
+          send({ type: 'protocol-error', ...withId(request.id), message: error instanceof Error ? error.message : String(error) })
+        }
+        return
+      }
+      if (request.op === 'queue') {
+        try {
+          const status = await inspectQueue(request.limit)
+          send({ type: 'queue', ...withId(request.id), status })
+        }
+        catch (error) {
+          send({ type: 'protocol-error', ...withId(request.id), message: error instanceof Error ? error.message : String(error) })
+        }
+        return
+      }
+      if (request.op === 'cache') {
+        try {
+          const result = await inspectCache({
+            ...(typeof request.key === 'string' ? { key: request.key } : {}),
+            ...(typeof request.prefix === 'string' ? { prefix: request.prefix } : {}),
+            ...(typeof request.limit === 'number' ? { limit: request.limit } : {}),
+          })
+          send({ type: 'cache', ...withId(request.id), result })
+        }
+        catch (error) {
+          send({ type: 'protocol-error', ...withId(request.id), message: error instanceof Error ? error.message : String(error) })
+        }
+        return
+      }
+      if (request.op === 'features') {
+        try {
+          const features = await inspectFeatures()
+          send({ type: 'features', ...withId(request.id), features })
+        }
+        catch (error) {
+          send({ type: 'protocol-error', ...withId(request.id), message: error instanceof Error ? error.message : String(error) })
+        }
+        return
+      }
 
-    if (request.op === 'models') {
-      send({ type: 'models', ...withId(request.id), models: session.models() })
-      return true
+      const reqId = typeof (request as { id?: unknown }).id === 'string' ? (request as { id: string }).id : undefined
+      send({ type: 'protocol-error', ...withId(reqId), message: `unknown request: ${String((request as { op?: unknown }).op)}` })
     }
-    if (request.op === 'driver') {
-      try {
-        const driver = await loadDriver(request.reload === true)
-        send({ type: 'driver', ...withId(request.id), driver })
-      }
-      catch (error) {
-        send({ type: 'protocol-error', ...withId(request.id), message: error instanceof Error ? error.message : String(error) })
-      }
-      return true
+    if (pendingEvals.size === 0 && pendingOps.size === 0) {
+      await dispatchNonEval()
     }
-    if (request.op === 'panels') {
-      try {
-        const panels = await getPanels()
-        send({ type: 'panels', ...withId(request.id), panels })
-      }
-      catch (error) {
-        send({ type: 'protocol-error', ...withId(request.id), message: error instanceof Error ? error.message : String(error) })
-      }
-      return true
+    else {
+      const prevOps = [...pendingOps]
+      const queued = Promise.all(prevOps).then(() => dispatchNonEval()).catch(() => {}).finally(() => {
+        pendingOps.delete(queued)
+      })
+      pendingOps.add(queued)
     }
-    if (request.op === 'routes') {
-      try {
-        const routes = await getRoutes()
-        send({ type: 'routes', ...withId(request.id), routes })
-      }
-      catch (error) {
-        send({ type: 'protocol-error', ...withId(request.id), message: error instanceof Error ? error.message : String(error) })
-      }
-      return true
-    }
-    if (request.op === 'schema') {
-      try {
-        const tables = await getSchema(request.table)
-        send({ type: 'schema', ...withId(request.id), tables })
-      }
-      catch (error) {
-        send({ type: 'protocol-error', ...withId(request.id), message: error instanceof Error ? error.message : String(error) })
-      }
-      return true
-    }
-    if (request.op === 'config') {
-      try {
-        const config = await getConfig(request.section)
-        send({ type: 'config', ...withId(request.id), config })
-      }
-      catch (error) {
-        send({ type: 'protocol-error', ...withId(request.id), message: error instanceof Error ? error.message : String(error) })
-      }
-      return true
-    }
-    if (request.op === 'complete' && typeof request.code === 'string') {
-      const items = getCompletions(request.code, request.cursor)
-      send({ type: 'completions', ...withId(request.id), items })
-      return true
-    }
-    if (request.op === 'reset') {
-      resetSession()
-      send({ type: 'reset', ...withId(request.id), ok: true })
-      return true
-    }
-    if (request.op === 'sql' && typeof request.query === 'string') {
-      try {
-        const result = await runSql(request.query, request.params, {
-          ...(request.sandbox === true ? { sandbox: true } : {}),
-          ...(request.readOnly === true ? { readOnly: true } : {}),
-        })
-        send({ type: 'sql', ...withId(request.id), ...result })
-      }
-      catch (error) {
-        send({ type: 'protocol-error', ...withId(request.id), message: error instanceof Error ? error.message : String(error) })
-      }
-      return true
-    }
-    if (request.op === 'explain' && typeof request.query === 'string') {
-      try {
-        const result = await runExplain(request.query, request.params)
-        send({ type: 'explain', ...withId(request.id), ...result })
-      }
-      catch (error) {
-        send({ type: 'protocol-error', ...withId(request.id), message: error instanceof Error ? error.message : String(error) })
-      }
-      return true
-    }
-    if (request.op === 'queue') {
-      try {
-        const status = await inspectQueue(request.limit)
-        send({ type: 'queue', ...withId(request.id), status })
-      }
-      catch (error) {
-        send({ type: 'protocol-error', ...withId(request.id), message: error instanceof Error ? error.message : String(error) })
-      }
-      return true
-    }
-    if (request.op === 'cache') {
-      try {
-        const result = await inspectCache({
-          ...(typeof request.key === 'string' ? { key: request.key } : {}),
-          ...(typeof request.prefix === 'string' ? { prefix: request.prefix } : {}),
-          ...(typeof request.limit === 'number' ? { limit: request.limit } : {}),
-        })
-        send({ type: 'cache', ...withId(request.id), result })
-      }
-      catch (error) {
-        send({ type: 'protocol-error', ...withId(request.id), message: error instanceof Error ? error.message : String(error) })
-      }
-      return true
-    }
-    if (request.op === 'features') {
-      try {
-        const features = await inspectFeatures()
-        send({ type: 'features', ...withId(request.id), features })
-      }
-      catch (error) {
-        send({ type: 'protocol-error', ...withId(request.id), message: error instanceof Error ? error.message : String(error) })
-      }
-      return true
-    }
-
-    const reqId = typeof (request as { id?: unknown }).id === 'string' ? (request as { id: string }).id : undefined
-    send({ type: 'protocol-error', ...withId(reqId), message: `unknown request: ${String((request as { op?: unknown }).op)}` })
     return true
   }
 
-  const MAX_STDIN_LINE_CHARS = 16 * 1024 * 1024
-  outer: for await (const chunk of source) {
-    const piece = typeof chunk === 'string' ? chunk : decoder.decode(chunk, { stream: true })
-    let text = piece
-    if (discardingUntilNewline) {
-      const nl = text.indexOf('\n')
-      if (nl === -1)
-        continue
-      discardingUntilNewline = false
-      text = text.slice(nl + 1)
-    }
-    buffered += text
-    let offset = 0
-    let newline = buffered.indexOf('\n', offset)
-    while (newline !== -1) {
-      const line = buffered.slice(offset, newline)
-      offset = newline + 1
-      if (!(await handle(line))) {
-        stopped = true
-        break outer
+  let shuttingDown = false
+  const onSignal = (): void => {
+    if (shuttingDown)
+      return
+    shuttingDown = true
+    stopped = true
+    cancelEval()
+    void drainPending(300).finally(() => {
+      disposeReattached()
+      try {
+        session.dispose()
       }
-      newline = buffered.indexOf('\n', offset)
+      catch {}
+      process.exit(0)
+    })
+  }
+  if (!input) {
+    process.on('SIGTERM', onSignal)
+    process.on('SIGINT', onSignal)
+  }
+
+  const MAX_STDIN_LINE_CHARS = 16 * 1024 * 1024
+  try {
+    outer: for await (const chunk of source) {
+      const piece = typeof chunk === 'string' ? chunk : decoder.decode(chunk, { stream: true })
+      let text = piece
+      if (discardingUntilNewline) {
+        const nl = text.indexOf('\n')
+        if (nl === -1)
+          continue
+        discardingUntilNewline = false
+        text = text.slice(nl + 1)
+      }
+      buffered += text
+      let offset = 0
+      let newline = buffered.indexOf('\n', offset)
+      while (newline !== -1) {
+        const line = buffered.slice(offset, newline)
+        offset = newline + 1
+        if (!(await handle(line))) {
+          stopped = true
+          break outer
+        }
+        newline = buffered.indexOf('\n', offset)
+      }
+      if (offset > 0)
+        buffered = buffered.slice(offset)
+      if (buffered.length > MAX_STDIN_LINE_CHARS) {
+        send({ type: 'protocol-error', message: 'request line exceeds 16 MiB limit' })
+        buffered = ''
+        discardingUntilNewline = true
+      }
     }
-    if (offset > 0)
-      buffered = buffered.slice(offset)
-    if (buffered.length > MAX_STDIN_LINE_CHARS) {
-      send({ type: 'protocol-error', message: 'request line exceeds 16 MiB limit' })
-      buffered = ''
-      discardingUntilNewline = true
+    if (!discardingUntilNewline) {
+      buffered += decoder.decode()
+      if (!stopped && buffered.trim())
+        await handle(buffered)
     }
   }
-  if (!discardingUntilNewline) {
-    buffered += decoder.decode()
-    if (!stopped && buffered.trim())
-      await handle(buffered)
+  finally {
+    if (!input) {
+      process.off('SIGTERM', onSignal)
+      process.off('SIGINT', onSignal)
+    }
   }
 
   await drainPending(250)
+  if (pendingOps.size > 0)
+    await Promise.race([Promise.all([...pendingOps]), Bun.sleep(250)])
+  disposeReattached()
   try {
     session.dispose()
   }

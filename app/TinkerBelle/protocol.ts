@@ -518,9 +518,14 @@ function tokenizeSqlForGuard(sql: string, mode: SqlLexMode): SqlLexResult {
     }
     if (ch === '"' || ch === '`') {
       const quote = ch
+      const useBackslash = mode.backslashEscape && quote === '"'
       i++
       let closed = false
       while (i < len) {
+        if (useBackslash && sql[i] === '\\' && i + 1 < len) {
+          i += 2
+          continue
+        }
         if (sql[i] === quote && sql[i + 1] === quote) {
           i += 2
           continue
@@ -536,7 +541,7 @@ function tokenizeSqlForGuard(sql: string, mode: SqlLexMode): SqlLexResult {
         unterminated = true
         break
       }
-      tokens.push('__IDENT__')
+      tokens.push(useBackslash ? '__STR__' : '__IDENT__')
       continue
     }
     if (ch === '=') {
@@ -635,7 +640,7 @@ function validateReadOnlyTokens(lexed: SqlLexResult): void {
       throw new Error('Read-only mode rejects EXPLAIN ANALYZE because it executes the statement.')
     if (tok === 'INTO' && i > firstIdx && tokens[i - 1] !== 'INSERT')
       throw new Error('Read-only mode rejects SELECT ... INTO statements.')
-    if (tok === 'FOR' && (tokens[i + 1] === 'UPDATE' || tokens[i + 1] === 'SHARE' || tokens[i + 1] === 'NO'))
+    if (tok === 'FOR' && (tokens[i + 1] === 'UPDATE' || tokens[i + 1] === 'SHARE' || tokens[i + 1] === 'NO' || tokens[i + 1] === 'KEY'))
       throw new Error(`Read-only mode rejects locking SELECT ... FOR ${tokens[i + 1]} statements.`)
     if (tok === 'LOCK' && tokens[i + 1] === 'IN' && tokens[i + 2] === 'SHARE')
       throw new Error('Read-only mode rejects locking LOCK IN SHARE MODE statements.')
@@ -662,15 +667,31 @@ export function assertReadOnlySql(query: string): void {
       validateReadOnlyTokens(tokenizeSqlForGuard(query, SQL_LEX_MODES[i]!))
   }
   // On SQLite/MySQL, `$tag$` is an identifier/parameter rather than a string delimiter (`SELECT $a$; DELETE FROM users -- $a$`).
-  // Reject queries where disabling dollar-quoting exposes a mutating verb, mutating function, or statement after `;`.
+  // Reject queries where disabling dollar-quoting exposes multiple statements, dangerous statement verbs, or mutating calls.
   if (query.includes('$')) {
     const noDollar = tokenizeSqlForGuard(query, { hashComment: false, backslashEscape: false, nestedBlockComments: false, dollarQuoting: false })
-    for (let i = 0; i < noDollar.tokens.length; i++) {
-      const tok = noDollar.tokens[i]!
-      if (SQL_WRITE_VERBS.has(tok) && !isBenignWriteVerbToken(noDollar.tokens, i, 0))
-        throw new Error(`Read-only mode rejects mutating SQL verb inside dollar-delimited text: ${tok}`)
-      if (MUTATING_SQL_FUNCTIONS.has(tok) && noDollar.tokens[i + 1] === '(')
-        throw new Error(`Read-only mode rejects mutating SQL function inside dollar-delimited text: ${tok}()`)
+    const DOLLAR_DANGEROUS_STATEMENTS = new Set(['PRAGMA', 'SET', 'DO', 'PREPARE', 'COPY'])
+    if (noDollar.hasMultipleStatements) {
+      // Allow benign single-value dollar strings like `SELECT $$a;b$$ AS s`, while rejecting any statement verb after `;`.
+      let afterSemi = false
+      for (let i = 0; i < noDollar.tokens.length; i++) {
+        const tok = noDollar.tokens[i]!
+        if (SQL_WRITE_VERBS.has(tok) && !isBenignWriteVerbToken(noDollar.tokens, i, 0))
+          throw new Error(`Read-only mode rejects mutating SQL verb inside dollar-delimited text: ${tok}`)
+        if (DOLLAR_DANGEROUS_STATEMENTS.has(tok))
+          throw new Error(`Read-only mode rejects statement keyword inside dollar-delimited text: ${tok}`)
+        if (MUTATING_SQL_FUNCTIONS.has(tok) && noDollar.tokens[i + 1] === '(')
+          throw new Error(`Read-only mode rejects mutating SQL function inside dollar-delimited text: ${tok}()`)
+        if (tok === ';') afterSemi = true
+        void afterSemi
+      }
+    }
+    else {
+      for (let i = 0; i < noDollar.tokens.length; i++) {
+        const tok = noDollar.tokens[i]!
+        if (MUTATING_SQL_FUNCTIONS.has(tok) && noDollar.tokens[i + 1] === '(')
+          throw new Error(`Read-only mode rejects mutating SQL function inside dollar-delimited text: ${tok}()`)
+      }
     }
   }
 }

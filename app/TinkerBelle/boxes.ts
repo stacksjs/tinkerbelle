@@ -109,6 +109,21 @@ function extractInventoryJson(out: string): { sites?: InventorySite[], warnings?
       // Keep scanning.
     }
   }
+  // Fallback when non-JSON preamble contained a stray `{`: match backwards from each `}` to earlier `{`.
+  const lastClose = out.lastIndexOf('}')
+  if (lastClose !== -1) {
+    for (let pos = out.lastIndexOf('{', lastClose); pos !== -1 && attempts < 64; pos = out.lastIndexOf('{', pos - 1)) {
+      attempts++
+      try {
+        const parsed = JSON.parse(out.slice(pos, lastClose + 1))
+        if (isInventoryObject(parsed))
+          return parsed
+      }
+      catch {
+        // Keep scanning.
+      }
+    }
+  }
   return null
 }
 

@@ -87,6 +87,7 @@ export class Store {
     this.db.exec('PRAGMA journal_mode = WAL')
     this.db.exec('PRAGMA busy_timeout = 5000')
     this.db.exec('PRAGMA synchronous = NORMAL')
+    this.db.exec('PRAGMA foreign_keys = ON')
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS history (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -118,6 +119,35 @@ export class Store {
         key TEXT PRIMARY KEY,
         value TEXT NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS sql_history (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        connection TEXT NOT NULL,
+        query TEXT NOT NULL,
+        params TEXT,
+        ok INTEGER NOT NULL,
+        duration_ms REAL,
+        created_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS sql_history_connection_recent ON sql_history (connection, created_at DESC, id DESC);
+      CREATE TABLE IF NOT EXISTS chat_history (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        connection TEXT NOT NULL,
+        role TEXT NOT NULL,
+        content TEXT NOT NULL,
+        code TEXT,
+        created_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS chat_history_connection ON chat_history (connection, id);
+      CREATE TABLE IF NOT EXISTS mcp_audit (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        tool TEXT NOT NULL,
+        connection TEXT,
+        ok INTEGER NOT NULL,
+        duration_ms REAL,
+        summary TEXT,
+        created_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS mcp_audit_recent ON mcp_audit (created_at DESC, id DESC);
     `)
     this.migrate()
     this.hardenPermissions()
@@ -154,6 +184,8 @@ export class Store {
 
   /** Record a run. Running the same code again moves it to the top instead of repeating it. */
   recordRun(connection: string, code: string, ok: boolean, durationMs: number | null): void {
+    if (this.closed)
+      return
     const trimmed = code.trim()
     if (!trimmed)
       return
@@ -328,6 +360,8 @@ export class Store {
   }
 
   setting<T>(key: string, fallback: T): T {
+    if (this.closed)
+      return fallback
     const row = this.db.query('SELECT value FROM settings WHERE key = ?').get(key) as { value: string } | null
     if (!row)
       return fallback
@@ -340,11 +374,134 @@ export class Store {
   }
 
   setSetting(key: string, value: unknown): void {
+    if (this.closed)
+      return
     if (value === undefined) {
       this.db.query('DELETE FROM settings WHERE key = ?').run(key)
       return
     }
     this.db.query('INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value').run(key, JSON.stringify(value))
+  }
+
+  recordSqlRun(connection: string, query: string, params: unknown[] | undefined, ok: boolean, durationMs: number | null): void {
+    if (this.closed)
+      return
+    const trimmed = query.trim()
+    if (!trimmed)
+      return
+    const bounded = query.slice(0, MAX_CODE_CHARS)
+    const paramsJson = params?.length ? JSON.stringify(params).slice(0, 16_000) : null
+    const now = new Date().toISOString()
+    const tx = this.db.transaction(() => {
+      const last = this.db.query('SELECT id, query, params FROM sql_history WHERE connection = ? ORDER BY created_at DESC, id DESC LIMIT 1').get(connection) as { id: number, query: string, params: string | null } | null
+      if (last && last.query === bounded && last.params === paramsJson)
+        this.db.query('UPDATE sql_history SET ok = ?, duration_ms = ?, created_at = ? WHERE id = ?').run(ok ? 1 : 0, durationMs, now, last.id)
+      else
+        this.db.query('INSERT INTO sql_history (connection, query, params, ok, duration_ms, created_at) VALUES (?, ?, ?, ?, ?, ?)').run(connection, bounded, paramsJson, ok ? 1 : 0, durationMs, now)
+      this.db.query('DELETE FROM sql_history WHERE id NOT IN (SELECT id FROM sql_history ORDER BY created_at DESC, id DESC LIMIT 500)').run()
+    })
+    tx.immediate()
+  }
+
+  sqlHistory(connection?: string, limit = 50): Array<{ id: number, connection: string, query: string, params: unknown[], ok: boolean, durationMs: number | null, createdAt: string }> {
+    if (this.closed)
+      return []
+    const safeLimit = Math.min(Math.max(1, Math.floor(limit)), 200)
+    const rows = (connection
+      ? this.db.query('SELECT id, connection, query, params, ok, duration_ms, created_at FROM sql_history WHERE connection = ? ORDER BY created_at DESC, id DESC LIMIT ?').all(connection, safeLimit)
+      : this.db.query('SELECT id, connection, query, params, ok, duration_ms, created_at FROM sql_history ORDER BY created_at DESC, id DESC LIMIT ?').all(safeLimit)) as Array<Record<string, unknown>>
+    return rows.map((row) => {
+      let parsedParams: unknown[] = []
+      if (typeof row.params === 'string' && row.params) {
+        try {
+          const val = JSON.parse(row.params)
+          if (Array.isArray(val)) parsedParams = val
+        }
+        catch {}
+      }
+      return {
+        id: row.id as number,
+        connection: row.connection as string,
+        query: row.query as string,
+        params: parsedParams,
+        ok: row.ok === 1,
+        durationMs: row.duration_ms as number | null,
+        createdAt: row.created_at as string,
+      }
+    })
+  }
+
+  chatMessages(connection: string, limit = 50): Array<{ id: number, role: 'user' | 'assistant', content: string, code: string | null, createdAt: string }> {
+    if (this.closed)
+      return []
+    const safeLimit = Math.min(Math.max(1, Math.floor(limit)), 200)
+    const rows = this.db.query('SELECT id, role, content, code, created_at FROM chat_history WHERE connection = ? ORDER BY id DESC LIMIT ?').all(connection, safeLimit) as Array<Record<string, unknown>>
+    return rows.reverse().map(row => ({
+      id: row.id as number,
+      role: row.role === 'assistant' ? 'assistant' : 'user',
+      content: String(row.content ?? ''),
+      code: typeof row.code === 'string' ? row.code : null,
+      createdAt: String(row.created_at ?? ''),
+    }))
+  }
+
+  appendChatMessages(connection: string, entries: Array<{ role: 'user' | 'assistant', content: string, code?: string | null }>): void {
+    if (this.closed || !entries.length)
+      return
+    const now = new Date().toISOString()
+    const tx = this.db.transaction(() => {
+      for (const entry of entries) {
+        this.db.query('INSERT INTO chat_history (connection, role, content, code, created_at) VALUES (?, ?, ?, ?, ?)').run(
+          connection,
+          entry.role,
+          entry.content.slice(0, MAX_CODE_CHARS),
+          entry.code ? entry.code.slice(0, MAX_CODE_CHARS) : null,
+          now,
+        )
+      }
+      this.db.query('DELETE FROM chat_history WHERE connection = ? AND id NOT IN (SELECT id FROM chat_history WHERE connection = ? ORDER BY id DESC LIMIT 100)').run(connection, connection)
+    })
+    tx.immediate()
+  }
+
+  clearChatMessages(connection: string): void {
+    if (this.closed)
+      return
+    this.db.query('DELETE FROM chat_history WHERE connection = ?').run(connection)
+  }
+
+  recordMcpAudit(entry: { tool: string, connection?: string | null, ok: boolean, durationMs?: number | null, summary?: string }): void {
+    if (this.closed)
+      return
+    const now = new Date().toISOString()
+    const tx = this.db.transaction(() => {
+      this.db.query('INSERT INTO mcp_audit (tool, connection, ok, duration_ms, summary, created_at) VALUES (?, ?, ?, ?, ?, ?)').run(
+        entry.tool.slice(0, 128),
+        entry.connection ? entry.connection.slice(0, 256) : null,
+        entry.ok ? 1 : 0,
+        entry.durationMs ?? null,
+        entry.summary ? entry.summary.slice(0, 500) : null,
+        now,
+      )
+      this.db.query('DELETE FROM mcp_audit WHERE id NOT IN (SELECT id FROM mcp_audit ORDER BY created_at DESC, id DESC LIMIT 500)').run()
+    })
+    tx.immediate()
+  }
+
+  mcpAuditLog(limit = 50): Array<{ id: number, tool: string, connection: string | null, ok: boolean, durationMs: number | null, summary: string | null, createdAt: string }> {
+    if (this.closed)
+      return []
+    const safeLimit = Math.min(Math.max(1, Math.floor(limit)), 200)
+    const rows = this.db.query('SELECT id, tool, connection, ok, duration_ms, summary, created_at FROM mcp_audit ORDER BY created_at DESC, id DESC LIMIT ?').all(safeLimit) as Array<Record<string, unknown>>
+    return rows.map(row => ({
+      id: row.id as number,
+      tool: String(row.tool ?? ''),
+      connection: typeof row.connection === 'string' ? row.connection : null,
+      ok: row.ok === 1,
+      durationMs: row.duration_ms as number | null,
+      summary: typeof row.summary === 'string' ? row.summary : null,
+      createdAt: String(row.created_at ?? ''),
+    }))
   }
 
   trustedProjects(): string[] {
@@ -354,9 +511,7 @@ export class Store {
 
   isProjectTrusted(root: string): boolean {
     const canonical = canonicalProjectPath(root)
-    const lexical = resolve(root)
-    const list = this.trustedProjects()
-    return list.includes(canonical) || list.includes(lexical)
+    return this.trustedProjects().includes(canonical)
   }
 
   trustProject(root: string): string[] {
