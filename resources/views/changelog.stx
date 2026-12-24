@@ -5,13 +5,13 @@ import { changelogEntries } from '~/resources/data/changelog'
 
 const canonicalPath = '/changelog'
 const pageTitle = 'Changelog - TinkerBelle'
-const pageDescription = 'What has shipped in TinkerBelle, one entry per release, and what exists before the first beta.'
+const pageDescription = 'What has shipped in TinkerBelle, one entry per release.'
 
 const entries = changelogEntries()
 </script>
 <section class="mx-auto pb-10 pt-12 px-4 md:pt-20 md:px-8 max-w-4xl">
   <h1 class="font-semibold leading-[1.05] text-4xl text-ink tracking-tighter md:text-5xl rise" style="--i: 0">Changelog</h1>
-  <p class="mt-5 max-w-[58ch] leading-relaxed text-lg text-muted rise" style="--i: 1">One entry per release, newest first. Before the first beta, it records what exists and what does not.</p>
+  <p class="mt-5 max-w-[58ch] leading-relaxed text-lg text-muted rise" style="--i: 1">One entry per release, newest first. Everything that changed in TinkerBelle across desktop, runtime, and IDE tooling.</p>
 </section>
 
 <section class="mx-auto px-4 md:px-8 max-w-4xl">

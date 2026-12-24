@@ -63,6 +63,27 @@ async function readPlanFromRequest(request: Request): Promise<unknown> {
   return undefined
 }
 
+function clientIpForRateLimit(request: Request): string {
+  // Never trust spoofable CF-Connecting-IP unless an explicit trusted proxy header is configured.
+  const forwarded = request.headers.get('x-forwarded-for')
+  if (forwarded) {
+    // Take the rightmost non-loopback address added by the fronting proxy (rpx/ALB),
+    // falling back to the last entry so a client cannot bypass limits by prepending fake IPs.
+    const hops = forwarded.split(',').map(part => part.trim()).filter(Boolean)
+    for (let i = hops.length - 1; i >= 0; i--) {
+      const hop = hops[i]!
+      if (hop !== '127.0.0.1' && hop !== '::1' && hop !== '::ffff:127.0.0.1')
+        return hop
+    }
+    if (hops.length)
+      return hops[hops.length - 1]!
+  }
+  const realIp = request.headers.get('x-real-ip')?.trim()
+  if (realIp)
+    return realIp
+  return 'unknown'
+}
+
 export async function handleCheckoutRequest(request: Request): Promise<Response> {
   if (!isSameOriginPost(request)) {
     return new Response(JSON.stringify({ error: 'Forbidden: cross-origin checkout request rejected.' }), {
@@ -71,9 +92,7 @@ export async function handleCheckoutRequest(request: Request): Promise<Response>
     })
   }
 
-  const ip = request.headers.get('cf-connecting-ip')
-    || request.headers.get('x-forwarded-for')?.split(',')[0]?.trim()
-    || 'unknown'
+  const ip = clientIpForRateLimit(request)
   if (isRateLimited(ip)) {
     return new Response(JSON.stringify({ error: 'Too many checkout attempts. Please wait a minute and try again.' }), {
       status: 429,
@@ -94,7 +113,10 @@ export async function handleCheckoutRequest(request: Request): Promise<Response>
     return new Response(JSON.stringify({ error: 'Checkout is not available right now. Nothing was charged.' }), { status: 503, headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' } })
   }
 
+  const forwardedProto = request.headers.get('x-forwarded-proto')?.split(',')[0]?.trim().toLowerCase()
   const secure = request.url.startsWith('https://')
+    || forwardedProto === 'https'
+    || siteOrigin().startsWith('https://')
   const headers = new Headers({ 'cache-control': 'no-store' })
   if (outcome.reference)
     headers.set('set-cookie', buildPurchaseCookie(outcome.reference, secure))

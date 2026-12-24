@@ -184,6 +184,26 @@ export function latestDownload(record: ReleaseRecord, platform: string, architec
   return null
 }
 
+let cachedLocalRelease: { at: number, record: ReleaseRecord | null } | undefined
+
+async function readLocalRelease(): Promise<ReleaseRecord | null> {
+  const now = Date.now()
+  if (cachedLocalRelease && now - cachedLocalRelease.at < 60_000)
+    return cachedLocalRelease.record
+  try {
+    const disk = Storage.disk()
+    const key = 'desktop-updates/stable/release.json'
+    const stored = await disk.fileExists(key) ? await disk.readToString(key) : null
+    const record = stored ? JSON.parse(stored) as ReleaseRecord : null
+    cachedLocalRelease = { at: now, record }
+    return record
+  }
+  catch {
+    cachedLocalRelease = { at: now, record: null }
+    return null
+  }
+}
+
 /**
  * `GET|HEAD /api/download/{platform}`: the newest released build for macOS,
  * Windows or Linux, as a redirect to the file. `?format=deb`, `?format=rpm`,
@@ -201,25 +221,23 @@ export default new Action({
     const arch = typeof archParam === 'string' && archParam ? archParam : undefined
     const format = typeof formatParam === 'string' && formatParam ? formatParam : undefined
 
+    const baseHeaders = {
+      'x-content-type-options': 'nosniff',
+      'referrer-policy': 'no-referrer',
+    }
+
     // Validate query/path parameters upfront before touching disk or GitHub API.
     if (!PLATFORMS[platform] || (format && !VALID_FORMAT_RE.test(format)) || (arch && !VALID_ARCH_RE.test(arch.trim()))) {
       return new Response(JSON.stringify({ error: 'There is no build for this platform or format.' }), {
         status: 404,
-        headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' },
+        headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store', ...baseHeaders },
       })
     }
 
     let url: string | null = null
-    try {
-      const disk = Storage.disk()
-      const key = 'desktop-updates/stable/release.json'
-      const stored = await disk.fileExists(key) ? await disk.readToString(key) : null
-      if (stored)
-        url = latestDownload(JSON.parse(stored) as ReleaseRecord, platform, arch, format)
-    }
-    catch {
-      url = null
-    }
+    const localRecord = await readLocalRelease()
+    if (localRecord)
+      url = latestDownload(localRecord, platform, arch, format)
 
     if (!url) {
       const fallback = await fetchLatestGitHubRelease()
@@ -228,7 +246,7 @@ export default new Action({
     }
 
     if (!url || !isSafeRedirectUrl(url))
-      return new Response(JSON.stringify({ error: 'There is no build for this platform yet.' }), { status: 404, headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' } })
-    return new Response(null, { status: 302, headers: { 'location': url, 'cache-control': 'no-store' } })
+      return new Response(JSON.stringify({ error: 'There is no build for this platform yet.' }), { status: 404, headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store', ...baseHeaders } })
+    return new Response(null, { status: 302, headers: { 'location': url, 'cache-control': 'public, max-age=60', ...baseHeaders } })
   },
 })

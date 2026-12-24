@@ -63,3 +63,4 @@ const structuredData = !isNoindex && isPublicOrigin
 <script type="application/ld+json">{!! structuredData !!}</script>
 @endif
 <link rel="preload" href="/fonts/geist-latin.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="/fonts/geist-mono-latin.woff2" as="font" type="font/woff2" crossorigin>

@@ -43,7 +43,7 @@ import { checkedLabel, compareGroups } from '~/resources/data/compare'
   /* Below md a four-column table does not fit, so each row becomes a block
      and each cell names its own column. */
   @media (max-width: 767.98px) {
-    .tinkerbelle .compare thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); }
+    .tinkerbelle .compare thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); clip-path: inset(50%); white-space: nowrap; }
     .tinkerbelle .compare tr, .tinkerbelle .compare th, .tinkerbelle .compare td { display: block; width: auto; }
     .tinkerbelle .compare tbody tr { padding: 1rem 0; }
     .tinkerbelle .compare tbody th, .tinkerbelle .compare tbody td { padding: 0; }

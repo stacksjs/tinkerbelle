@@ -14,7 +14,7 @@ export default {
   // no description of its own.
   description: 'TinkerBelle is a desktop app for macOS, Windows and Linux that runs TypeScript against a booted Stacks app, locally or on a remote target.',
   env: env.APP_ENV ?? 'local',
-  url: env.APP_URL ?? 'stacks.localhost',
+  url: env.APP_URL ?? 'tinkerbelle.localhost',
   redirectUrls: [],
   debug: env.DEBUG ?? false,
   key: env.APP_KEY,

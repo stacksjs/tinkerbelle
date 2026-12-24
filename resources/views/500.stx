@@ -1,0 +1,19 @@
+@extends('layouts/default')
+@section('content')
+<script server>
+const canonicalPath = '/500'
+const pageTitle = 'Something went wrong - TinkerBelle'
+const noindex = true
+setResponseStatus(500)
+setResponseHeader('Cache-Control', 'no-store')
+</script>
+<section class="flex flex-col justify-center mx-auto px-4 py-24 md:px-8 md:py-32 max-w-3xl">
+  <span class="size-7 text-accent-ink i-hugeicons-alert-02" aria-hidden="true"></span>
+  <h1 class="mt-6 font-semibold text-4xl text-ink tracking-tight">Something went wrong.</h1>
+  <p class="mt-4 text-lg text-muted">An unexpected error occurred while serving this page. Please try again in a moment.</p>
+  <div class="flex flex-wrap gap-3 mt-8">
+    <a href="/" class="btn btn-primary">Back to TinkerBelle</a>
+    <a href="/download" class="btn btn-ghost">Download TinkerBelle</a>
+  </div>
+</section>
+@endsection

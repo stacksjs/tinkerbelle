@@ -1,0 +1,19 @@
+@extends('layouts/default')
+@section('content')
+<script server>
+const canonicalPath = '/503'
+const pageTitle = 'Temporarily unavailable - TinkerBelle'
+const noindex = true
+setResponseStatus(503)
+setResponseHeader('Cache-Control', 'no-store')
+setResponseHeader('Retry-After', '120')
+</script>
+<section class="flex flex-col justify-center mx-auto px-4 py-24 md:px-8 md:py-32 max-w-3xl">
+  <span class="size-7 text-accent-ink i-hugeicons-wrench-01" aria-hidden="true"></span>
+  <h1 class="mt-6 font-semibold text-4xl text-ink tracking-tight">Back in a moment.</h1>
+  <p class="mt-4 text-lg text-muted">TinkerBelle is briefly down for maintenance. Please check back shortly.</p>
+  <div class="flex flex-wrap gap-3 mt-8">
+    <a href="/" class="btn btn-primary">Try again</a>
+  </div>
+</section>
+@endsection

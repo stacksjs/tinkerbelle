@@ -4,10 +4,10 @@ import { env } from '@stacksjs/env'
 export default {
   from: {
     name: env.MAIL_FROM_NAME || 'TinkerBelle',
-    address: env.MAIL_FROM_ADDRESS || 'hello@example.com',
+    address: env.MAIL_FROM_ADDRESS || 'hello@tinkerbelle.app',
   },
 
-  domain: env.MAIL_DOMAIN || env.APP_DOMAIN || 'example.com',
+  domain: env.MAIL_DOMAIN || env.APP_DOMAIN || 'tinkerbelle.app',
   mailboxes: [],
   forwards: {},
   url: env.APP_URL || 'tinkerbelle.localhost',

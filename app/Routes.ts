@@ -1,11 +1,16 @@
+import type { RouteRegistry } from '@stacksjs/router'
+import defaultRoutes from '@stacksjs/defaults/app/Routes.ts'
+
 /**
  * Route Registry
  *
- * This file re-exports the default route registry.
- * Customize this file to add your own route files.
- *
- * @see https://docs.stacksjs.com/routing
+ * Extends the default route registry with explicit root-mounted billing &
+ * licensing routes so payment webhooks and `/licenses/*` remain active even
+ * when `STACKS_DEFAULT_ROUTES=none`.
  */
-
 export * from '@stacksjs/defaults/app/Routes.ts'
-export { default } from '@stacksjs/defaults/app/Routes.ts'
+
+export default {
+  ...defaultRoutes,
+  billing: { path: 'billing', prefix: '' },
+} satisfies RouteRegistry
