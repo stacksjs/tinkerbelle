@@ -89,7 +89,9 @@ jobs:
         run: bun buddy key:generate
 
       - name: Typecheck
-        run: bun buddy test:types
+        run: |
+          bun buddy test:types
+          bun run typecheck:views
 
   test:
     timeout-minutes: 20

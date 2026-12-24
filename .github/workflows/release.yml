@@ -48,7 +48,8 @@ jobs:
           fi
           PKG_VER="$(node -p "require('./package.json').version")"
           if [[ "$TAG" != "v${PKG_VER}" ]]; then
-            echo "::warning::Release tag ($TAG) differs from package.json version (v${PKG_VER})"
+            echo "::error::Release tag ($TAG) must match package.json version (v${PKG_VER})"
+            exit 1
           fi
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
 
@@ -123,8 +124,12 @@ jobs:
           APPIMAGE_EXTRACT_AND_RUN: '1'
         run: |
           set -euo pipefail
-          if [[ "${{ runner.os }}" == "Windows" && -n "${WIX:-}" ]]; then
-            export PATH="$PATH:$(cygpath "$WIX")bin"
+          if [[ "${{ runner.os }}" == "Windows" ]]; then
+            if [[ -n "${WIX:-}" ]]; then
+              export PATH="$PATH:$(cygpath "$WIX")bin"
+            elif [[ -d "/c/Program Files (x86)/WiX Toolset v3.14/bin" ]]; then
+              export PATH="$PATH:/c/Program Files (x86)/WiX Toolset v3.14/bin"
+            fi
           fi
           bun bin/build-desktop-home.ts --target ${{ matrix.target }} --package --smoke
           ls -lh "storage/framework/desktop/webview/${{ matrix.target }}/packages"

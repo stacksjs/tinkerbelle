@@ -73,8 +73,12 @@ jobs:
           APPIMAGE_EXTRACT_AND_RUN: '1'
         run: |
           set -euo pipefail
-          if [[ "${{ runner.os }}" == "Windows" && -n "${WIX:-}" ]]; then
-            export PATH="$PATH:$(cygpath "$WIX")bin"
+          if [[ "${{ runner.os }}" == "Windows" ]]; then
+            if [[ -n "${WIX:-}" ]]; then
+              export PATH="$PATH:$(cygpath "$WIX")bin"
+            elif [[ -d "/c/Program Files (x86)/WiX Toolset v3.14/bin" ]]; then
+              export PATH="$PATH:/c/Program Files (x86)/WiX Toolset v3.14/bin"
+            fi
           fi
           bun bin/build-desktop-home.ts --target ${{ matrix.target }} --package --smoke
           ls -lh "storage/framework/desktop/webview/${{ matrix.target }}/packages"
@@ -102,10 +106,11 @@ jobs:
           path: release-assets
           merge-multiple: true
 
-      - name: Generate SHA256SUMS.txt and attach
+      - name: Generate release.json, SHA256SUMS.txt and attach
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ inputs.release_tag }}
+          REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
           if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-.][A-Za-z0-9.]+)?$ ]]; then
@@ -113,5 +118,32 @@ jobs:
             exit 1
           fi
           cd release-assets
+          ls -lh
+          ls *darwin-arm64* >/dev/null
+          ls *linux-x64* >/dev/null
+          ls *win32-x64* >/dev/null
+          node -e '
+            const fs = require("node:fs");
+            const tag = process.env.TAG;
+            const repo = process.env.REPO;
+            const base = `https://github.com/${repo}/releases/download/${tag}`;
+            const files = fs.readdirSync(".").filter(f => f !== "SHA256SUMS.txt" && f !== "release.json").sort();
+            const byTarget = new Map();
+            for (const name of files) {
+              const m = /-(darwin-arm64|darwin-x64|linux-x64|linux-arm64|win32-x64|win32-arm64)\./i.exec(name);
+              if (!m) continue;
+              const target = m[1].toLowerCase();
+              const entry = byTarget.get(target) || { target, downloads: [] };
+              const item = { name, url: `${base}/${name}` };
+              const lower = name.toLowerCase();
+              if ((target.startsWith("darwin-") && lower.endsWith(".zip")) || (target.startsWith("win32-") && lower.endsWith(".msi")) || (target.startsWith("linux-") && lower.endsWith(".appimage"))) {
+                entry.update = item;
+              }
+              entry.downloads.push(item);
+              byTarget.set(target, entry);
+            }
+            const record = { version: tag.replace(/^v/, ""), targets: [...byTarget.values()] };
+            fs.writeFileSync("release.json", JSON.stringify(record, null, 2) + "\n");
+          '
           sha256sum * > SHA256SUMS.txt
           gh release upload "$TAG" * --repo "${{ github.repository }}" --clobber

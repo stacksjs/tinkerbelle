@@ -54,6 +54,7 @@ export interface HomeWebviewManifest {
   }
   runtimeFlags?: string[]
   sourceRevision?: string
+  supportsSelfLsp?: boolean
 }
 
 export interface RunHomeWebviewOptions {
@@ -204,9 +205,9 @@ export async function runHomeWebviewApp(options: RunHomeWebviewOptions): Promise
     }
   }
 
-  // Enable packaged unified `home` self-spawn LSP (`HOME_BE_TOOL=1`) when not running under `bun`.
+  // Only enable packaged unified `home` self-spawn LSP (`HOME_BE_TOOL=1`) when the runtime manifest declares support.
   const execBase = basename(process.execPath).toLowerCase()
-  if (process.env.TINKERBELLE_HOME_SELF_LSP === undefined && execBase !== 'bun' && execBase !== 'bun.exe')
+  if (manifest.supportsSelfLsp === true && process.env.TINKERBELLE_HOME_SELF_LSP === undefined && execBase !== 'bun' && execBase !== 'bun.exe')
     process.env.TINKERBELLE_HOME_SELF_LSP = '1'
 
   const realPaths = desktopAppPaths(manifest.appName)
@@ -353,6 +354,7 @@ export async function runHomeWebviewApp(options: RunHomeWebviewOptions): Promise
   mkdirSync(paths.dataDir, { recursive: true })
 
   let server: ReturnType<typeof Bun.serve> | undefined
+  let agentStarted = false
   try {
     const fetchHandler = async (request: Request): Promise<Response> => {
       const decision = gate.check(request)
@@ -373,13 +375,28 @@ export async function runHomeWebviewApp(options: RunHomeWebviewOptions): Promise
       }
 
       if (decision.allow === 'asset')
+        try {
         return serveView(request) ?? new Response('Not found', { status: 404, headers: SECURITY_HEADERS })
+      }
+      catch (error) {
+        console.error(`[agent] serveView ${request.method} ${new URL(request.url).pathname}: ${error instanceof Error ? error.stack ?? error.message : String(error)}`)
+        return new Response(JSON.stringify({ error: 'Internal Server Error' }), {
+          status: 500,
+          headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store', ...SECURITY_HEADERS },
+        })
+      }
 
       if (decision.allow === 'window')
         markReady()
 
       try {
         const pathname = new URL(request.url).pathname
+        if (!agentStarted && pathname.startsWith('/__tinkerbelle/')) {
+          return new Response(JSON.stringify({ error: 'TinkerBelle is still starting up.' }), {
+            status: 503,
+            headers: { 'content-type': 'application/json; charset=utf-8', 'retry-after': '1', 'cache-control': 'no-store', ...SECURITY_HEADERS },
+          })
+        }
         if (answerUpdate && pathname.startsWith('/__desktop/update')) {
           const csrfError = checkDesktopUpdateCsrf(request)
           if (csrfError)
@@ -408,7 +425,16 @@ export async function runHomeWebviewApp(options: RunHomeWebviewOptions): Promise
       if (decision.allow === 'public')
         return new Response('Not found', { status: 404, headers: SECURITY_HEADERS })
 
-      return serveView(request) ?? new Response('Not found', { status: 404, headers: SECURITY_HEADERS })
+      try {
+        return serveView(request) ?? new Response('Not found', { status: 404, headers: SECURITY_HEADERS })
+      }
+      catch (error) {
+        console.error(`[agent] serveView ${request.method} ${new URL(request.url).pathname}: ${error instanceof Error ? error.stack ?? error.message : String(error)}`)
+        return new Response(JSON.stringify({ error: 'Internal Server Error' }), {
+          status: 500,
+          headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store', ...SECURITY_HEADERS },
+        })
+      }
     }
 
     const desiredPort = smokeMode
@@ -448,6 +474,7 @@ export async function runHomeWebviewApp(options: RunHomeWebviewOptions): Promise
       ...(smokeMode ? { secrets: createMemorySecrets() } : {}),
       ...(updater ? { updater } : {}),
     } as never)
+    agentStarted = true
   }
   catch (error) {
     console.error(`${tag} could not start: ${error instanceof Error ? error.stack ?? error.message : String(error)}`)
@@ -491,7 +518,7 @@ export async function runHomeWebviewApp(options: RunHomeWebviewOptions): Promise
       const page = await fetch(`${origin}/`, { headers: { cookie, 'accept-encoding': 'gzip' } })
       const pageHtml = await page.text()
       if (page.status !== 200 || !pageHtml.includes('TinkerBelle'))
-        throw new Error(`index page check failed: status=${page.status} len=${pageHtml.length}`)
+        throw new Error(`index page check failed: status=${page.status} len=${pageHtml.length} body=${pageHtml.slice(0, 240)}`)
 
       const settingsPage = await fetch(`${origin}/settings`, { headers: { cookie, 'accept-encoding': 'gzip' } })
       if (settingsPage.status !== 200)

@@ -8,15 +8,17 @@ if ! command -v bun >/dev/null 2>&1; then
   exit 127
 fi
 
-# Resolve symlinks on $0 so installing via `ln -s .../bin/tinkerbelle /usr/local/bin/tinkerbelle` works.
+# Resolve symlinks on $0 (bounded at 40 hops to prevent loops) so installing via symlink works.
 SELF="$0"
-while [ -L "$SELF" ]; do
+HOPS=0
+while [ -L "$SELF" ] && [ "$HOPS" -lt 40 ]; do
   DIR=$(CDPATH= cd -- "$(dirname "$SELF")" && pwd)
   TARGET_LINK=$(readlink "$SELF")
   case "$TARGET_LINK" in
     /*) SELF="$TARGET_LINK" ;;
     *) SELF="$DIR/$TARGET_LINK" ;;
   esac
+  HOPS=$((HOPS + 1))
 done
 
 ROOT=$(CDPATH= cd -- "$(dirname "$SELF")/.." && pwd)
@@ -25,7 +27,6 @@ START=$(pwd)
 # Resolve relative path arguments against $START before switching to $ROOT,
 # while preserving flags (`-*`) and deep links (`*://*`) verbatim.
 set -- "$@"
-RESOLVED=""
 if [ "$#" -gt 0 ]; then
   i=0
   for arg in "$@"; do
@@ -33,7 +34,7 @@ if [ "$#" -gt 0 ]; then
       -*|*://*|/*) ;;
       ./*|../*) arg="$START/$arg" ;;
       *)
-        if [ -e "$START/$arg" ]; then
+        if [ -n "$arg" ] && [ -e "$START/$arg" ]; then
           arg="$START/$arg"
         fi
         ;;

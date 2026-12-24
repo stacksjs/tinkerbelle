@@ -1,12 +1,12 @@
 import { Buffer } from 'node:buffer'
 import { createHash } from 'node:crypto'
-import { gunzipSync } from 'node:zlib'
+import { gunzipSync, gzipSync } from 'node:zlib'
 
 const DESKTOP_CSP = [
   "default-src 'self'",
   "script-src 'self' 'unsafe-inline'",
   "style-src 'self' 'unsafe-inline'",
-  "img-src 'self' data: blob:",
+  "img-src 'self' data: blob: https:",
   "font-src 'self' data:",
   "connect-src 'self'",
   "frame-src 'self' blob: data:",
@@ -18,17 +18,18 @@ const DESKTOP_CSP = [
 ].join('; ')
 
 /**
- * Serves pre-gzipped desktop views embedded in the desktop bundle.
+ * Serves desktop views embedded in the desktop bundle.
  *
- * Views are gzipped at build time (level 9), cutting ~2 MB of static HTML/CSS/JS
- * down to ~280 KB inside the binary. When the webview sends `Accept-Encoding: gzip`
- * (always true for WebKit, WebView2, and WebKitGTK), the pre-compressed bytes are
- * returned directly with zero decompression overhead.
+ * Text views can be stored as raw UTF-8 (`text`) so the outer zstd-19 bundle
+ * compresses them in one pass without gzip-inside-zstd double compression,
+ * while lazily gzip-compressing on first request; binary/legacy assets can
+ * supply `gzipBase64`.
  */
 
 export interface EmbeddedGzipAsset {
   readonly contentType: string
-  readonly gzipBase64: string
+  readonly gzipBase64?: string
+  readonly text?: string
 }
 
 function acceptsGzip(header: string | null): boolean {
@@ -58,10 +59,11 @@ export function createCompressedViewsHandler(
   const rawCache = new Map<string, Uint8Array<ArrayBuffer>>()
   const etagCache = new Map<string, string>()
 
-  const getEtag = (key: string, base64: string): string => {
+  const getEtag = (key: string, asset: EmbeddedGzipAsset): string => {
     let etag = etagCache.get(key)
     if (!etag) {
-      etag = `"${createHash('sha256').update(base64).digest('hex').slice(0, 16)}"`
+      const source = asset.text !== undefined ? asset.text : (asset.gzipBase64 ?? '')
+      etag = `"${createHash('sha256').update(source).digest('hex').slice(0, 16)}"`
       etagCache.set(key, etag)
     }
     return etag
@@ -75,20 +77,24 @@ export function createCompressedViewsHandler(
     return out
   }
 
-  const getGz = (key: string, base64: string): Uint8Array<ArrayBuffer> => {
-    let bytes = gzCache.get(key)
+  const getRaw = (key: string, asset: EmbeddedGzipAsset): Uint8Array<ArrayBuffer> => {
+    let bytes = rawCache.get(key)
     if (!bytes) {
-      bytes = toArrayBufferView(Buffer.from(base64, 'base64'))
-      gzCache.set(key, bytes)
+      bytes = asset.text !== undefined
+        ? toArrayBufferView(Buffer.from(asset.text, 'utf8'))
+        : toArrayBufferView(gunzipSync(Buffer.from(asset.gzipBase64 ?? '', 'base64')))
+      rawCache.set(key, bytes)
     }
     return bytes
   }
 
-  const getRaw = (key: string, base64: string): Uint8Array<ArrayBuffer> => {
-    let bytes = rawCache.get(key)
+  const getGz = (key: string, asset: EmbeddedGzipAsset): Uint8Array<ArrayBuffer> => {
+    let bytes = gzCache.get(key)
     if (!bytes) {
-      bytes = toArrayBufferView(gunzipSync(getGz(key, base64)))
-      rawCache.set(key, bytes)
+      bytes = asset.gzipBase64 !== undefined
+        ? toArrayBufferView(Buffer.from(asset.gzipBase64, 'base64'))
+        : toArrayBufferView(gzipSync(getRaw(key, asset)))
+      gzCache.set(key, bytes)
     }
     return bytes
   }
@@ -117,7 +123,7 @@ export function createCompressedViewsHandler(
       if (!asset)
         continue
 
-      const etag = getEtag(candidate, asset.gzipBase64)
+      const etag = getEtag(candidate, asset)
       const headers = new Headers({
         'content-type': asset.contentType,
         'etag': etag,
@@ -143,13 +149,13 @@ export function createCompressedViewsHandler(
       }
 
       if (acceptsGzip(request.headers.get('accept-encoding'))) {
-        const bytes = getGz(candidate, asset.gzipBase64)
+        const bytes = getGz(candidate, asset)
         headers.set('content-encoding', 'gzip')
         headers.set('content-length', String(bytes.byteLength))
         return new Response(request.method === 'HEAD' ? null : bytes, { status: 200, headers })
       }
 
-      const bytes = getRaw(candidate, asset.gzipBase64)
+      const bytes = getRaw(candidate, asset)
       headers.set('content-length', String(bytes.byteLength))
       return new Response(request.method === 'HEAD' ? null : bytes, { status: 200, headers })
     }

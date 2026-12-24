@@ -253,13 +253,27 @@ export function factorDuplicateScopedScripts(html: string): string {
 }
 
 /**
- * Coalesce consecutive `<script ...>window.__stxComponentFactories[...](...)</script>`
- * tags (which STX emits once per component instance) into a single `<script>` block
- * so the browser parses one script tag instead of 100+.
+ * Strip dead `<script data-stx-router ...>` tags (and matching `/_stx/router.*.js`
+ * script tags) from desktop views that have no SPA router links, letting the
+ * asset pruner drop the unused ~76 KB router bundle cleanly.
+ */
+export function stripUnusedDesktopRouter(html: string): string {
+  if (/\bdata-stx-link\b|\bstx-navigate\b/.test(html))
+    return html
+  return html
+    .replace(/<script\b[^>]*\bdata-stx-router\b[^>]*>[\s\S]*?<\/script>/gi, '')
+    .replace(/<script\b[^>]*\bsrc=["']\/?_stx\/router\.[^"']+\.js["'][^>]*>\s*<\/script>/gi, '')
+}
+
+/**
+ * Coalesce all `<script ...>window.__stxComponentFactories[...](...)</script>`
+ * calls (excluding any script referencing `document.currentScript`) into a single
+ * `<script>` tag right before `</body>`, dropping `settings.html` from 160+ tags
+ * down to ~15 while preserving exact execution order.
  */
 export function coalesceComponentFactoryCalls(html: string): string {
   const tokenRe = /<script\b((?:[^>"']|"[^"]*"|'[^']*')*)>([\s\S]*?)<\/script>/gi
-  const matches: Array<{ start: number, end: number, attrs: string, call: string }> = []
+  const matches: Array<{ start: number, end: number, call: string }> = []
   let m: RegExpExecArray | null
   while ((m = tokenRe.exec(html)) !== null) {
     const attrs = m[1]!
@@ -268,34 +282,32 @@ export function coalesceComponentFactoryCalls(html: string): string {
     const trimmed = m[2]!.trim()
     if (!COMPONENT_FACTORY_CALL_RE.test(trimmed))
       continue
-    matches.push({ start: m.index, end: m.index + m[0].length, attrs, call: trimmed.replace(/;$/, '') })
+    if (trimmed.includes('currentScript'))
+      continue
+    matches.push({ start: m.index, end: m.index + m[0].length, call: trimmed.replace(/;$/, '') })
   }
   if (matches.length < 2)
     return html
 
-  let out = ''
+  let stripped = ''
   let cursor = 0
-  let i = 0
-  while (i < matches.length) {
-    let j = i
-    while (j + 1 < matches.length && /^\s*$/.test(html.slice(matches[j]!.end, matches[j + 1]!.start)))
-      j++
-    if (j > i) {
-      out += html.slice(cursor, matches[i]!.start)
-      const calls = matches.slice(i, j + 1).map(item => `${item.call};`).join('')
-      out += `<script data-stx-scoped data-stx-run="always" client>${calls}</script>`
-      cursor = matches[j]!.end
-    }
-    i = j + 1
+  for (const item of matches) {
+    stripped += html.slice(cursor, item.start)
+    cursor = item.end
   }
-  out += html.slice(cursor)
-  return out
+  stripped += html.slice(cursor)
+
+  const combined = `<script data-stx-scoped data-stx-run="always" client>${matches.map(item => `${item.call};`).join('')}</script>`
+  const bodyClose = stripped.lastIndexOf('</body>')
+  if (bodyClose !== -1)
+    return `${stripped.slice(0, bodyClose)}${combined}${stripped.slice(bodyClose)}`
+  return `${stripped}${combined}`
 }
 
 /**
- * Collapse inter-tag newline+indentation runs outside raw-text / preformatted
- * elements (`<pre>`, `<textarea>`, `<script>`, `<style>`). Inline spaces on
- * the same line are preserved untouched.
+ * Collapse inter-tag newline+indentation runs (including blank lines) outside
+ * raw-text / preformatted elements (`<pre>`, `<textarea>`, `<script>`, `<style>`).
+ * Inline spaces on the same line are preserved untouched.
  */
 export function minifyHtmlWhitespace(html: string): string {
   const preservedRe = /<(pre|textarea|script|style)\b[^>]*>[\s\S]*?<\/\1>/gi
@@ -303,43 +315,47 @@ export function minifyHtmlWhitespace(html: string): string {
   let last = 0
   let m: RegExpExecArray | null
   while ((m = preservedRe.exec(html)) !== null) {
-    out += html.slice(last, m.index).replace(/>[ \t]*\r?\n[ \t]*</g, '><')
+    out += html.slice(last, m.index).replace(/>(?:[ \t]*\r?\n[ \t]*)+</g, '><')
     out += m[0]
     last = m.index + m[0].length
   }
-  out += html.slice(last).replace(/>[ \t]*\r?\n[ \t]*</g, '><')
+  out += html.slice(last).replace(/>(?:[ \t]*\r?\n[ \t]*)+</g, '><')
   return out
 }
 
 const jsMinifier = typeof Bun !== 'undefined' && typeof Bun.Transpiler === 'function'
-  ? new Bun.Transpiler({ loader: 'js', minifyWhitespace: true })
+  ? new Bun.Transpiler({ loader: 'js', minifyWhitespace: true, deadCodeElimination: true })
   : null
 
 /**
- * Whitespace-minify inline JS `<script>` tags without mangling identifiers
- * needed by STX runtime, escaping `</script` inside strings as `<\/script`
- * so large scripts (like `index.html`) minify safely.
+ * Validate and whitespace-minify every executable inline `<script>` tag.
+ * Fails closed (throws) if `Bun.Transpiler` rejects any script so broken
+ * template interpolations (such as `${ {{ ... }} }`) can never ship silently.
  */
-export function minifyInlineScripts(html: string): string {
+export function minifyInlineScripts(html: string, sourceName = 'inline-script'): string {
   if (!jsMinifier)
     return html
+  let scriptIndex = 0
   return html.replace(SCRIPT_TAG_RE, (full, attrs: string, code: string) => {
     if (!isExecutableJsScript(attrs))
       return full
     const trimmed = code.trim()
-    if (trimmed.length < 64)
+    if (!trimmed)
       return full
+    scriptIndex++
+    let minified: string
     try {
-      const minified = jsMinifier
+      minified = jsMinifier
         .transformSync(trimmed)
         .trim()
         .replace(/(<)\/(script\b)/gi, '$1\\/$2')
-      if (minified.length > 0 && minified.length < code.length)
-        return `<script${attrs}>${minified}</script>`
     }
-    catch {
-      // Preserve original script verbatim if transpiler rejects non-standard syntax.
+    catch (error) {
+      const preview = trimmed.slice(0, 160).replace(/\s+/g, ' ')
+      throw new Error(`Invalid JavaScript in ${sourceName} <script #${scriptIndex}>: ${error instanceof Error ? error.message : String(error)}\n  snippet: ${preview}`)
     }
+    if (trimmed.length >= 64 && minified.length > 0 && minified.length < code.length)
+      return `<script${attrs}>${minified}</script>`
     return full
   })
 }
@@ -370,10 +386,11 @@ export function optimizeDesktopViews(outDir: string): { removedFiles: string[], 
       allFiles.push(file)
       if (entry.endsWith('.html')) {
         const before = readFileSync(file, 'utf8')
-        let after = deduplicateHtmlStyles(before)
+        let after = stripUnusedDesktopRouter(before)
+        after = deduplicateHtmlStyles(after)
         after = factorDuplicateScopedScripts(after)
         after = coalesceComponentFactoryCalls(after)
-        after = minifyInlineScripts(after)
+        after = minifyInlineScripts(after, relative(outDir, file))
         after = minifyHtmlWhitespace(after)
         if (after.length < before.length) {
           writeFileSync(file, after)

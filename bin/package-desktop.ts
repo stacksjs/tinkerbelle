@@ -51,8 +51,9 @@ for (const platform of ['windows', 'linux', 'macos']) {
 
 let failed = false
 const outDir = typeof config.outDir === 'string' && config.outDir ? config.outDir : join(directory, 'packages')
+const targetArch = typeof config.arch === 'string' && config.arch ? config.arch : process.arch
 const baseName = config.name && config.version
-  ? `${String(config.name).replace(/[^\w.-]+/g, '-')}-${config.version}-win32-x64`
+  ? `${String(config.name).replace(/[^\w.-]+/g, '-')}-${config.version}-${process.platform}-${targetArch}`
   : ''
 
 try {
