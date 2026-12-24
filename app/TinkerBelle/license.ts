@@ -43,7 +43,7 @@ export interface Entitlements {
 }
 
 interface LicenseClient {
-  activate: (key: string, device: { id: string, name?: string, platform?: string, appVersion?: string }) => Promise<{ ok: true, standing: Standing } | { ok: false, reason: string, message: string, devices?: Array<{ name: string | null, platform: string | null, lastSeenAt: string | null }> }>
+  activate: (key: string, device: { id: string, name?: string, platform?: string, appVersion?: string, email?: string }) => Promise<{ ok: true, standing: Standing } | { ok: false, reason: string, message: string, devices?: Array<{ name: string | null, platform: string | null, lastSeenAt: string | null }> }>
   standing: () => Promise<Standing>
   release: (options?: { localOnly?: boolean }) => Promise<{ ok?: boolean, message?: string } | unknown>
 }
@@ -78,19 +78,53 @@ export class Licensing {
   private cached: { at: number, ttlMs: number, value: Entitlements } | undefined
   private lastVerifiedStanding: Standing | null = null
   private inflightEntitlements: Promise<Entitlements> | undefined
+  private mutationChain: Promise<unknown> = Promise.resolve()
   private generation = 0
 
   constructor(private store: Store, private secrets: SecretStore, private options: LicensingOptions = {}) {}
 
-  /** A random id made once for this install. Only its hash is ever sent. */
+  private serializeMutation<T>(fn: () => Promise<T>): Promise<T> {
+    const run = this.mutationChain.then(fn, fn)
+    this.mutationChain = run.then(() => undefined, () => undefined)
+    return run
+  }
+
+  private bumpGeneration(): void {
+    this.generation++
+    this.cached = undefined
+    this.inflightEntitlements = undefined
+  }
+
+  /** A random id made once for this install, mirrored to the OS keychain so DB resets don't burn a device slot. */
   deviceId(): string {
     const raw = this.store.setting<unknown>('device.id', '')
     let id = typeof raw === 'string' && raw.trim().length >= 8 ? raw.trim() : ''
     if (!id) {
       id = crypto.randomUUID()
       this.store.setSetting('device.id', id)
+      void this.secrets.set('license.deviceId', id).catch(() => {})
     }
     return id
+  }
+
+  private async resolveDeviceId(): Promise<string> {
+    const raw = this.store.setting<unknown>('device.id', '')
+    const stored = typeof raw === 'string' && raw.trim().length >= 8 ? raw.trim() : ''
+    if (stored) {
+      void this.secrets.set('license.deviceId', stored).catch(() => {})
+      return stored
+    }
+    try {
+      const mirrored = (await this.secrets.get('license.deviceId'))?.trim() ?? ''
+      if (mirrored.length >= 8) {
+        this.store.setSetting('device.id', mirrored)
+        return mirrored
+      }
+    }
+    catch {
+      // Fall back to generating a new id below.
+    }
+    return this.deviceId()
   }
 
   private keys(): Record<string, string> {
@@ -132,7 +166,7 @@ export class Licensing {
     if (!fresh && this.inflightEntitlements)
       return this.inflightEntitlements
     if (fresh)
-      this.generation++
+      this.bumpGeneration()
     const myGen = this.generation
     const work = (async () => {
       const base = { version: VERSION, buildDate: this.options.buildDate ?? BUILD_DATE, site: SITE }
@@ -149,8 +183,18 @@ export class Licensing {
       }
       catch (error) {
         transientError = error instanceof Error ? error.message : 'Could not check license status.'
-        // Preserve previously verified offline standing on transient errors rather than locking out Pro users for 60s.
-        standing = this.lastVerifiedStanding ? { ...this.lastVerifiedStanding, offline: true } : null
+        // Preserve previously verified offline standing on transient errors ONLY if it has not expired locally.
+        const fallback = this.lastVerifiedStanding
+        const now = Date.now()
+        const expired = Boolean(fallback?.expiresAt && Number.isFinite(Date.parse(fallback.expiresAt)) && Date.parse(fallback.expiresAt) <= now)
+        const checkOverdue = Boolean(fallback?.checkBy && Number.isFinite(Date.parse(fallback.checkBy)) && Date.parse(fallback.checkBy) <= now)
+        if (fallback && !expired && !checkOverdue) {
+          standing = { ...fallback, offline: true }
+        }
+        else {
+          this.lastVerifiedStanding = null
+          standing = null
+        }
       }
       const openBeta = this.options.openBeta ?? PRO_OPEN_BETA
       const value: Entitlements = standing?.pro
@@ -178,69 +222,79 @@ export class Licensing {
       throw new ProRequired(feature)
   }
 
-  async activate(key: string): Promise<{ ok: true, entitlements: Entitlements } | { ok: false, reason: string, message: string, devices?: unknown[] }> {
-    let client: LicenseClient | null
-    try {
-      client = await this.load()
-    }
-    catch (error) {
-      return { ok: false, reason: 'unavailable', message: error instanceof Error ? error.message : 'Could not initialize the license client.' }
-    }
-    if (!client) {
-      const openBeta = this.options.openBeta ?? PRO_OPEN_BETA
-      return {
-        ok: false,
-        reason: 'not-open',
-        message: openBeta
-          ? 'Licenses are not on sale yet. Every feature is open during the beta.'
-          : 'License activation is not configured in this build.',
+  async activate(key: string, email?: string): Promise<{ ok: true, entitlements: Entitlements } | { ok: false, reason: string, message: string, devices?: unknown[] }> {
+    return this.serializeMutation(async () => {
+      let client: LicenseClient | null
+      try {
+        client = await this.load()
       }
-    }
-    const trimmed = key.trim()
-    if (!trimmed)
-      return { ok: false, reason: 'empty', message: 'Enter your license key.' }
-    try {
-      const result = await client.activate(trimmed, { id: this.deviceId(), name: hostname(), platform: process.platform, appVersion: VERSION })
-      this.generation++
-      this.cached = undefined
-      if (!result.ok)
-        return result
-      return { ok: true, entitlements: await this.entitlements(true) }
-    }
-    catch (error) {
-      return { ok: false, reason: 'network', message: error instanceof Error ? error.message : 'Could not reach the license server.' }
-    }
+      catch (error) {
+        return { ok: false, reason: 'unavailable', message: error instanceof Error ? error.message : 'Could not initialize the license client.' }
+      }
+      if (!client) {
+        const openBeta = this.options.openBeta ?? PRO_OPEN_BETA
+        return {
+          ok: false,
+          reason: 'not-open',
+          message: openBeta
+            ? 'Licenses are not on sale yet. Every feature is open during the beta.'
+            : 'License activation is not configured in this build.',
+        }
+      }
+      const trimmed = key.trim()
+      if (!trimmed)
+        return { ok: false, reason: 'empty', message: 'Enter your license key.' }
+      const cleanEmail = typeof email === 'string' && email.trim() ? email.trim() : undefined
+      try {
+        const deviceId = await this.resolveDeviceId()
+        const result = await client.activate(trimmed, {
+          id: deviceId,
+          name: hostname(),
+          platform: process.platform,
+          appVersion: VERSION,
+          ...(cleanEmail ? { email: cleanEmail } : {}),
+        })
+        this.bumpGeneration()
+        if (!result.ok)
+          return result
+        return { ok: true, entitlements: await this.entitlements(true) }
+      }
+      catch (error) {
+        return { ok: false, reason: 'network', message: error instanceof Error ? error.message : 'Could not reach the license server.' }
+      }
+    })
   }
 
   /** Give this device's slot back, so the license can be used on another one. */
   async release(options: { localOnly?: boolean } = {}): Promise<Entitlements> {
-    let releaseError: string | undefined
-    try {
-      const client = await this.load()
-      const outcome = await client?.release(options.localOnly ? { localOnly: true } : undefined)
-      if (outcome && typeof outcome === 'object' && 'ok' in outcome && (outcome as { ok?: unknown }).ok === false) {
-        const msg = (outcome as { message?: unknown }).message
-        releaseError = typeof msg === 'string' && msg ? msg : 'Could not release this device on the license server.'
+    return this.serializeMutation(async () => {
+      let releaseError: string | undefined
+      try {
+        const client = await this.load()
+        const outcome = await client?.release(options.localOnly ? { localOnly: true } : undefined)
+        if (outcome && typeof outcome === 'object' && 'ok' in outcome && (outcome as { ok?: unknown }).ok === false) {
+          const msg = (outcome as { message?: unknown }).message
+          releaseError = typeof msg === 'string' && msg ? msg : 'Could not release this device on the license server.'
+        }
+        if (options.localOnly && releaseError) {
+          // Fallback for older `@stacksjs/commerce` builds without `localOnly` support: clear keychain directly when requested.
+          await this.secrets.delete('license.license').catch(() => {})
+          releaseError = undefined
+        }
       }
-      if (options.localOnly && releaseError) {
-        // Fallback for older `@stacksjs/commerce` builds without `localOnly` support: clear keychain directly when requested.
-        await this.secrets.delete('license.license').catch(() => {})
-        releaseError = undefined
+      catch (error) {
+        if (options.localOnly) {
+          await this.secrets.delete('license.license').catch(() => {})
+        }
+        else {
+          releaseError = error instanceof Error ? error.message : 'Could not release this device on the license server.'
+        }
       }
-    }
-    catch (error) {
-      if (options.localOnly) {
-        await this.secrets.delete('license.license').catch(() => {})
-      }
-      else {
-        releaseError = error instanceof Error ? error.message : 'Could not release this device on the license server.'
-      }
-    }
-    this.generation++
-    if (!releaseError)
-      this.lastVerifiedStanding = null
-    this.cached = undefined
-    const next = await this.entitlements(true)
-    return releaseError ? { ...next, error: releaseError } : next
+      if (!releaseError)
+        this.lastVerifiedStanding = null
+      this.bumpGeneration()
+      const next = await this.entitlements(true)
+      return releaseError ? { ...next, error: releaseError } : next
+    })
   }
 }

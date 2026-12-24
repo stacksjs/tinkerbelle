@@ -1,10 +1,11 @@
 import type { Subprocess } from 'bun'
 import type { TinkerCompletionItem } from './protocol'
 import { existsSync } from 'node:fs'
-import { basename, dirname, join } from 'node:path'
+import { basename, dirname, join, resolve } from 'node:path'
 import process from 'node:process'
-import { pathToFileURL } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import { ownEnvKeys, sessionEnvironment } from './environment'
+import { killProcessTree } from './process'
 import { SETTLED_DECLARATION, type TypeView, typeView } from './type-view'
 
 /**
@@ -150,7 +151,8 @@ export function findLanguageServer(
     return { binary: override, args: [...HOME_LSP_ARGS] }
 
   const execName = basename(execPath).toLowerCase()
-  if (env.TINKERBELLE_HOME_SELF_LSP === '1' || execName === 'home' || execName === 'home.exe') {
+  const isSlimHomeApp = typeof Bun !== 'undefined' && typeof Bun.revision === 'string' && Bun.revision.startsWith('home-app')
+  if ((env.TINKERBELLE_HOME_SELF_LSP === '1' && !isSlimHomeApp) || execName === 'home' || execName === 'home.exe') {
     if (existsSync(execPath))
       return { binary: execPath, args: [...HOME_LSP_ARGS], env: { HOME_BE_TOOL: '1' } }
   }
@@ -230,14 +232,41 @@ export class LanguageService {
   private closed = false
   private sessionDecls = ''
   readonly uri: string
+  private readonly formatUri: string
+  private readonly docFsPath: string
 
   get running(): boolean {
     return !this.closed
   }
 
-  /** Update synthesized `declare var ...` declarations for live session variables. */
+  /**
+   * Update synthesized declarations for live session variables (placed inside `declare global { ... }`).
+   * Strips leading `declare ` (illegal inside `declare global`) and rejects unsafe/unbalanced lines.
+   */
   setSessionDeclarations(declarations: string): void {
-    this.sessionDecls = declarations.trim()
+    const safeLines: string[] = []
+    for (const rawLine of declarations.split(/\r?\n/)) {
+      const trimmed = rawLine.trim().replace(/^declare\s+/, '')
+      if (!trimmed)
+        continue
+      if (trimmed.includes('{') || trimmed.includes('}'))
+        continue
+      if (/^(?:var|let|const)\s+[A-Za-z_$][\w$]*\s*:\s*[\w$<>\[\].,|&\s?]+;?$/.test(trimmed))
+        safeLines.push(`  ${trimmed}`)
+    }
+    this.sessionDecls = safeLines.join('\n')
+  }
+
+  private sameUri(candidate: string): boolean {
+    if (candidate === this.uri)
+      return true
+    try {
+      const a = resolve(fileURLToPath(candidate))
+      return process.platform === 'win32' ? a.toLowerCase() === this.docFsPath.toLowerCase() : a === this.docFsPath
+    }
+    catch {
+      return false
+    }
   }
 
   constructor(readonly root: string, server: string | LanguageServerSpec, document = 'app/__tinkerbelle_scratch__.ts') {
@@ -245,7 +274,9 @@ export class LanguageService {
       ? { binary: server, args: [...HOME_LSP_ARGS] }
       : server
     const rootUri = pathToFileURL(root).href
-    this.uri = pathToFileURL(join(root, document)).href
+    this.docFsPath = resolve(join(root, document))
+    this.uri = pathToFileURL(this.docFsPath).href
+    this.formatUri = pathToFileURL(resolve(join(root, document.replace(/\.ts$/, '.format.ts')))).href
     const baseEnv = sessionEnvironment(ownEnvKeys())
     // Ignore stderr so a verbose LSP server can never fill the 64 KB pipe buffer and deadlock.
     this.proc = Bun.spawn([spec.binary, ...spec.args], {
@@ -609,28 +640,40 @@ export class LanguageService {
     })
   }
 
-  /** Format the scratch buffer using Home LSP `textDocument/formatting`. */
+  /** Format the scratch buffer using Home LSP `textDocument/formatting` on a clean virtual URI without `typeView`/`SESSION_GLOBALS`. */
   formatting(text: string, options: { tabSize?: number, insertSpaces?: boolean } = {}, signal?: AbortSignal): Promise<Array<{ range: { start: Position, end: Position }, newText: string }>> {
     return this.enqueue(async () => {
       if (signal?.aborted) return []
-      // Sync raw text (no typeView wrapping) for formatting edits when possible, or map back via view.
-      const view = await this.sync(text)
-      const edits = await this.request('textDocument/formatting', {
-        textDocument: { uri: this.uri },
-        options: { tabSize: options.tabSize ?? 2, insertSpaces: options.insertSpaces !== false },
-      }, 10_000, signal) as Array<{ range?: { start?: { line: number, character: number }, end?: { line: number, character: number } }, newText?: string }> | null
-      if (!Array.isArray(edits))
-        return []
-      const lines = view.text.split('\n').length
-      return edits
-        .filter(e => e?.range?.start && e?.range?.end && e.range.start.line < lines && typeof e.newText === 'string')
-        .map(e => ({
-          range: {
-            start: view.toSource({ line: e.range!.start!.line, column: e.range!.start!.character }),
-            end: view.toSource({ line: Math.min(e.range!.end!.line, lines - 1), column: e.range!.end!.character }),
-          },
-          newText: e.newText!,
-        }))
+      await this.ready
+      const normalized = text.includes('\r') ? text.replace(/\r\n?/g, '\n') : text
+      const rawLines = normalized.split('\n')
+      const lineCount = rawLines.length
+      const clampRaw = (line: number, character: number): Position => {
+        const clampedLine = Math.max(0, Math.min(line, Math.max(0, lineCount - 1)))
+        const maxCol = rawLines[clampedLine]?.length ?? 0
+        return { line: clampedLine, column: line >= lineCount ? maxCol : Math.max(0, Math.min(character, maxCol)) }
+      }
+      this.notify('textDocument/didOpen', { textDocument: { uri: this.formatUri, languageId: 'typescript', version: ++this.version, text: normalized } })
+      try {
+        const edits = await this.request('textDocument/formatting', {
+          textDocument: { uri: this.formatUri },
+          options: { tabSize: options.tabSize ?? 2, insertSpaces: options.insertSpaces !== false },
+        }, 10_000, signal) as Array<{ range?: { start?: { line: number, character: number }, end?: { line: number, character: number } }, newText?: string }> | null
+        if (!Array.isArray(edits))
+          return []
+        return edits
+          .filter(e => e?.range?.start && e?.range?.end && e.range.start.line < lineCount && typeof e.newText === 'string')
+          .map(e => ({
+            range: {
+              start: clampRaw(e.range!.start!.line, e.range!.start!.character),
+              end: clampRaw(e.range!.end!.line, e.range!.end!.character),
+            },
+            newText: e.newText!,
+          }))
+      }
+      finally {
+        this.notify('textDocument/didClose', { textDocument: { uri: this.formatUri } })
+      }
     })
   }
 
@@ -643,35 +686,98 @@ export class LanguageService {
       const list = Array.isArray(res) ? res : (res ? [res] : [])
       return list
         .filter((item: any) => typeof item?.uri === 'string' && item?.range?.start && item?.range?.end)
-        .map((item: any) => ({
-          uri: item.uri,
-          range: {
-            start: item.uri === this.uri ? view.toSource({ line: item.range.start.line, column: item.range.start.character }) : { line: item.range.start.line, column: item.range.start.character },
-            end: item.uri === this.uri ? view.toSource({ line: item.range.end.line, column: item.range.end.character }) : { line: item.range.end.line, column: item.range.end.character },
-          },
-        }))
+        .map((item: any) => {
+          const isSelf = this.sameUri(item.uri)
+          return {
+            uri: item.uri,
+            range: {
+              start: isSelf ? view.toSource({ line: item.range.start.line, column: item.range.start.character }) : { line: item.range.start.line, column: item.range.start.character },
+              end: isSelf ? view.toSource({ line: item.range.end.line, column: item.range.end.character }) : { line: item.range.end.line, column: item.range.end.character },
+            },
+          }
+        })
     })
   }
 
-  /** Fetch quick fixes / code actions (`textDocument/codeAction`). */
-  codeActions(text: string, from: Position, to: Position, signal?: AbortSignal): Promise<Array<{ title: string, kind?: string, edit?: unknown }>> {
+  /** Fetch quick fixes / code actions (`textDocument/codeAction`), remapping self-document edits to source coordinates. */
+  codeActions(
+    text: string,
+    from: Position,
+    to: Position,
+    signal?: AbortSignal,
+    diagnostics: Diagnostic[] = [],
+  ): Promise<Array<{ title: string, kind?: string, edits: Array<{ start: Position, end: Position, newText: string }>, edit?: unknown }>> {
     return this.enqueue(async () => {
       if (signal?.aborted) return []
       const view = await this.sync(text, from.line)
+      const rawLines = view.text.split('\n')
+      const lineCount = rawLines.length
+      const clampEditPos = (line: number, character: number): Position => {
+        if (line >= lineCount)
+          return view.toSource({ line: Math.max(0, lineCount - 1), column: rawLines[Math.max(0, lineCount - 1)]?.length ?? 0 })
+        return view.toSource({ line: Math.max(0, line), column: Math.max(0, character) })
+      }
+      const lspDiags = diagnostics
+        .filter(d => d.to.line >= from.line && d.from.line <= to.line)
+        .map(d => ({
+          range: { start: this.viewPosition(view, d.from), end: this.viewPosition(view, d.to) },
+          severity: d.severity === 'error' ? 1 : d.severity === 'warning' ? 2 : 3,
+          message: d.message,
+        }))
       const res = await this.request('textDocument/codeAction', {
         textDocument: { uri: this.uri },
         range: { start: this.viewPosition(view, from), end: this.viewPosition(view, to) },
-        context: { diagnostics: [] },
+        context: { diagnostics: lspDiags },
       }, 10_000, signal) as any[] | null
       if (!Array.isArray(res))
         return []
       return res
         .filter(item => item && typeof item.title === 'string')
-        .map(item => ({ title: item.title, ...(item.kind ? { kind: item.kind } : {}), ...(item.edit ? { edit: item.edit } : {}) }))
+        .map((item) => {
+          const mappedEdits: Array<{ start: Position, end: Position, newText: string }> = []
+          const rawChanges = item.edit?.changes
+          if (rawChanges && typeof rawChanges === 'object') {
+            for (const [uri, list] of Object.entries(rawChanges as Record<string, any[]>)) {
+              if (!this.sameUri(uri) || !Array.isArray(list))
+                continue
+              for (const e of list) {
+                if (!e?.range?.start || !e?.range?.end || typeof e.newText !== 'string' || e.range.start.line >= lineCount)
+                  continue
+                mappedEdits.push({
+                  start: clampEditPos(e.range.start.line, e.range.start.character),
+                  end: clampEditPos(e.range.end.line, e.range.end.character),
+                  newText: e.newText,
+                })
+              }
+            }
+          }
+          const docChanges = item.edit?.documentChanges
+          if (Array.isArray(docChanges)) {
+            for (const dc of docChanges) {
+              if (!dc?.textDocument?.uri || !this.sameUri(dc.textDocument.uri) || !Array.isArray(dc.edits))
+                continue
+              for (const e of dc.edits) {
+                if (!e?.range?.start || !e?.range?.end || typeof e.newText !== 'string' || e.range.start.line >= lineCount)
+                  continue
+                mappedEdits.push({
+                  start: clampEditPos(e.range.start.line, e.range.start.character),
+                  end: clampEditPos(e.range.end.line, e.range.end.character),
+                  newText: e.newText,
+                })
+              }
+            }
+          }
+          return {
+            title: item.title,
+            ...(item.kind ? { kind: item.kind } : {}),
+            edits: mappedEdits,
+            ...(item.edit ? { edit: item.edit } : {}),
+          }
+        })
     })
   }
 
-  /** Fetch inlay hints (`textDocument/inlayHint`). */
+  /** Fetch inlay hints (`textDocument/inlayHint`), omitting synthetic `__tinkerSettled` wrapper hints. */
   inlayHints(text: string, signal?: AbortSignal): Promise<Array<{ position: Position, label: string, kind?: number }>> {
     return this.enqueue(async () => {
       if (signal?.aborted) return []
@@ -690,11 +796,12 @@ export class LanguageService {
           label: typeof item.label === 'string' ? item.label : Array.isArray(item.label) ? item.label.map((p: any) => p?.value ?? '').join('') : String(item.label ?? ''),
           ...(typeof item.kind === 'number' ? { kind: item.kind } : {}),
         }))
+        .filter(item => !item.label.includes('__tinkerSettled') && !/^\s*value\s*:\s*$/.test(item.label))
     })
   }
 
-  /** Fetch document symbols (`textDocument/documentSymbol`). */
-  documentSymbols(text: string, signal?: AbortSignal): Promise<Array<{ name: string, kind: number, line: number, column: number }>> {
+  /** Fetch document symbols (`textDocument/documentSymbol`), recursively flattening nested `children`. */
+  documentSymbols(text: string, signal?: AbortSignal): Promise<Array<{ name: string, kind: number, line: number, column: number, parent?: string }>> {
     return this.enqueue(async () => {
       if (signal?.aborted) return []
       const view = await this.sync(text)
@@ -702,35 +809,63 @@ export class LanguageService {
       const res = await this.request('textDocument/documentSymbol', { textDocument: { uri: this.uri } }, 10_000, signal) as any[] | null
       if (!Array.isArray(res))
         return []
-      return res
-        .filter(item => item && typeof item.name === 'string' && (item.range?.start?.line ?? item.location?.range?.start?.line ?? lines) < lines)
-        .map((item) => {
-          const start = item.selectionRange?.start ?? item.range?.start ?? item.location?.range?.start ?? { line: 0, character: 0 }
+      const out: Array<{ name: string, kind: number, line: number, column: number, parent?: string }> = []
+      const visit = (items: any[], parent?: string): void => {
+        for (const item of items) {
+          if (!item || typeof item.name !== 'string')
+            continue
+          const start = item.selectionRange?.start ?? item.range?.start ?? item.location?.range?.start
+          if (!start || start.line >= lines)
+            continue
           const mapped = view.toSource({ line: start.line, column: start.character })
-          return { name: item.name, kind: Number(item.kind) || 0, line: mapped.line, column: mapped.column }
-        })
+          out.push({ name: item.name, kind: Number(item.kind) || 0, line: mapped.line, column: mapped.column, ...(parent ? { parent } : {}) })
+          if (Array.isArray(item.children) && item.children.length)
+            visit(item.children, item.name)
+        }
+      }
+      visit(res)
+      return out
     })
   }
 
-  /** Rename symbol in buffer (`textDocument/rename`). */
+  /** Rename symbol in buffer (`textDocument/rename`), supporting both `changes` and `documentChanges`. */
   rename(text: string, at: Position, newName: string, signal?: AbortSignal): Promise<Array<{ start: Position, end: Position, newText: string }>> {
     return this.enqueue(async () => {
       if (signal?.aborted) return []
       const view = await this.sync(text, at.line)
-      const lines = view.text.split('\n').length
+      const rawLines = view.text.split('\n')
+      const lineCount = rawLines.length
+      const clampPos = (line: number, character: number): Position => {
+        if (line >= lineCount)
+          return view.toSource({ line: Math.max(0, lineCount - 1), column: rawLines[Math.max(0, lineCount - 1)]?.length ?? 0 })
+        return view.toSource({ line: Math.max(0, line), column: Math.max(0, character) })
+      }
       const res = await this.request('textDocument/rename', {
         textDocument: { uri: this.uri },
         position: this.viewPosition(view, at),
         newName,
-      }, 10_000, signal) as { changes?: Record<string, Array<{ range: { start: { line: number, character: number }, end: { line: number, character: number } }, newText: string }>> } | null
-      const edits = res?.changes?.[this.uri]
-      if (!Array.isArray(edits))
-        return []
-      return edits
-        .filter(e => e?.range?.start && e.range.start.line < lines)
+      }, 10_000, signal) as {
+        changes?: Record<string, Array<{ range: { start: { line: number, character: number }, end: { line: number, character: number } }, newText: string }>>
+        documentChanges?: Array<{ textDocument?: { uri?: string }, edits?: Array<{ range: { start: { line: number, character: number }, end: { line: number, character: number } }, newText: string }> }>
+      } | null
+      const collected: Array<{ range: { start: { line: number, character: number }, end: { line: number, character: number } }, newText: string }> = []
+      if (res?.changes && typeof res.changes === 'object') {
+        for (const [uri, list] of Object.entries(res.changes)) {
+          if (this.sameUri(uri) && Array.isArray(list))
+            collected.push(...list)
+        }
+      }
+      if (Array.isArray(res?.documentChanges)) {
+        for (const dc of res.documentChanges) {
+          if (dc?.textDocument?.uri && this.sameUri(dc.textDocument.uri) && Array.isArray(dc.edits))
+            collected.push(...dc.edits)
+        }
+      }
+      return collected
+        .filter(e => e?.range?.start && e?.range?.end && e.range.start.line < lineCount && typeof e.newText === 'string')
         .map(e => ({
-          start: view.toSource({ line: e.range.start.line, column: e.range.start.character }),
-          end: view.toSource({ line: Math.min(e.range.end.line, lines - 1), column: e.range.end.character }),
+          start: clampPos(e.range.start.line, e.range.start.character),
+          end: clampPos(e.range.end.line, e.range.end.character),
           newText: e.newText,
         }))
     })
@@ -762,20 +897,10 @@ export class LanguageService {
       // Pipe already closed.
     }
     const softKill = setTimeout(() => {
-      try {
-        this.proc.kill()
-      }
-      catch {
-        // Already exited.
-      }
+      killProcessTree(this.proc, 'SIGTERM')
     }, 150)
     const forceKill = setTimeout(() => {
-      try {
-        this.proc.kill('SIGKILL')
-      }
-      catch {
-        // Already exited.
-      }
+      killProcessTree(this.proc, 'SIGKILL')
     }, 1000)
     softKill.unref?.()
     forceKill.unref?.()

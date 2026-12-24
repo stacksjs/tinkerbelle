@@ -72,12 +72,27 @@ function apply(text: string, edits: ReadonlyArray<{ at: number, text: string }>)
 
 function closeOpenDelimiters(text: string): string {
   const stack: string[] = []
+  // Track template-literal interpolation brace depths so `${ foo({` resumes the template after `}`.
+  const templateBraceDepths: number[] = []
   let inSingle = false
   let inDouble = false
   let inTemplate = false
+  let inRegex = false
+  let inRegexClass = false
   let inLineComment = false
   let inBlockComment = false
   let escaped = false
+  let lastNonWs = ''
+  let lastIdent = ''
+
+  const regexCanFollow = (): boolean => {
+    if (!lastNonWs)
+      return true
+    if ('([{=,:;!?&|+-*%^~<>'.includes(lastNonWs))
+      return true
+    return ['return', 'case', 'throw', 'typeof', 'void', 'delete', 'in', 'instanceof', 'of', 'await', 'yield', 'new', 'else', 'do'].includes(lastIdent)
+  }
+
   for (let i = 0; i < text.length; i++) {
     const ch = text[i]!
     const next = text[i + 1]
@@ -92,7 +107,7 @@ function closeOpenDelimiters(text: string): string {
       }
       continue
     }
-    if (inSingle || inDouble || inTemplate) {
+    if (inRegex) {
       if (escaped) {
         escaped = false
         continue
@@ -101,9 +116,70 @@ function closeOpenDelimiters(text: string): string {
         escaped = true
         continue
       }
-      if (inSingle && ch === '\'') inSingle = false
-      else if (inDouble && ch === '"') inDouble = false
-      else if (inTemplate && ch === '`') inTemplate = false
+      if (ch === '\n') {
+        inRegex = false
+        inRegexClass = false
+        continue
+      }
+      if (ch === '[') {
+        inRegexClass = true
+        continue
+      }
+      if (ch === ']') {
+        inRegexClass = false
+        continue
+      }
+      if (ch === '/' && !inRegexClass) {
+        inRegex = false
+        lastNonWs = '/'
+        lastIdent = ''
+      }
+      continue
+    }
+    if (inSingle || inDouble) {
+      if (escaped) {
+        escaped = false
+        continue
+      }
+      if (ch === '\\') {
+        escaped = true
+        continue
+      }
+      if (inSingle && ch === '\'') {
+        inSingle = false
+        lastNonWs = '\''
+        lastIdent = ''
+      }
+      else if (inDouble && ch === '"') {
+        inDouble = false
+        lastNonWs = '"'
+        lastIdent = ''
+      }
+      continue
+    }
+    if (inTemplate) {
+      if (escaped) {
+        escaped = false
+        continue
+      }
+      if (ch === '\\') {
+        escaped = true
+        continue
+      }
+      if (ch === '$' && next === '{') {
+        inTemplate = false
+        stack.push('}')
+        templateBraceDepths.push(stack.length)
+        lastNonWs = '{'
+        lastIdent = ''
+        i++
+        continue
+      }
+      if (ch === '`') {
+        inTemplate = false
+        lastNonWs = '`'
+        lastIdent = ''
+      }
       continue
     }
     if (ch === '/' && next === '/') {
@@ -116,15 +192,150 @@ function closeOpenDelimiters(text: string): string {
       i++
       continue
     }
+    if (ch === '/' && regexCanFollow()) {
+      inRegex = true
+      inRegexClass = false
+      continue
+    }
     if (ch === '\'') { inSingle = true; continue }
     if (ch === '"') { inDouble = true; continue }
     if (ch === '`') { inTemplate = true; continue }
-    if (ch === '{') stack.push('}')
-    else if (ch === '(') stack.push(')')
-    else if (ch === '[') stack.push(']')
-    else if ((ch === '}' || ch === ')' || ch === ']') && stack.at(-1) === ch) stack.pop()
+    if (ch === '{') {
+      stack.push('}')
+      lastNonWs = ch
+      lastIdent = ''
+      continue
+    }
+    if (ch === '(') {
+      stack.push(')')
+      lastNonWs = ch
+      lastIdent = ''
+      continue
+    }
+    if (ch === '[') {
+      stack.push(']')
+      lastNonWs = ch
+      lastIdent = ''
+      continue
+    }
+    if ((ch === '}' || ch === ')' || ch === ']') && stack.at(-1) === ch) {
+      const depthBeforePop = stack.length
+      stack.pop()
+      lastNonWs = ch
+      lastIdent = ''
+      if (ch === '}' && templateBraceDepths.at(-1) === depthBeforePop) {
+        templateBraceDepths.pop()
+        inTemplate = true
+      }
+      continue
+    }
+    if (/[A-Za-z_$]/.test(ch)) {
+      let j = i + 1
+      while (j < text.length && /[\w$]/.test(text[j]!)) j++
+      lastIdent = text.slice(i, j)
+      lastNonWs = text[j - 1]!
+      i = j - 1
+      continue
+    }
+    if (!/\s/.test(ch)) {
+      lastNonWs = ch
+      lastIdent = ''
+    }
   }
-  return stack.reverse().join('')
+
+  let closing = ''
+  if (inBlockComment) closing += '*/'
+  if (inSingle) closing += '\''
+  if (inDouble) closing += '"'
+  if (inRegex) closing += '/'
+  if (inTemplate) closing += '`'
+  while (stack.length > 0) {
+    const depth = stack.length
+    closing += stack.pop()!
+    if (templateBraceDepths.at(-1) === depth) {
+      templateBraceDepths.pop()
+      closing += '`'
+    }
+  }
+  return closing
+}
+
+const STATEMENT_BLOCK_START_RE = /^(?:const|let|var|function|class|if|for|while|do|switch|try|return|throw|break|continue|debugger|import|export|interface|type|enum)\b/
+
+/**
+ * Determine whether `normalized` is a single top-level object literal expression
+ * (like `{ a: 1, b: 2 }`, `{ a, ...rest }`, or `{}`) rather than a statement block
+ * (like `{ const x = { a: 1 }; }` or `{ foo: bar(); }`).
+ */
+function isTopLevelObjectLiteral(normalized: string, trimmedStart: number, trimmedEnd: number): boolean {
+  if (trimmedStart < 0 || normalized[trimmedStart] !== '{' || trimmedEnd <= trimmedStart + 1 || normalized[trimmedEnd - 1] !== '}')
+    return false
+  if (closeOpenDelimiters(normalized) !== '')
+    return false
+
+  // Verify the opening `{` at trimmedStart matches the final `}` at trimmedEnd - 1 (not `{ a: 1 }; { b: 2 }`)
+  // and inspect top-level tokens inside depth === 1.
+  let depth = 0
+  let inSingle = false
+  let inDouble = false
+  let inTemplate = false
+  let inLineComment = false
+  let inBlockComment = false
+  let escaped = false
+  let hasSemicolonAtDepth1 = false
+  let hasCommaOrColonAtDepth1 = false
+  let depth1FirstToken = ''
+
+  for (let i = trimmedStart; i < trimmedEnd; i++) {
+    const ch = normalized[i]!
+    const next = normalized[i + 1]
+    if (inLineComment) { if (ch === '\n') inLineComment = false; continue }
+    if (inBlockComment) { if (ch === '*' && next === '/') { inBlockComment = false; i++ } continue }
+    if (inSingle || inDouble || inTemplate) {
+      if (escaped) { escaped = false; continue }
+      if (ch === '\\') { escaped = true; continue }
+      if (inSingle && ch === '\'') inSingle = false
+      else if (inDouble && ch === '"') inDouble = false
+      else if (inTemplate && ch === '`') inTemplate = false
+      continue
+    }
+    if (ch === '/' && next === '/') { inLineComment = true; i++; continue }
+    if (ch === '/' && next === '*') { inBlockComment = true; i++; continue }
+    if (ch === '\'') { inSingle = true; continue }
+    if (ch === '"') { inDouble = true; continue }
+    if (ch === '`') { inTemplate = true; continue }
+
+    if (ch === '{' || ch === '(' || ch === '[') {
+      depth++
+      continue
+    }
+    if (ch === '}' || ch === ')' || ch === ']') {
+      depth--
+      if (depth === 0 && i < trimmedEnd - 1)
+        return false
+      continue
+    }
+    if (depth === 1) {
+      if (ch === ';')
+        hasSemicolonAtDepth1 = true
+      if (ch === ':' || ch === ',')
+        hasCommaOrColonAtDepth1 = true
+      if (!depth1FirstToken && !/\s/.test(ch)) {
+        const rest = normalized.slice(i, trimmedEnd - 1)
+        const word = /^[A-Za-z_$][\w$]*/.exec(rest)
+        depth1FirstToken = word ? word[0]! : ch
+      }
+    }
+  }
+  if (depth !== 0 || hasSemicolonAtDepth1)
+    return false
+  if (!depth1FirstToken)
+    return true // Empty `{}` object literal.
+  // Reject block statements like `{ const x = 1 }`, `{ return 1 }`, etc.
+  if (STATEMENT_BLOCK_START_RE.test(depth1FirstToken))
+    return false
+  // Allow `{ a: 1 }`, `{ ...x }`, `{ a, b }`, `{ [k]: v }`, `{ "a": 1 }`.
+  return hasCommaOrColonAtDepth1 || depth1FirstToken === '.' || depth1FirstToken === '[' || depth1FirstToken === '\'' || depth1FirstToken === '"'
 }
 
 /**
@@ -163,12 +374,7 @@ export function typeView(source: string, activeLine?: number): TypeView {
   // Wrap a balanced leading object literal in `(` + `)` with mapped offsets so TypeScript checks it as an object.
   const trimmedStart = normalized.search(/\S/)
   const trimmedEnd = normalized.trimEnd().length
-  const wrapsObjectLiteral = trimmedStart >= 0
-    && normalized[trimmedStart] === '{'
-    && trimmedEnd > trimmedStart + 1
-    && normalized[trimmedEnd - 1] === '}'
-    && closeOpenDelimiters(normalized) === ''
-    && /[{,]\s*(?:["'][^"']+["']|[\w$]+)\s*:/.test(normalized.slice(trimmedStart, trimmedEnd))
+  const wrapsObjectLiteral = isTopLevelObjectLiteral(normalized, trimmedStart, trimmedEnd)
   if (wrapsObjectLiteral) {
     edits = [{ at: trimmedStart, text: '(' }, ...edits, { at: trimmedEnd, text: ')' }]
   }

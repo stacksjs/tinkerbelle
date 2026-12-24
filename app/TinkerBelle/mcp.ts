@@ -15,7 +15,7 @@ import type {
 import type { Store } from './store'
 import type { Connection } from './targets'
 import { createHash, timingSafeEqual } from 'node:crypto'
-import { PRODUCTION_PATTERN } from './protocol'
+import { PRODUCTION_PATTERN, redactUrlCredentials } from './protocol'
 import { summarize } from './targets'
 
 const MAX_MCP_STREAM_BYTES = 56_000
@@ -64,20 +64,62 @@ function isProductionContext(environment: string, connection?: Connection): bool
   return PRODUCTION.test(`${s.key} ${s.label} ${s.where ?? ''}`)
 }
 
+/** Serialize JSON safely within `MAX_MCP_JSON_BYTES` (UTF-8 bytes) so MCP clients always receive valid JSON. */
+function boundedJsonString(payload: unknown, maxBytes = MAX_MCP_JSON_BYTES): string {
+  const full = JSON.stringify(payload, null, 2)
+  if (Buffer.byteLength(full, 'utf8') <= maxBytes)
+    return full
+  if (Array.isArray(payload)) {
+    const kept: unknown[] = []
+    let size = 40
+    for (const item of payload) {
+      const piece = JSON.stringify(item)
+      const pieceBytes = Buffer.byteLength(piece, 'utf8')
+      if (size + pieceBytes + 4 > maxBytes && kept.length > 0)
+        break
+      kept.push(item)
+      size += pieceBytes + 4
+    }
+    return JSON.stringify({ items: kept, total: payload.length, truncated: true }, null, 2)
+  }
+  if (payload && typeof payload === 'object') {
+    const rec = { ...(payload as Record<string, unknown>) }
+    for (const key of ['rows', 'entries', 'recentFailed', 'items', 'plan']) {
+      if (Array.isArray(rec[key]) && (rec[key] as unknown[]).length > 0) {
+        const orig = rec[key] as unknown[]
+        let lo = 0
+        let hi = orig.length
+        while (lo < hi) {
+          const mid = (lo + hi + 1) >> 1
+          const candidate = { ...rec, [key]: orig.slice(0, mid), truncated: true, total: orig.length }
+          if (Buffer.byteLength(JSON.stringify(candidate, null, 2), 'utf8') <= maxBytes)
+            lo = mid
+          else
+            hi = mid - 1
+        }
+        return JSON.stringify({ ...rec, [key]: orig.slice(0, lo), truncated: true, total: orig.length }, null, 2)
+      }
+    }
+  }
+  const preview = Buffer.from(full, 'utf8').subarray(0, Math.max(0, maxBytes - 80)).toString('utf8').replace(/\uFFFD+$/, '')
+  return JSON.stringify({ truncated: true, preview: `${preview}...[truncated]` }, null, 2)
+}
+
 /** Serialize JSON safely within `MAX_MCP_JSON_BYTES` so MCP clients always receive valid JSON (never mid-token slices). */
 function boundedJsonResult(payload: unknown, structured?: Record<string, unknown>, maxBytes = MAX_MCP_JSON_BYTES): ToolResult {
   const full = JSON.stringify(payload, null, 2)
-  if (full.length <= maxBytes)
+  if (Buffer.byteLength(full, 'utf8') <= maxBytes)
     return text(full, structured)
   if (Array.isArray(payload)) {
     const kept: unknown[] = []
     let size = 40
     for (const item of payload) {
       const piece = JSON.stringify(item)
-      if (size + piece.length + 4 > maxBytes && kept.length > 0)
+      const pieceBytes = Buffer.byteLength(piece, 'utf8')
+      if (size + pieceBytes + 4 > maxBytes && kept.length > 0)
         break
       kept.push(item)
-      size += piece.length + 4
+      size += pieceBytes + 4
     }
     const summary = { items: kept, total: payload.length, truncated: true }
     // Replace any unbounded array inside `structured` with the bounded `kept` slice.
@@ -94,14 +136,14 @@ function boundedJsonResult(payload: unknown, structured?: Record<string, unknown
   if (payload && typeof payload === 'object') {
     const rec = { ...(payload as Record<string, unknown>) }
     for (const key of ['rows', 'entries', 'recentFailed', 'items', 'plan']) {
-      if (Array.isArray(rec[key]) && (rec[key] as unknown[]).length > 10) {
+      if (Array.isArray(rec[key]) && (rec[key] as unknown[]).length > 0) {
         const orig = rec[key] as unknown[]
         let lo = 0
         let hi = orig.length
         while (lo < hi) {
           const mid = (lo + hi + 1) >> 1
           const candidate = { ...rec, [key]: orig.slice(0, mid), truncated: true, total: orig.length }
-          if (JSON.stringify(candidate, null, 2).length <= maxBytes)
+          if (Buffer.byteLength(JSON.stringify(candidate, null, 2), 'utf8') <= maxBytes)
             lo = mid
           else
             hi = mid - 1
@@ -111,7 +153,7 @@ function boundedJsonResult(payload: unknown, structured?: Record<string, unknown
       }
     }
   }
-  const preview = `${full.slice(0, Math.max(0, maxBytes - 80))}...[truncated]`
+  const preview = `${Buffer.from(full, 'utf8').subarray(0, Math.max(0, maxBytes - 80)).toString('utf8').replace(/\uFFFD+$/, '')}...[truncated]`
   return text(JSON.stringify({ truncated: true, preview }, null, 2), { truncated: true })
 }
 
@@ -195,6 +237,24 @@ export function mcpTools(host: McpHost, store: Store, render: (value: any) => st
     return current ? summarize(current.connection).key : undefined
   }
 
+  // Serialize connection-scoped MCP tool invocations so concurrent calls cannot race on `host.open()`.
+  let mcpLockTail: Promise<void> = Promise.resolve()
+  const withMcpLock = async <T>(fn: () => Promise<T>): Promise<T> => {
+    const prev = mcpLockTail
+    let release!: () => void
+    mcpLockTail = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    await prev
+    try {
+      return await fn()
+    }
+    finally {
+      release()
+    }
+  }
+  const NON_SERIALIZED_TOOLS = new Set(['list_connections', 'get_history', 'get_snippets', 'add_snippet', 'cancel_evaluation'])
+
   const rawTools = [
     {
       name: 'list_connections',
@@ -219,6 +279,7 @@ export function mcpTools(host: McpHost, store: Store, render: (value: any) => st
           confirm_production: { type: 'boolean', description: 'Must be true to run on a production target. Only set it when the person has asked for production explicitly.' },
           sandbox: { type: 'boolean', description: 'Wrap DB execution in a transaction that ALWAYS rolls back on completion or error.' },
           readOnly: { type: 'boolean', description: 'Enable read-only database enforcement for this evaluation.' },
+          timeoutMs: { type: 'integer', description: 'Optional evaluation timeout in milliseconds (default 60000, max 300000).' },
         },
         required: ['code'],
         additionalProperties: false,
@@ -261,7 +322,11 @@ export function mcpTools(host: McpHost, store: Store, render: (value: any) => st
           const frames: RunnerFrame[] = []
           let bufferedBytes = 0
           let streamTruncated = false
+          const requestedTimeout = typeof args.timeoutMs === 'number' && Number.isFinite(args.timeoutMs)
+            ? Math.min(Math.max(1000, Math.floor(args.timeoutMs)), 300_000)
+            : 60_000
           const runOpts: RunOptions = {
+            timeoutMs: requestedTimeout,
             ...(args.sandbox === true ? { sandbox: true } : {}),
             ...(args.readOnly === true ? { readOnly: true } : {}),
           }
@@ -709,7 +774,7 @@ export function mcpTools(host: McpHost, store: Store, render: (value: any) => st
       inputSchema: {
         type: 'object',
         properties: {
-          id: { type: 'number', description: 'Optional existing snippet id to update.' },
+          id: { type: 'integer', description: 'Optional existing snippet id to update.' },
           title: { type: 'string' },
           code: { type: 'string' },
           tags: { type: 'array', items: { type: 'string' }, description: 'Optional tags for the snippet.' },
@@ -737,36 +802,52 @@ export function mcpTools(host: McpHost, store: Store, render: (value: any) => st
       },
     },
   ]
+  const auditSummaryFor = (toolName: string, args: Record<string, unknown>, res: ToolResult): string => {
+    const flags: string[] = []
+    if (args.sandbox === true) flags.push('sandbox')
+    if (args.readOnly === true) flags.push('readOnly')
+    if (args.confirm_production === true) flags.push('confirm_production')
+    const flagStr = flags.length ? ` [${flags.join(', ')}]` : ''
+    const outText = res.content[0]?.text ?? ''
+    const bytes = Buffer.byteLength(outText, 'utf8')
+    if (res.isError)
+      return `error${flagStr}: ${redactUrlCredentials(outText).slice(0, 140)}`
+    return `ok${flagStr} (${toolName}, ${bytes} B)`
+  }
+
   return rawTools.map(tool => ({
     ...tool,
     annotations: tool.annotations?.readOnlyHint
       ? { destructiveHint: false, idempotentHint: true, openWorldHint: false, ...tool.annotations }
       : { openWorldHint: false, ...tool.annotations },
     execute: async (args: Record<string, unknown>) => {
-      const started = performance.now()
-      try {
-        const res = await tool.execute(args)
-        const durationMs = Math.round((performance.now() - started) * 100) / 100
-        store.recordMcpAudit({
-          tool: tool.name,
-          connection: connectionKey() ?? null,
-          ok: !res.isError,
-          durationMs,
-          summary: res.content[0]?.text?.slice(0, 180) ?? '',
-        })
-        return res
+      const runTool = async (): Promise<ToolResult> => {
+        const started = performance.now()
+        try {
+          const res = await tool.execute(args)
+          const durationMs = Math.round((performance.now() - started) * 100) / 100
+          store.recordMcpAudit({
+            tool: tool.name,
+            connection: connectionKey() ?? null,
+            ok: !res.isError,
+            durationMs,
+            summary: auditSummaryFor(tool.name, args, res),
+          })
+          return res
+        }
+        catch (error) {
+          const durationMs = Math.round((performance.now() - started) * 100) / 100
+          store.recordMcpAudit({
+            tool: tool.name,
+            connection: connectionKey() ?? null,
+            ok: false,
+            durationMs,
+            summary: redactUrlCredentials(error instanceof Error ? error.message : String(error)).slice(0, 160),
+          })
+          throw error
+        }
       }
-      catch (error) {
-        const durationMs = Math.round((performance.now() - started) * 100) / 100
-        store.recordMcpAudit({
-          tool: tool.name,
-          connection: connectionKey() ?? null,
-          ok: false,
-          durationMs,
-          summary: error instanceof Error ? error.message : String(error),
-        })
-        throw error
-      }
+      return NON_SERIALIZED_TOOLS.has(tool.name) ? runTool() : withMcpLock(runTool)
     },
   }))
 }
@@ -784,7 +865,7 @@ export function mcpResources(host: McpHost, store: Store) {
       mimeType: 'application/json',
       read: () => {
         const current = host.current()
-        return JSON.stringify(current ? { ...summarize(current.connection), environment: current.environment, running: current.running !== false } : null, null, 2)
+        return boundedJsonString(current ? { ...summarize(current.connection), environment: current.environment, running: current.running !== false } : null)
       },
     },
     {
@@ -792,35 +873,65 @@ export function mcpResources(host: McpHost, store: Store) {
       name: 'Application Models',
       description: 'Schema summary (columns and relations, no row data) for all models in the open app.',
       mimeType: 'application/json',
-      read: () => JSON.stringify(host.models(), null, 2),
+      read: () => boundedJsonString(host.current() ? host.models() : []),
     },
     {
       uri: 'tinkerbelle://schema',
       name: 'Database Schema',
       description: 'Live database tables, columns, and row counts for the open connection.',
       mimeType: 'application/json',
-      read: async () => JSON.stringify(host.schema ? await host.schema() : [], null, 2),
+      read: async () => {
+        if (!host.current() || !host.schema)
+          return '[]'
+        try {
+          return boundedJsonString(await host.schema())
+        }
+        catch {
+          return '[]'
+        }
+      },
     },
     {
       uri: 'tinkerbelle://routes',
       name: 'Registered Routes',
       description: 'HTTP routes registered in the open application.',
       mimeType: 'application/json',
-      read: async () => JSON.stringify(host.routes ? await host.routes() : [], null, 2),
+      read: async () => {
+        if (!host.current() || !host.routes)
+          return '[]'
+        try {
+          return boundedJsonString(await host.routes())
+        }
+        catch {
+          return '[]'
+        }
+      },
     },
     {
       uri: 'tinkerbelle://history/recent',
       name: 'Recent Run History',
       description: 'Most recent 30 evaluations for the open connection.',
       mimeType: 'application/json',
-      read: () => JSON.stringify(store.history({ connection: connectionKey(), limit: 30 }), null, 2),
+      read: () => {
+        const entries = store.history({ connection: connectionKey(), limit: 30 }).map(e => ({
+          ...e,
+          code: redactUrlCredentials(e.code),
+        }))
+        return boundedJsonString(entries)
+      },
     },
     {
       uri: 'tinkerbelle://snippets',
       name: 'Saved Snippets',
       description: 'Saved TinkerBelle snippets for the open connection and global scope.',
       mimeType: 'application/json',
-      read: () => JSON.stringify(store.snippets(connectionKey()), null, 2),
+      read: () => {
+        const snippets = store.snippets(connectionKey()).map(s => ({
+          ...s,
+          code: redactUrlCredentials(s.code),
+        }))
+        return boundedJsonString(snippets)
+      },
     },
   ]
 }
@@ -850,16 +961,25 @@ export function mcpPrompts(host: McpHost) {
       name: 'inspect-n-plus-one',
       description: 'Check an ORM snippet for N+1 SQL queries and suggest eager loading.',
       arguments: [{ name: 'code', description: 'TypeScript snippet to profile.', required: true }],
-      get: (args: Record<string, string>) => ({
-        description: 'Profile SQL queries emitted by a snippet.',
-        messages: [{
-          role: 'user' as const,
-          content: {
-            type: 'text' as const,
-            text: `Run the following snippet with sandbox: true and readOnly: true using evaluate, inspect the captured SQL queries for N+1 patterns, and propose an optimized version using eager loading:\n\n\`\`\`ts\n${args.code}\n\`\`\``,
-          },
-        }],
-      }),
+      get: (args: Record<string, string>) => {
+        const code = String(args.code ?? '')
+        let maxRun = 2
+        for (const match of code.match(/`+/g) ?? []) {
+          if (match.length > maxRun)
+            maxRun = match.length
+        }
+        const fence = '`'.repeat(maxRun + 1)
+        return {
+          description: 'Profile SQL queries emitted by a snippet.',
+          messages: [{
+            role: 'user' as const,
+            content: {
+              type: 'text' as const,
+              text: `Run the following snippet with sandbox: true and readOnly: true using evaluate, inspect the captured SQL queries for N+1 patterns, and propose an optimized version using eager loading:\n\n${fence}ts\n${code}\n${fence}`,
+            },
+          }],
+        }
+      },
     },
     {
       name: 'audit-failed-jobs',
