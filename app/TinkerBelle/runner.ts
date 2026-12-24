@@ -24,7 +24,8 @@ import type {
   TinkerTableSchema,
   TinkerTableSummary,
 } from './protocol'
-import { join } from 'node:path'
+import { Buffer } from 'node:buffer'
+import process from 'node:process'
 import { createFrameReader } from '@stacksjs/tinker'
 import {
   configFallbackSnippet,
@@ -38,7 +39,7 @@ import {
   toRoutes,
   toTables,
 } from './driver'
-import { declaredEnvKeys, sessionEnvironment } from './environment'
+import { ownEnvKeys, sessionEnvironment } from './environment'
 import { CONFIG_REDACTED, isSecretKey, redactConfigValue } from './protocol'
 
 export type {
@@ -64,14 +65,6 @@ export type {
   TinkerTableColumn,
   TinkerTableSchema,
   TinkerTableSummary,
-}
-
-// What this app loaded for itself from its own env files, read lazily once. None of it belongs in a project's session.
-let ownEnvKeysCache: Set<string> | undefined
-function ownEnvKeys(): Set<string> {
-  if (!ownEnvKeysCache)
-    ownEnvKeysCache = declaredEnvKeys(join(import.meta.dir, '../..'))
-  return ownEnvKeysCache
 }
 
 const MAX_STDOUT_LINE_BYTES = 32 * 1024 * 1024
@@ -143,18 +136,20 @@ export interface RunOptions {
   settle?: boolean
   sandbox?: boolean
   readOnly?: boolean
+  timeoutMs?: number
 }
 
 export class Runner {
   readonly ready: Promise<TinkerSessionInfo>
   private proc: Subprocess<'pipe', 'pipe', 'pipe'>
-  private handlers = new Map<string, { onFrame: (frame: RunnerFrame) => void, done: (error?: Error) => void }>()
+  private handlers = new Map<string, { onFrame: (frame: RunnerFrame) => void, done: (error?: Error) => void, timer?: ReturnType<typeof setTimeout> }>()
   private pendingRequests = new Map<string, PendingRequest>()
   private unsupportedOps = new Set<string>()
   private activeRuns: string[] = []
   private stderrTail = ''
   private counter = 0
   private exited = false
+  private exitCleanupDone: Promise<void>
   private stopPromise: Promise<void> | undefined
 
   constructor(readonly target: RunnerCommand) {
@@ -164,6 +159,7 @@ export class Runner {
       stdin: 'pipe',
       stdout: 'pipe',
       stderr: 'pipe',
+      windowsHide: true,
     })
 
     if (target.preamble)
@@ -207,7 +203,7 @@ export class Runner {
 
     void this.readStdout(resolveReady)
     const stderrDone = this.readStderr().catch(() => {})
-    void this.proc.exited.then(async (code) => {
+    this.exitCleanupDone = this.proc.exited.then(async (code) => {
       this.exited = true
       // Wait for stderr to finish draining (bounded in case a detached grandchild inherited fd 2)
       // so the exit error always includes what the process printed before exiting.
@@ -223,8 +219,11 @@ export class Runner {
         clearTimeout(drainTimer)
       const error = new RunnerExited(code, this.stderrTail)
       rejectReady(error)
-      for (const handler of this.handlers.values())
+      for (const handler of this.handlers.values()) {
+        if (handler.timer)
+          clearTimeout(handler.timer)
         handler.done(error)
+      }
       this.handlers.clear()
       this.activeRuns = []
       for (const pending of this.pendingRequests.values()) {
@@ -298,8 +297,9 @@ export class Runner {
     return false
   }
 
-  private handleProtocolError(frame: { type: 'protocol-error', id?: string, message: string }): void {
-    const unknownMatch = /^unknown request:\s*(\S+)/i.exec(frame.message.trim())
+  private handleProtocolError(frame: { type: 'protocol-error', id?: string, message?: unknown }): void {
+    const message = typeof frame.message === 'string' ? frame.message : String(frame.message ?? 'Protocol error')
+    const unknownMatch = /^unknown request:\s*(\S+)/i.exec(message.trim())
     const unknownOp = unknownMatch?.[1]
 
     if (frame.id) {
@@ -309,16 +309,18 @@ export class Runner {
           this.unsupportedOps.add(unknownOp)
         clearTimeout(exact.timer)
         this.pendingRequests.delete(exact.key)
-        exact.reject(unknownOp && exact.op === unknownOp ? new RunnerUnsupportedOpError(unknownOp, frame.message) : new RunnerProtocolError(frame.message, frame.id))
+        exact.reject(unknownOp && exact.op === unknownOp ? new RunnerUnsupportedOpError(unknownOp, message) : new RunnerProtocolError(message, frame.id))
         return
       }
       const handler = this.handlers.get(frame.id)
       if (handler) {
+        if (handler.timer)
+          clearTimeout(handler.timer)
         this.handlers.delete(frame.id)
         const runIdx = this.activeRuns.indexOf(frame.id)
         if (runIdx !== -1)
           this.activeRuns.splice(runIdx, 1)
-        handler.done(new RunnerProtocolError(frame.message, frame.id))
+        handler.done(new RunnerProtocolError(message, frame.id))
         return
       }
     }
@@ -330,7 +332,7 @@ export class Runner {
           this.unsupportedOps.add(unknownOp)
           clearTimeout(pending.timer)
           this.pendingRequests.delete(key)
-          pending.reject(new RunnerUnsupportedOpError(unknownOp, frame.message))
+          pending.reject(new RunnerUnsupportedOpError(unknownOp, message))
           return
         }
       }
@@ -341,7 +343,20 @@ export class Runner {
     if (first && !frame.id) {
       clearTimeout(first.timer)
       this.pendingRequests.delete(first.key)
-      first.reject(new RunnerProtocolError(frame.message))
+      first.reject(new RunnerProtocolError(message))
+      return
+    }
+
+    // If an un-ID'd protocol error (e.g. >16 MiB eval request) arrives with an active run, fail it rather than hanging forever.
+    if (!frame.id && this.activeRuns.length > 0) {
+      const head = this.activeRuns.shift()!
+      const handler = this.handlers.get(head)
+      if (handler) {
+        if (handler.timer)
+          clearTimeout(handler.timer)
+        this.handlers.delete(head)
+        handler.done(new RunnerProtocolError(message, head))
+      }
     }
   }
 
@@ -349,6 +364,7 @@ export class Runner {
     let reader = createFrameReader()
     const decoder = new TextDecoder()
     let pendingLineBytes = 0
+    let discardingUntilNewline = false
     const safeDeliver = (fn: () => void): void => {
       try {
         fn()
@@ -359,86 +375,108 @@ export class Runner {
     }
     const dispatch = (items: Array<{ frame: unknown } | { stray: string }>): void => {
       for (const item of items) {
+        if (!item || typeof item !== 'object')
+          continue
         if ('stray' in item) {
           safeDeliver(() => this.toCurrent({ type: 'stray', id: this.activeRuns[0] ?? '', stream: 'stdout', text: `${item.stray}\n` }))
           continue
         }
-        const frame = item.frame as TinkerExtendedWireFrame
-        if (frame.type === 'ready') {
-          resolveReady(frame.session)
+        const frame = item.frame as TinkerExtendedWireFrame | null | undefined
+        if (!frame || typeof frame !== 'object' || typeof frame.type !== 'string')
           continue
-        }
-        if (frame.type === 'protocol-error') {
-          this.handleProtocolError(frame)
-          continue
-        }
-        if (frame.type === 'cancelled') {
-          // Deliver to both the in-flight eval handler (if any) and the pending cancel() caller.
-          if (frame.id) {
-            const target = this.handlers.get(frame.id)
-            if (target)
-              safeDeliver(() => target.onFrame({ type: 'cancelled', id: frame.id! }))
+        try {
+          if (frame.type === 'ready') {
+            resolveReady(frame.session)
+            continue
           }
-          this.resolvePending(frame)
-          continue
+          if (frame.type === 'protocol-error') {
+            this.handleProtocolError(frame)
+            continue
+          }
+          if (frame.type === 'cancelled') {
+            // Deliver to both the in-flight eval handler (if any) and the pending cancel() caller.
+            if (frame.id) {
+              const target = this.handlers.get(frame.id)
+              if (target)
+                safeDeliver(() => target.onFrame({ type: 'cancelled', id: frame.id! }))
+            }
+            this.resolvePending(frame)
+            continue
+          }
+          if (
+            frame.type === 'pong'
+            || frame.type === 'models'
+            || frame.type === 'driver'
+            || frame.type === 'panels'
+            || frame.type === 'routes'
+            || frame.type === 'schema'
+            || frame.type === 'config'
+            || frame.type === 'completions'
+            || frame.type === 'reset'
+            || frame.type === 'sql'
+            || frame.type === 'explain'
+            || frame.type === 'queue'
+            || frame.type === 'cache'
+            || frame.type === 'features'
+          ) {
+            this.resolvePending(frame)
+            continue
+          }
+          const handler = this.handlers.get(frame.id)
+          if (!handler)
+            continue
+          if (frame.type === 'done') {
+            if (handler.timer)
+              clearTimeout(handler.timer)
+            this.handlers.delete(frame.id)
+            const runIdx = this.activeRuns.indexOf(frame.id)
+            if (runIdx !== -1)
+              this.activeRuns.splice(runIdx, 1)
+            safeDeliver(() => handler.onFrame(frame))
+            handler.done()
+          }
+          else {
+            safeDeliver(() => handler.onFrame(frame))
+          }
         }
-        if (
-          frame.type === 'pong'
-          || frame.type === 'models'
-          || frame.type === 'driver'
-          || frame.type === 'panels'
-          || frame.type === 'routes'
-          || frame.type === 'schema'
-          || frame.type === 'config'
-          || frame.type === 'completions'
-          || frame.type === 'reset'
-          || frame.type === 'sql'
-          || frame.type === 'explain'
-          || frame.type === 'queue'
-          || frame.type === 'cache'
-          || frame.type === 'features'
-        ) {
-          this.resolvePending(frame)
-          continue
-        }
-        const handler = this.handlers.get(frame.id)
-        if (!handler)
-          continue
-        if (frame.type === 'done') {
-          this.handlers.delete(frame.id)
-          const runIdx = this.activeRuns.indexOf(frame.id)
-          if (runIdx !== -1)
-            this.activeRuns.splice(runIdx, 1)
-          safeDeliver(() => handler.onFrame(frame))
-          handler.done()
-        }
-        else {
-          safeDeliver(() => handler.onFrame(frame))
+        catch {
+          // Isolate malformed frame handling so one bad frame cannot terminate the stdout reader loop.
         }
       }
     }
     try {
       for await (const chunk of this.proc.stdout) {
-        const text = decoder.decode(chunk, { stream: true })
+        let text = decoder.decode(chunk, { stream: true })
+        if (discardingUntilNewline) {
+          const nl = text.indexOf('\n')
+          if (nl === -1)
+            continue
+          discardingUntilNewline = false
+          text = text.slice(nl + 1)
+          pendingLineBytes = 0
+        }
         const lastNl = text.lastIndexOf('\n')
         if (lastNl === -1) {
-          pendingLineBytes += chunk.byteLength
+          pendingLineBytes += Buffer.byteLength(text, 'utf8')
           if (pendingLineBytes > MAX_STDOUT_LINE_BYTES) {
             reader = createFrameReader()
             pendingLineBytes = 0
+            discardingUntilNewline = true
             safeDeliver(() => this.toCurrent({ type: 'stray', id: this.activeRuns[0] ?? '', stream: 'stderr', text: '[stdout line exceeded 32 MiB limit and was dropped]\n' }))
             continue
           }
         }
         else {
-          pendingLineBytes = text.length - lastNl - 1
+          pendingLineBytes = Buffer.byteLength(text.slice(lastNl + 1), 'utf8')
         }
         dispatch(reader.push(text))
       }
-      const tail = decoder.decode()
-      if (tail)
-        dispatch(reader.push(tail))
-      dispatch(reader.flush())
+      if (!discardingUntilNewline) {
+        const tail = decoder.decode()
+        if (tail)
+          dispatch(reader.push(tail))
+        dispatch(reader.flush())
+      }
     }
     catch {
       // Pipe closed on stop/kill.
@@ -447,16 +485,24 @@ export class Runner {
 
   private async readStderr(): Promise<void> {
     const decoder = new TextDecoder()
+    const safeDeliverStderr = (text: string): void => {
+      try {
+        this.toCurrent({ type: 'stray', id: this.activeRuns[0] ?? '', stream: 'stderr', text })
+      }
+      catch {
+        // Never allow a subscriber error to stop draining stderr (which could deadlock the child on a full 64 KB pipe).
+      }
+    }
     try {
       for await (const chunk of this.proc.stderr) {
         const text = decoder.decode(chunk, { stream: true })
         this.stderrTail = (this.stderrTail + text).slice(-4000)
-        this.toCurrent({ type: 'stray', id: this.activeRuns[0] ?? '', stream: 'stderr', text })
+        safeDeliverStderr(text)
       }
       const tail = decoder.decode()
       if (tail) {
         this.stderrTail = (this.stderrTail + tail).slice(-4000)
-        this.toCurrent({ type: 'stray', id: this.activeRuns[0] ?? '', stream: 'stderr', text: tail })
+        safeDeliverStderr(tail)
       }
     }
     catch {
@@ -539,7 +585,22 @@ export class Runner {
     if (this.handlers.has(id))
       return Promise.reject(new RunnerProtocolError(`Evaluation "${id}" is already in progress.`, id))
     return new Promise((resolve, reject) => {
-      this.handlers.set(id, { onFrame, done: error => error ? reject(error) : resolve() })
+      let timer: ReturnType<typeof setTimeout> | undefined
+      if (options.timeoutMs && options.timeoutMs > 0) {
+        timer = setTimeout(() => {
+          const entry = this.handlers.get(id)
+          if (!entry)
+            return
+          this.handlers.delete(id)
+          const runIdx = this.activeRuns.indexOf(id)
+          if (runIdx !== -1)
+            this.activeRuns.splice(runIdx, 1)
+          void this.cancel(id).catch(() => {})
+          reject(new RunnerTimeoutError('eval', options.timeoutMs!))
+        }, options.timeoutMs)
+        timer.unref?.()
+      }
+      this.handlers.set(id, { onFrame, done: error => error ? reject(error) : resolve(), timer })
       this.activeRuns.push(id)
       const request: Record<string, unknown> = { op: 'eval', id, code }
       if (typeof options.settle === 'boolean')
@@ -549,6 +610,8 @@ export class Runner {
       if (options.readOnly === true)
         request.readOnly = true
       if (!this.send(`${JSON.stringify(request)}\n`)) {
+        if (timer)
+          clearTimeout(timer)
         this.handlers.delete(id)
         const runIdx = this.activeRuns.indexOf(id)
         if (runIdx !== -1)
@@ -856,7 +919,7 @@ export class Runner {
 
   stop(): Promise<void> {
     if (this.exited)
-      return Promise.resolve()
+      return this.exitCleanupDone
     if (this.stopPromise)
       return this.stopPromise
     this.stopPromise = (async () => {
@@ -872,9 +935,9 @@ export class Runner {
           return true
         let timer: ReturnType<typeof setTimeout> | undefined
         const done = await Promise.race([
-          this.proc.exited.then(() => true),
+          this.exitCleanupDone.then(() => true),
           new Promise<boolean>((resolve) => {
-            timer = setTimeout(() => resolve(false), ms)
+            timer = setTimeout(resolve, ms, false)
             timer.unref?.()
           }),
         ])
@@ -882,7 +945,7 @@ export class Runner {
           clearTimeout(timer)
         return done
       }
-      // Graceful exit wait (~300ms) -> SIGTERM -> (~250ms) -> SIGKILL
+      // Graceful exit wait (~300ms) -> SIGTERM -> (~250ms) -> SIGKILL (+ Windows process tree kill)
       if (await waitExit(300))
         return
       try {
@@ -893,13 +956,21 @@ export class Runner {
       }
       if (await waitExit(250))
         return
+      if (process.platform === 'win32' && this.proc.pid) {
+        try {
+          Bun.spawnSync(['taskkill', '/T', '/F', '/PID', String(this.proc.pid)], { stdout: 'ignore', stderr: 'ignore', windowsHide: true })
+        }
+        catch {
+          // Fall through to direct SIGKILL.
+        }
+      }
       try {
         this.proc.kill('SIGKILL')
       }
       catch {
         // Already exited.
       }
-      await waitExit(200)
+      await waitExit(250)
     })()
     return this.stopPromise
   }

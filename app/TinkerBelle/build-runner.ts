@@ -1,6 +1,8 @@
 // Rebuilds runner-bundle.ts: `bun app/TinkerBelle/build-runner.ts`. Run it after upgrading @stacksjs/tinker.
 import { Buffer } from 'node:buffer'
+import { renameSync } from 'node:fs'
 import { join } from 'node:path'
+import process from 'node:process'
 import { gzipSync } from 'node:zlib'
 import { buildRunnerBundle, runnerInputs } from './remote'
 
@@ -13,5 +15,8 @@ const file = [
   `export const RUNNER_BUNDLE_GZ_BASE64 = ${JSON.stringify(gz.toString('base64'))}`,
   '',
 ].join('\n')
-await Bun.write(join(import.meta.dir, 'runner-bundle.ts'), file)
+const target = join(import.meta.dir, 'runner-bundle.ts')
+const tmp = `${target}.${process.pid}.tmp`
+await Bun.write(tmp, file)
+renameSync(tmp, target)
 console.log(`runner-bundle.ts: ${code.length} bytes raw -> ${gz.length} bytes gzip (${file.length} bytes ts)`)

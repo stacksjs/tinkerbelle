@@ -194,25 +194,73 @@ interface DbGuardHandle {
   cleanup: () => Promise<void>
 }
 
-async function enterDbGuards(handle: unknown, opts: { sandbox?: boolean, readOnly?: boolean }): Promise<DbGuardHandle> {
+async function enterDbGuards(handle: unknown, opts: { sandbox?: boolean, readOnly?: boolean, requireHandle?: boolean }): Promise<DbGuardHandle> {
   const sandbox = opts.sandbox === true
   const readOnly = opts.readOnly === true
-  const state: DbGuardHandle = { sandboxed: sandbox, rolledBack: false, readOnly, cleanup: async () => {} }
+  const state: DbGuardHandle = { sandboxed: false, rolledBack: false, readOnly: false, cleanup: async () => {} }
   if (!sandbox && !readOnly)
     return state
-  if (!handle)
+  if (!handle) {
+    if (opts.requireHandle)
+      throw new Error('Sandbox or read-only mode requires an active database handle.')
     return state
+  }
+
+  // If the handle looks like a connection pool exposing `reserve()`, pin a single connection for the guarded block
+  // so `BEGIN`/`ROLLBACK` and user queries always hit the same backend connection.
+  const globals = globalThis as Record<string, unknown>
+  let activeHandle = handle
+  let reservedConn: { release?: () => void | Promise<void> } | null = null
+  let prevGlobalDb: unknown
+  let swappedGlobalDb = false
+  const maybePool = handle as { reserve?: () => Promise<unknown> }
+  if (typeof maybePool.reserve === 'function') {
+    try {
+      const reserved = await maybePool.reserve()
+      if (reserved && (typeof reserved === 'object' || typeof reserved === 'function')) {
+        activeHandle = reserved
+        reservedConn = reserved as { release?: () => void | Promise<void> }
+        if (globals.db === handle) {
+          prevGlobalDb = globals.db
+          globals.db = reserved
+          swappedGlobalDb = true
+        }
+      }
+    }
+    catch {
+      // Fall back to direct handle below.
+    }
+  }
+
+  state.sandboxed = sandbox
+  state.readOnly = readOnly
 
   let usedSavepoint = false
   let txStarted = false
   let sqliteQueryOnlyPrev: number | null = null
   let setSqliteQueryOnly = false
+  const releaseReserved = async (): Promise<void> => {
+    if (swappedGlobalDb) {
+      globals.db = prevGlobalDb
+      swappedGlobalDb = false
+    }
+    if (reservedConn && typeof reservedConn.release === 'function') {
+      try {
+        await reservedConn.release()
+      }
+      catch {
+        // Best-effort pool release.
+      }
+      reservedConn = null
+    }
+  }
+
   if (readOnly) {
     try {
-      const prevRows = await runRawSql(handle, 'PRAGMA query_only')
+      const prevRows = await runRawSql(activeHandle, 'PRAGMA query_only')
       const prevVal = prevRows[0] ? Number(Object.values(prevRows[0])[0] ?? 0) : 0
       sqliteQueryOnlyPrev = Number.isFinite(prevVal) ? prevVal : 0
-      await execControlSql(handle, 'PRAGMA query_only = ON')
+      await execControlSql(activeHandle, 'PRAGMA query_only = ON')
       setSqliteQueryOnly = true
     }
     catch {
@@ -223,14 +271,14 @@ async function enterDbGuards(handle: unknown, opts: { sandbox?: boolean, readOnl
     // PostgreSQL supports `BEGIN TRANSACTION READ ONLY`; MySQL requires `SET TRANSACTION READ ONLY` BEFORE `START TRANSACTION`.
     let readOnlyTxStarted = false
     try {
-      await execControlSql(handle, 'BEGIN TRANSACTION READ ONLY')
+      await execControlSql(activeHandle, 'BEGIN TRANSACTION READ ONLY')
       readOnlyTxStarted = true
       txStarted = true
     }
     catch {
       try {
-        await execControlSql(handle, 'SET TRANSACTION READ ONLY')
-        await execControlSql(handle, 'START TRANSACTION')
+        await execControlSql(activeHandle, 'SET TRANSACTION READ ONLY')
+        await execControlSql(activeHandle, 'START TRANSACTION')
         readOnlyTxStarted = true
         txStarted = true
       }
@@ -238,19 +286,21 @@ async function enterDbGuards(handle: unknown, opts: { sandbox?: boolean, readOnl
         // Fail closed below.
       }
     }
-    if (!readOnlyTxStarted)
+    if (!readOnlyTxStarted) {
+      await releaseReserved()
       throw new Error('Read-only mode could not start a read-only database transaction on this connection.')
+    }
   }
   else if (sandbox) {
     try {
-      await execControlSql(handle, 'BEGIN')
+      await execControlSql(activeHandle, 'BEGIN')
       txStarted = true
     }
     catch (error) {
       const msg = error instanceof Error ? error.message : String(error)
       if (/transaction/i.test(msg)) {
         try {
-          await execControlSql(handle, 'SAVEPOINT __tinker_sandbox')
+          await execControlSql(activeHandle, 'SAVEPOINT __tinker_sandbox')
           usedSavepoint = true
           txStarted = true
         }
@@ -259,19 +309,21 @@ async function enterDbGuards(handle: unknown, opts: { sandbox?: boolean, readOnl
         }
       }
     }
-    if (!txStarted)
+    if (!txStarted) {
+      await releaseReserved()
       throw new Error('Sandbox mode could not start a rollback transaction on this connection.')
+    }
   }
 
   state.cleanup = async () => {
     if (txStarted) {
       try {
         if (usedSavepoint) {
-          await execControlSql(handle, 'ROLLBACK TO SAVEPOINT __tinker_sandbox')
-          await execControlSql(handle, 'RELEASE SAVEPOINT __tinker_sandbox')
+          await execControlSql(activeHandle, 'ROLLBACK TO SAVEPOINT __tinker_sandbox')
+          await execControlSql(activeHandle, 'RELEASE SAVEPOINT __tinker_sandbox')
         }
         else {
-          await execControlSql(handle, 'ROLLBACK')
+          await execControlSql(activeHandle, 'ROLLBACK')
         }
         if (sandbox)
           state.rolledBack = true
@@ -282,12 +334,13 @@ async function enterDbGuards(handle: unknown, opts: { sandbox?: boolean, readOnl
     }
     if (setSqliteQueryOnly) {
       try {
-        await execControlSql(handle, sqliteQueryOnlyPrev ? 'PRAGMA query_only = ON' : 'PRAGMA query_only = OFF')
+        await execControlSql(activeHandle, sqliteQueryOnlyPrev ? 'PRAGMA query_only = ON' : 'PRAGMA query_only = OFF')
       }
       catch {
         // Best-effort restore.
       }
     }
+    await releaseReserved()
   }
   return state
 }
@@ -369,23 +422,71 @@ function resolveSafeChain(segments: string[], root: Record<string, unknown>): un
   return current
 }
 
+function writeAllFd(fd: number, text: string): void {
+  const buf = Buffer.from(text, 'utf8')
+  let offset = 0
+  let eagainRetries = 0
+  while (offset < buf.length) {
+    try {
+      const written = writeSync(fd, buf, offset, buf.length - offset)
+      if (written <= 0)
+        break
+      offset += written
+      eagainRetries = 0
+    }
+    catch (error) {
+      const code = (error as { code?: string }).code
+      if (code === 'EINTR')
+        continue
+      if (code === 'EAGAIN' && eagainRetries < 50) {
+        eagainRetries++
+        Bun.sleepSync(2)
+        continue
+      }
+      throw error
+    }
+  }
+}
+
+const BUN_INTERNAL_GLOBAL_RE = /^(?:__tinker|__using_|__callDispose_|__decorateElement_|__decoratorStart_|__runInitializers_|__bun_temp_ref_|import_bun_wrap|_init\$|_dec\$)/
+const MAX_NON_STDIO_FRAMES_PER_EVAL = 500
+
 async function serveTinkerCompat(options: ServeOptions = {}): Promise<{ ok: boolean, session: TinkerSession }> {
   const { input, write: writeOption, once, ...sessionOptions } = options
   const write = writeOption ?? ((text: string) => {
-    writeSync(1, text)
+    writeAllFd(1, text)
   })
   const send = (frame: TinkerExtendedWireFrame): void => write(encodeFrame(frame as never))
 
   const cancelledIds = new Set<string>()
   const outputCaps = new Map<string, { bytes: number, truncated: boolean }>()
+  const nonStdioCaps = new Map<string, { count: number, truncated: boolean }>()
   const evalMetaById = new Map<string, { sandboxed?: boolean, rolledBack?: boolean, readOnly?: boolean }>()
   const deferredTerminalFrames = new Map<string, TinkerFrame[]>()
   const onFrame = (frame: TinkerFrame): void => {
     const id = 'id' in frame ? frame.id : undefined
     if (id && cancelledIds.has(id)) {
-      if (frame.type === 'done')
+      if (frame.type === 'done') {
         cancelledIds.delete(id)
+        outputCaps.delete(id)
+        nonStdioCaps.delete(id)
+      }
       return
+    }
+    if (id && (frame.type === 'dump' || frame.type === 'probe' || frame.type === 'query' || frame.type === 'log')) {
+      let state = nonStdioCaps.get(id)
+      if (!state) {
+        state = { count: 0, truncated: false }
+        nonStdioCaps.set(id, state)
+      }
+      if (state.truncated)
+        return
+      state.count++
+      if (state.count > MAX_NON_STDIO_FRAMES_PER_EVAL) {
+        state.truncated = true
+        send({ type: 'stderr', id, text: `[${frame.type} frames exceeded ${MAX_NON_STDIO_FRAMES_PER_EVAL} limit and were truncated]\n` })
+        return
+      }
     }
     if (id && (frame.type === 'stdout' || frame.type === 'stderr')) {
       let state = outputCaps.get(id)
@@ -410,8 +511,10 @@ async function serveTinkerCompat(options: ServeOptions = {}): Promise<{ ok: bool
     }
     if (id && (frame.type === 'result' || frame.type === 'error' || frame.type === 'done')) {
       const meta = evalMetaById.get(id)
-      if (frame.type === 'done')
+      if (frame.type === 'done') {
         outputCaps.delete(id)
+        nonStdioCaps.delete(id)
+      }
       if (meta) {
         const queued = deferredTerminalFrames.get(id) ?? []
         queued.push(frame)
@@ -430,12 +533,12 @@ async function serveTinkerCompat(options: ServeOptions = {}): Promise<{ ok: bool
   const globals = globalThis as Record<string, unknown>
   const baselineGlobals = new Set<string>(Object.getOwnPropertyNames(globalThis))
   const driverGlobals = new Set<string>()
+  const driverShadowedDescriptors = new Map<string, PropertyDescriptor | undefined>()
   const sessionVariables = new Set<string>()
   let cachedDriver: { driver: TinkerDriver, info: TinkerDriverInfo } | null | undefined
 
   send({ type: 'ready', session: session.info, protocol: Math.max(PROTOCOL_VERSION, 3) })
 
-  let ok = true
   let stopped = false
 
   if (once !== undefined) {
@@ -445,24 +548,109 @@ async function serveTinkerCompat(options: ServeOptions = {}): Promise<{ ok: bool
 
   const decoder = new TextDecoder()
   let buffered = ''
+  let discardingUntilNewline = false
   const source = input ?? (Bun.stdin.stream() as unknown as AsyncIterable<Uint8Array>)
   interface EvalEntry { id: string, controller: AbortController, promise: Promise<void>, cancelled: boolean }
   const pendingEvals = new Set<Promise<void>>()
   const activeEvals = new Map<string, EvalEntry>()
   let needsFreshSession = false
+  let sessionRecreatePromise: Promise<void> | undefined
+  let dbGuardChain: Promise<void> = Promise.resolve()
   let evalCounter = 0
   let driverReloadSeq = 0
 
-  const drainPending = async (): Promise<void> => {
-    while (pendingEvals.size > 0)
-      await Promise.all([...pendingEvals])
+  const withDbGuardLock = async <T>(fn: () => Promise<T>): Promise<T> => {
+    const prev = dbGuardChain
+    let release!: () => void
+    dbGuardChain = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    await prev
+    try {
+      return await fn()
+    }
+    finally {
+      release()
+    }
+  }
+
+  const ensureFreshSession = async (): Promise<void> => {
+    if (!needsFreshSession || hasNativeCancel)
+      return
+    if (!sessionRecreatePromise) {
+      sessionRecreatePromise = (async () => {
+        const wasBooted = session.info.booted
+        session.dispose()
+        // Recreate with a no-op boot function when previously booted so `@stacksjs/tinker` does not
+        // re-run full app boot while we re-attach query/log hooks if available.
+        session = await createTinkerSession({
+          ...sessionOptions,
+          boot: false,
+          onFrame,
+        }) as ExtendedTinkerSession
+        if (wasBooted) {
+          // Re-attach SQL query hooks dropped by `session.dispose()` when `@stacksjs/query-builder` is present.
+          try {
+            const qbMod = '@stacksjs/query-builder'
+            const qb = await import(qbMod) as { registerPersistentQueryHooks?: (hooks: { onQuery?: (entry: { sql?: string, query?: string, params?: unknown[], duration?: number, durationMs?: number }) => void }) => void }
+            if (typeof qb.registerPersistentQueryHooks === 'function') {
+              qb.registerPersistentQueryHooks({
+                onQuery: (entry) => {
+                  const head = [...activeEvals.keys()][0]
+                  if (!head)
+                    return
+                  const sqlText = entry.sql ?? entry.query ?? ''
+                  if (!sqlText)
+                    return
+                  onFrame({
+                    type: 'query',
+                    id: head,
+                    sql: sqlText,
+                    ...(Array.isArray(entry.params) ? { params: entry.params } : {}),
+                    durationMs: entry.durationMs ?? entry.duration ?? 0,
+                  } as unknown as TinkerFrame)
+                },
+              })
+            }
+          }
+          catch {
+            // Query builder absent in plain Bun projects.
+          }
+        }
+        needsFreshSession = false
+      })().finally(() => {
+        sessionRecreatePromise = undefined
+      })
+    }
+    await sessionRecreatePromise
+  }
+
+  const drainPending = async (timeoutMs?: number): Promise<void> => {
+    const work = (async () => {
+      while (pendingEvals.size > 0)
+        await Promise.all([...pendingEvals])
+    })()
+    if (!timeoutMs) {
+      await work
+      return
+    }
+    let timer: ReturnType<typeof setTimeout> | undefined
+    await Promise.race([
+      work,
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, timeoutMs)
+        timer.unref?.()
+      }),
+    ])
+    if (timer)
+      clearTimeout(timer)
   }
 
   const withId = (id?: string): { id?: string } => (id ? { id } : {})
 
   const recordNewSessionVariables = (before: Set<string>): void => {
     for (const key of Object.getOwnPropertyNames(globalThis)) {
-      if (before.has(key) || baselineGlobals.has(key) || driverGlobals.has(key) || key.startsWith('__tinker'))
+      if (before.has(key) || baselineGlobals.has(key) || driverGlobals.has(key) || BUN_INTERNAL_GLOBAL_RE.test(key))
         continue
       sessionVariables.add(key)
     }
@@ -483,11 +671,6 @@ async function serveTinkerCompat(options: ServeOptions = {}): Promise<{ ok: bool
     }
 
     if (reload) {
-      for (const oldKey of driverGlobals) {
-        delete globals[oldKey]
-        baselineGlobals.delete(oldKey)
-      }
-      driverGlobals.clear()
       try {
         const req = createRequire(filePath)
         delete req.cache[filePath]
@@ -501,14 +684,31 @@ async function serveTinkerCompat(options: ServeOptions = {}): Promise<{ ok: bool
     const driver = (loaded.default ?? loaded) as TinkerDriver
     if (typeof driver.boot === 'function')
       await driver.boot()
-    if (typeof driver.globals === 'function') {
-      const provided = await driver.globals()
-      if (provided && typeof provided === 'object') {
-        for (const [key, value] of Object.entries(provided)) {
-          globals[key] = value
-          driverGlobals.add(key)
-          baselineGlobals.add(key)
+    const provided = typeof driver.globals === 'function' ? await driver.globals() : null
+
+    // Restore previously shadowed globals ONLY after the new driver compiled and booted cleanly.
+    if (reload) {
+      for (const oldKey of driverGlobals) {
+        const prevDesc = driverShadowedDescriptors.get(oldKey)
+        if (prevDesc) {
+          Object.defineProperty(globalThis, oldKey, prevDesc)
         }
+        else {
+          delete globals[oldKey]
+          baselineGlobals.delete(oldKey)
+        }
+      }
+      driverGlobals.clear()
+      driverShadowedDescriptors.clear()
+    }
+
+    if (provided && typeof provided === 'object') {
+      for (const [key, value] of Object.entries(provided)) {
+        if (!driverShadowedDescriptors.has(key))
+          driverShadowedDescriptors.set(key, Object.getOwnPropertyDescriptor(globalThis, key))
+        globals[key] = value
+        driverGlobals.add(key)
+        baselineGlobals.add(key)
       }
     }
     globals.__tinkerbelleDriver = driver
@@ -666,12 +866,32 @@ async function serveTinkerCompat(options: ServeOptions = {}): Promise<{ ok: bool
       return tables
     }
     catch {
-      for (const schemaExpr of ['current_schema()', 'DATABASE()']) {
+      const dialectQueries: Array<{ schemaExpr: string, param: string }> = [
+        { schemaExpr: 'current_schema()', param: '$1' },
+        { schemaExpr: 'DATABASE()', param: '?' },
+      ]
+      for (const { schemaExpr, param } of dialectQueries) {
         try {
+          const whereClause = tableFilter ? `WHERE table_schema = ${schemaExpr} AND table_name = ${param}` : `WHERE table_schema = ${schemaExpr}`
+          const params = tableFilter ? [tableFilter] : []
           const colRows = await runRawSql(
             handle,
-            `SELECT table_name AS tbl, column_name AS name, data_type AS type, is_nullable AS nullable, column_default AS dflt FROM information_schema.columns WHERE table_schema = ${schemaExpr} ORDER BY table_name, ordinal_position`,
+            `SELECT table_name AS tbl, column_name AS name, data_type AS type, is_nullable AS nullable, column_default AS dflt FROM information_schema.columns ${whereClause} ORDER BY table_name, ordinal_position`,
+            params,
           )
+          const pkSet = new Set<string>()
+          try {
+            const pkRows = await runRawSql(
+              handle,
+              `SELECT kcu.table_name AS tbl, kcu.column_name AS col FROM information_schema.table_constraints tc JOIN information_schema.key_column_usage kcu ON tc.constraint_name = kcu.constraint_name AND tc.table_schema = kcu.table_schema AND tc.table_name = kcu.table_name WHERE tc.constraint_type = 'PRIMARY KEY' AND tc.table_schema = ${schemaExpr}${tableFilter ? ` AND tc.table_name = ${param}` : ''}`,
+              params,
+            )
+            for (const row of pkRows)
+              pkSet.add(`${String(row.tbl ?? row.TABLE_NAME ?? '')}\0${String(row.col ?? row.COLUMN_NAME ?? '')}`)
+          }
+          catch {
+            // Ignore if PK introspection is unavailable.
+          }
           const grouped = new Map<string, TinkerTableColumn[]>()
           for (const col of colRows) {
             const tbl = String(col.tbl ?? col.TBL ?? col.table_name ?? col.TABLE_NAME ?? '')
@@ -682,10 +902,12 @@ async function serveTinkerCompat(options: ServeOptions = {}): Promise<{ ok: bool
               list = []
               grouped.set(tbl, list)
             }
+            const colName = String(col.name ?? col.COLUMN_NAME ?? '')
             list.push({
-              name: String(col.name ?? col.COLUMN_NAME ?? ''),
+              name: colName,
               type: String(col.type ?? col.DATA_TYPE ?? ''),
               nullable: String(col.nullable ?? col.IS_NULLABLE ?? 'YES').toUpperCase() === 'YES',
+              ...(pkSet.has(`${tbl}\0${colName}`) ? { primaryKey: true } : {}),
               ...(col.dflt !== undefined && col.dflt !== null ? { defaultValue: col.dflt } : {}),
             })
           }
@@ -725,14 +947,14 @@ async function serveTinkerCompat(options: ServeOptions = {}): Promise<{ ok: bool
     const chainMatch = /([A-Z_$][\w$]*(?:\.[A-Z_$][\w$]*)*)\.([A-Z_$][\w$]*)?$/i.exec(before)
     if (chainMatch) {
       const target = resolveSafeChain(chainMatch[1]!.split('.'), globals)
-      return collectPropertyCompletions(target, chainMatch[2] ?? '')
+      return collectPropertyCompletions(target, chainMatch[2] ?? '').slice(0, 400)
     }
     const identMatch = /([A-Z_$][\w$]*)$/i.exec(before)
     const prefix = identMatch ? identMatch[1]! : ''
     const lowerPrefix = prefix.toLowerCase()
     const items = new Map<string, TinkerCompletionItem>()
     const add = (label: string, kind: TinkerCompletionKind, detail?: string): void => {
-      if (label.startsWith('__tinker') || items.has(label))
+      if (BUN_INTERNAL_GLOBAL_RE.test(label) || items.has(label))
         return
       if (prefix && !label.toLowerCase().startsWith(lowerPrefix))
         return
@@ -742,17 +964,22 @@ async function serveTinkerCompat(options: ServeOptions = {}): Promise<{ ok: bool
       add(model.name, 'model', model.table ? `model (${model.table})` : 'model')
     for (const variable of sessionVariables) {
       let detail: string | undefined
-      try { detail = typeof globals[variable] }
+      try {
+        const desc = Object.getOwnPropertyDescriptor(globalThis, variable)
+        detail = desc ? ('value' in desc ? typeof desc.value : 'getter') : undefined
+      }
       catch { detail = undefined }
       add(variable, 'variable', detail)
     }
     for (const name of Object.getOwnPropertyNames(globalThis)) {
-      if (name.startsWith('__tinker') || items.has(name))
+      if (BUN_INTERNAL_GLOBAL_RE.test(name) || items.has(name))
         continue
       let detail: string | undefined
       try {
-        const val = globals[name]
-        detail = typeof val === 'function' ? 'function' : typeof val
+        const desc = Object.getOwnPropertyDescriptor(globalThis, name)
+        if (!desc)
+          continue
+        detail = 'value' in desc ? (typeof desc.value === 'function' ? 'function' : typeof desc.value) : 'getter'
       }
       catch { continue }
       add(name, 'global', detail)
@@ -764,7 +991,7 @@ async function serveTinkerCompat(options: ServeOptions = {}): Promise<{ ok: bool
       const aExact = prefix ? (a.label.startsWith(prefix) ? 0 : 1) : 0
       const bExact = prefix ? (b.label.startsWith(prefix) ? 0 : 1) : 0
       return (aExact - bExact) || (kindRank[a.kind] - kindRank[b.kind]) || a.label.localeCompare(b.label)
-    })
+    }).slice(0, 400)
   }
 
   const resetSession = (): void => {
@@ -793,63 +1020,115 @@ async function serveTinkerCompat(options: ServeOptions = {}): Promise<{ ok: bool
       return session.sql(query, params, sqlOptions)
     if (sqlOptions.readOnly)
       assertReadOnlySql(query)
-    const handle = await resolveDbHandle()
-    const dbGuard = await enterDbGuards(handle, sqlOptions)
-    const started = performance.now()
-    try {
-      const rows = await runRawSql(handle, query, params)
-      const durationMs = Math.round((performance.now() - started) * 100) / 100
-      const columnSet = new Set<string>()
-      for (const row of rows) {
-        for (const key of Object.keys(row))
-          columnSet.add(key)
+    return withDbGuardLock(async () => {
+      const handle = await resolveDbHandle()
+      const dbGuard = await enterDbGuards(handle, { ...sqlOptions, requireHandle: true })
+      const started = performance.now()
+      try {
+        const rows = await runRawSql(handle, query, params)
+        const durationMs = Math.round((performance.now() - started) * 100) / 100
+        const columnSet = new Set<string>()
+        for (const row of rows) {
+          for (const key of Object.keys(row))
+            columnSet.add(key)
+        }
+        await dbGuard.cleanup()
+        return {
+          rows,
+          columns: [...columnSet],
+          durationMs,
+          ...(dbGuard.sandboxed ? { sandboxed: true, rolledBack: dbGuard.rolledBack } : {}),
+          ...(dbGuard.readOnly ? { readOnly: true } : {}),
+        }
       }
-      await dbGuard.cleanup()
-      return {
-        rows,
-        columns: [...columnSet],
-        durationMs,
-        ...(dbGuard.sandboxed ? { sandboxed: true, rolledBack: dbGuard.rolledBack } : {}),
-        ...(dbGuard.readOnly ? { readOnly: true } : {}),
+      catch (error) {
+        await dbGuard.cleanup()
+        throw error
+      }
+    })
+  }
+
+  const stripLeadingSqlComments = (sql: string): string => {
+    let s = sql.trimStart()
+    for (;;) {
+      if (s.startsWith('--')) {
+        const nl = s.indexOf('\n')
+        s = nl === -1 ? '' : s.slice(nl + 1).trimStart()
+      }
+      else if (s.startsWith('/*')) {
+        const end = s.indexOf('*/')
+        if (end === -1)
+          break
+        s = s.slice(end + 2).trimStart()
+      }
+      else {
+        break
       }
     }
-    catch (error) {
-      await dbGuard.cleanup()
-      throw error
-    }
+    return s
   }
 
   const runExplain = async (query: string, params: unknown[] = []): Promise<TinkerExplainResult> => {
     if (typeof session.explain === 'function')
       return session.explain(query, params)
-    const stripped = query.trim().replace(/^EXPLAIN(?:\s+QUERY\s+PLAN)?\s+/i, '').trim()
+    const stripped = stripLeadingSqlComments(query).replace(/^EXPLAIN(?:\s+QUERY\s+PLAN)?\s+/i, '').trim()
     assertReadOnlySql(stripped)
-    const handle = await resolveDbHandle()
-    const dbGuard = await enterDbGuards(handle, { readOnly: true })
-    const started = performance.now()
-    try {
-      let dialect: TinkerExplainResult['dialect'] = 'unknown'
-      let plan: Record<string, unknown>[]
+    return withDbGuardLock(async () => {
+      const handle = await resolveDbHandle()
+      const cfg = await resolveConfigObject()
+      const configuredDriver = String((cfg?.database as Record<string, unknown> | undefined)?.default ?? '').toLowerCase()
+      const preferNonSqlite = configuredDriver.includes('postgres') || configuredDriver.includes('pg') || configuredDriver.includes('mysql') || configuredDriver.includes('maria')
+      const dbGuard = await enterDbGuards(handle, { readOnly: true, requireHandle: true })
+      const started = performance.now()
       try {
-        plan = await runRawSql(handle, `EXPLAIN QUERY PLAN ${stripped}`, params)
-        dialect = 'sqlite'
+        let dialect: TinkerExplainResult['dialect'] = 'unknown'
+        let plan: Record<string, unknown>[]
+        const runStandardExplain = async (): Promise<Record<string, unknown>[]> => {
+          const rows = await runRawSql(handle, `EXPLAIN ${stripped}`, params)
+          const sample = rows[0] ?? {}
+          if ('QUERY PLAN' in sample || 'query plan' in sample)
+            dialect = 'postgres'
+          else if ('select_type' in sample || 'access_type' in sample || 'possible_keys' in sample)
+            dialect = 'mysql'
+          return rows
+        }
+        if (preferNonSqlite) {
+          plan = await runStandardExplain()
+        }
+        else {
+          // Wrap the SQLite `EXPLAIN QUERY PLAN` probe in a SAVEPOINT so a syntax error on PostgreSQL
+          // rolls back cleanly instead of leaving the read-only transaction in `25P02` aborted state.
+          let savepointActive = false
+          try {
+            await execControlSql(handle, 'SAVEPOINT __tinker_explain')
+            savepointActive = true
+          }
+          catch {
+            // Standalone SQLite connection outside a transaction.
+          }
+          try {
+            plan = await runRawSql(handle, `EXPLAIN QUERY PLAN ${stripped}`, params)
+            dialect = 'sqlite'
+            if (savepointActive)
+              await execControlSql(handle, 'RELEASE SAVEPOINT __tinker_explain').catch(() => {})
+          }
+          catch {
+            if (savepointActive) {
+              await execControlSql(handle, 'ROLLBACK TO SAVEPOINT __tinker_explain').catch(() => {})
+              await execControlSql(handle, 'RELEASE SAVEPOINT __tinker_explain').catch(() => {})
+            }
+            plan = await runStandardExplain()
+          }
+        }
+        const durationMs = Math.round((performance.now() - started) * 100) / 100
+        await dbGuard.cleanup()
+        return { dialect, query: stripped, plan, durationMs }
       }
-      catch {
-        plan = await runRawSql(handle, `EXPLAIN ${stripped}`, params)
-        const sample = plan[0] ?? {}
-        if ('QUERY PLAN' in sample || 'query plan' in sample)
-          dialect = 'postgres'
-        else if ('select_type' in sample || 'access_type' in sample || 'possible_keys' in sample)
-          dialect = 'mysql'
+      catch (error) {
+        await dbGuard.cleanup()
+        throw error
       }
-      const durationMs = Math.round((performance.now() - started) * 100) / 100
-      await dbGuard.cleanup()
-      return { dialect, query: stripped, plan, durationMs }
-    }
-    catch (error) {
-      await dbGuard.cleanup()
-      throw error
-    }
+    })
   }
 
   const inspectQueue = async (limit = 20): Promise<TinkerQueueStatus> => {
@@ -873,7 +1152,11 @@ async function serveTinkerCompat(options: ServeOptions = {}): Promise<{ ok: bool
           ...(stats.deadLetter !== undefined ? { deadLetter: Number(stats.deadLetter) } : {}),
           queues: Array.isArray(stats.queues) ? stats.queues : [],
           recentFailed: Array.isArray(stats.recentFailed)
-            ? stats.recentFailed.slice(0, safeLimit).map(item => ({ ...item, ...(item.payload !== undefined ? { payload: redactConfigValue(item.payload) } : {}) }))
+            ? stats.recentFailed.slice(0, safeLimit).map(item => ({
+                ...item,
+                ...(item.payload !== undefined ? { payload: redactConfigValue(item.payload) } : {}),
+                ...(typeof item.error === 'string' ? { error: redactUrlCredentials(item.error).slice(0, 1000) } : {}),
+              }))
             : [],
         }
       }
@@ -975,8 +1258,9 @@ async function serveTinkerCompat(options: ServeOptions = {}): Promise<{ ok: bool
           val = storeObj.get(exactKey)
         }
         else if (typeof storeObj.get === 'function') {
+          const hasExplicit = typeof storeObj.has === 'function' ? Boolean(await (storeObj.has as (k: string) => unknown)(exactKey)) : undefined
           val = await (storeObj.get as (k: string) => unknown)(exactKey)
-          found = val !== undefined && val !== null
+          found = hasExplicit !== undefined ? hasExplicit : val !== undefined
         }
         else if (exactKey !== '__proto__' && exactKey !== 'prototype' && exactKey !== 'constructor' && Object.hasOwn(storeObj, exactKey)) {
           found = true
@@ -984,31 +1268,91 @@ async function serveTinkerCompat(options: ServeOptions = {}): Promise<{ ok: bool
         }
         return { driver, key: exactKey, found, entries: found ? [redactEntry(exactKey, val)] : [] }
       }
+      const escapeGlob = (s: string): string => s.replace(/[\\*?[\]]/g, ch => `\\${ch}`)
+      const globPattern = prefix ? `${escapeGlob(prefix)}*` : '*'
       let keys: string[] = []
-      if (storeObj instanceof Map)
+      let truncatedFromScan = false
+      if (storeObj instanceof Map) {
         keys = [...storeObj.keys()].map(String)
+      }
+      else if (typeof storeObj.scanIterator === 'function') {
+        const iter = (storeObj.scanIterator as (opts: { MATCH: string, COUNT: number }) => AsyncIterable<string | string[]>)({ MATCH: globPattern, COUNT: Math.min(safeLimit * 2, 200) })
+        for await (const item of iter) {
+          const batch = Array.isArray(item) ? item : [item]
+          for (const k of batch) {
+            keys.push(String(k))
+            if (keys.length > safeLimit) {
+              truncatedFromScan = true
+              break
+            }
+          }
+          if (truncatedFromScan)
+            break
+        }
+      }
+      else if (typeof storeObj.scan === 'function') {
+        let cursor = '0'
+        for (let rounds = 0; rounds < 10 && keys.length <= safeLimit; rounds++) {
+          const reply = await (storeObj.scan as (c: string, match: string, p: string, count: string, n: number) => Promise<unknown>)(cursor, 'MATCH', globPattern, 'COUNT', Math.min(safeLimit * 2, 200))
+          const nextCursor = Array.isArray(reply) ? String(reply[0] ?? '0') : String((reply as { cursor?: unknown })?.cursor ?? '0')
+          const batch = Array.isArray(reply) ? (Array.isArray(reply[1]) ? reply[1] : []) : (Array.isArray((reply as { keys?: unknown[] })?.keys) ? (reply as { keys: unknown[] }).keys : [])
+          for (const k of batch) {
+            keys.push(String(k))
+            if (keys.length > safeLimit) {
+              truncatedFromScan = true
+              break
+            }
+          }
+          cursor = nextCursor
+          if (cursor === '0')
+            break
+        }
+      }
       else if (typeof storeObj.keys === 'function') {
-        const rawKeys = await (storeObj.keys as (pattern?: string) => unknown)(prefix ? `${prefix}*` : '*')
+        const rawKeys = await (storeObj.keys as (pattern?: string) => unknown)(globPattern)
         keys = Array.isArray(rawKeys) ? rawKeys.map(String) : []
       }
-      else if (storeObj.store instanceof Map)
+      else if (storeObj.store instanceof Map) {
         keys = [...(storeObj.store as Map<unknown, unknown>).keys()].map(String)
-      else if (typeof storeObj.get !== 'function')
+      }
+      else if (typeof storeObj.get !== 'function') {
         keys = Object.keys(storeObj)
+      }
       const matched = keys.filter(k => !prefix || k.startsWith(prefix)).sort()
-      const truncated = matched.length > safeLimit
+      const truncated = truncatedFromScan || matched.length > safeLimit
+      const slice = matched.slice(0, safeLimit)
       const entries: TinkerCacheEntry[] = []
-      for (const k of matched.slice(0, safeLimit)) {
-        const val = storeObj instanceof Map
-          ? storeObj.get(k)
-          : typeof storeObj.get === 'function'
-            ? await (storeObj.get as (key: string) => unknown)(k)
-            : storeObj.store instanceof Map
-              ? (storeObj.store as Map<unknown, unknown>).get(k)
-              : storeObj[k]
-        entries.push(redactEntry(k, val))
+      if (storeObj instanceof Map) {
+        for (const k of slice)
+          entries.push(redactEntry(k, storeObj.get(k)))
+      }
+      else if (typeof storeObj.get === 'function') {
+        const CHUNK = 16
+        for (let i = 0; i < slice.length; i += CHUNK) {
+          const part = slice.slice(i, i + CHUNK)
+          const settled = await Promise.allSettled(part.map(k => Promise.resolve((storeObj.get as (key: string) => unknown)(k))))
+          for (let j = 0; j < part.length; j++) {
+            const res = settled[j]!
+            entries.push(redactEntry(part[j]!, res.status === 'fulfilled' ? res.value : '[Unavailable]'))
+          }
+        }
+      }
+      else if (storeObj.store instanceof Map) {
+        const backing = storeObj.store as Map<unknown, unknown>
+        for (const k of slice)
+          entries.push(redactEntry(k, backing.get(k)))
+      }
+      else {
+        for (const k of slice)
+          entries.push(redactEntry(k, storeObj[k]))
       }
       return { driver, ...(prefix ? { prefix } : {}), entries, ...(truncated ? { truncated: true } : {}) }
+    }
+    const parseExpiration = (raw: unknown): number | null => {
+      if (raw === null || raw === undefined)
+        return null
+      const num = typeof raw === 'bigint' ? Number(raw) : Number(raw)
+      return Number.isFinite(num) ? Math.max(0, num - Math.floor(Date.now() / 1000)) : null
     }
     const handle = await resolveDbHandle()
     if (handle) {
@@ -1016,10 +1360,15 @@ async function serveTinkerCompat(options: ServeOptions = {}): Promise<{ ok: bool
         if (exactKey) {
           let rows: Array<Record<string, unknown>>
           try {
-            rows = await runRawSql(handle, 'SELECT key, value, expiration FROM cache WHERE key = ? LIMIT 1', [exactKey])
+            rows = await runRawSql(handle, 'SELECT "key", value, expiration FROM cache WHERE "key" = ? LIMIT 1', [exactKey])
           }
           catch {
-            rows = await runRawSql(handle, 'SELECT key, value, expiration FROM cache WHERE key = $1 LIMIT 1', [exactKey])
+            try {
+              rows = await runRawSql(handle, 'SELECT "key", value, expiration FROM cache WHERE "key" = $1 LIMIT 1', [exactKey])
+            }
+            catch {
+              rows = await runRawSql(handle, 'SELECT `key`, value, expiration FROM cache WHERE `key` = ? LIMIT 1', [exactKey])
+            }
           }
           if (!rows.length)
             return { driver: 'database', key: exactKey, found: false, entries: [] }
@@ -1028,21 +1377,30 @@ async function serveTinkerCompat(options: ServeOptions = {}): Promise<{ ok: bool
           if (typeof val === 'string') {
             try { val = JSON.parse(val) } catch { /* raw */ }
           }
-          const ttl = typeof row.expiration === 'number' ? Math.max(0, row.expiration - Math.floor(Date.now() / 1000)) : null
-          return { driver: 'database', key: exactKey, found: true, entries: [redactEntry(String(row.key), val, ttl)] }
+          return { driver: 'database', key: exactKey, found: true, entries: [redactEntry(String(row.key), val, parseExpiration(row.expiration))] }
         }
         const escapedPrefix = prefix.replace(/[\\%_]/g, ch => `\\${ch}`)
         let rows: Array<Record<string, unknown>>
         if (prefix) {
           try {
-            rows = await runRawSql(handle, `SELECT key, value, expiration FROM cache WHERE key LIKE ? ESCAPE '\\' ORDER BY key LIMIT ${safeLimit + 1}`, [`${escapedPrefix}%`])
+            rows = await runRawSql(handle, `SELECT "key", value, expiration FROM cache WHERE "key" LIKE ? ESCAPE '\\' ORDER BY "key" LIMIT ${safeLimit + 1}`, [`${escapedPrefix}%`])
           }
           catch {
-            rows = await runRawSql(handle, `SELECT key, value, expiration FROM cache WHERE key LIKE $1 ESCAPE '\\' ORDER BY key LIMIT ${safeLimit + 1}`, [`${escapedPrefix}%`])
+            try {
+              rows = await runRawSql(handle, `SELECT "key", value, expiration FROM cache WHERE "key" LIKE $1 ESCAPE '\\' ORDER BY "key" LIMIT ${safeLimit + 1}`, [`${escapedPrefix}%`])
+            }
+            catch {
+              rows = await runRawSql(handle, `SELECT \`key\`, value, expiration FROM cache WHERE \`key\` LIKE ? ESCAPE '\\\\' ORDER BY \`key\` LIMIT ${safeLimit + 1}`, [`${escapedPrefix}%`])
+            }
           }
         }
         else {
-          rows = await runRawSql(handle, `SELECT key, value, expiration FROM cache ORDER BY key LIMIT ${safeLimit + 1}`)
+          try {
+            rows = await runRawSql(handle, `SELECT "key", value, expiration FROM cache ORDER BY "key" LIMIT ${safeLimit + 1}`)
+          }
+          catch {
+            rows = await runRawSql(handle, `SELECT \`key\`, value, expiration FROM cache ORDER BY \`key\` LIMIT ${safeLimit + 1}`)
+          }
         }
         const truncated = rows.length > safeLimit
         const entries = rows.slice(0, safeLimit).map((row) => {
@@ -1050,8 +1408,7 @@ async function serveTinkerCompat(options: ServeOptions = {}): Promise<{ ok: bool
           if (typeof val === 'string') {
             try { val = JSON.parse(val) } catch { /* raw */ }
           }
-          const ttl = typeof row.expiration === 'number' ? Math.max(0, row.expiration - Math.floor(Date.now() / 1000)) : null
-          return redactEntry(String(row.key ?? ''), val, ttl)
+          return redactEntry(String(row.key ?? ''), val, parseExpiration(row.expiration))
         })
         return { driver: 'database', ...(prefix ? { prefix } : {}), entries, ...(truncated ? { truncated: true } : {}) }
       }
@@ -1143,6 +1500,8 @@ async function serveTinkerCompat(options: ServeOptions = {}): Promise<{ ok: bool
       target.controller.abort(new Error('Evaluation cancelled'))
       pendingEvals.delete(target.promise)
       activeEvals.delete(target.id)
+      outputCaps.delete(target.id)
+      nonStdioCaps.delete(target.id)
       deferredTerminalFrames.delete(target.id)
       evalMetaById.delete(target.id)
       send({ type: 'cancelled', id: target.id })
@@ -1157,42 +1516,32 @@ async function serveTinkerCompat(options: ServeOptions = {}): Promise<{ ok: bool
   const handle = async (line: string): Promise<boolean> => {
     if (!line.trim())
       return true
-    let request: TinkerExtendedRequest
+    let parsed: unknown
     try {
-      request = JSON.parse(line) as TinkerExtendedRequest
+      parsed = JSON.parse(line)
     }
     catch {
       send({ type: 'protocol-error', message: 'request is not valid JSON' })
       return true
     }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      send({ type: 'protocol-error', message: 'request must be a JSON object' })
+      return true
+    }
+    const request = parsed as TinkerExtendedRequest
 
     if (request.op === 'exit') {
       if (request.force) {
         cancelEval()
-        await drainPending()
+        await drainPending(250)
         return false
       }
       if (pendingEvals.size > 0) {
-        let timer: ReturnType<typeof setTimeout> | undefined
-        await Promise.race([
-          drainPending(),
-          new Promise<void>((resolve) => {
-            timer = setTimeout(resolve, 150)
-            timer.unref?.()
-          }),
-        ])
-        if (timer)
-          clearTimeout(timer)
+        await drainPending(150)
         const deadline = Date.now() + 250
         while (pendingEvals.size > 0 && Date.now() < deadline) {
           const cancelledAny = cancelEval()
-          await Promise.race([
-            drainPending(),
-            new Promise<void>((resolve) => {
-              const t = setTimeout(resolve, 25)
-              t.unref?.()
-            }),
-          ])
+          await drainPending(25)
           if (!cancelledAny)
             break
         }
@@ -1210,11 +1559,7 @@ async function serveTinkerCompat(options: ServeOptions = {}): Promise<{ ok: bool
       return true
     }
     if (request.op === 'eval' && typeof request.code === 'string') {
-      if (needsFreshSession && !hasNativeCancel) {
-        session.dispose()
-        session = await createTinkerSession({ ...sessionOptions, boot: false, onFrame }) as ExtendedTinkerSession
-        needsFreshSession = false
-      }
+      await ensureFreshSession()
       const evalId = request.id ?? String(++evalCounter)
       const controller = new AbortController()
       const beforeKeys = new Set<string>(Object.getOwnPropertyNames(globalThis))
@@ -1231,41 +1576,37 @@ async function serveTinkerCompat(options: ServeOptions = {}): Promise<{ ok: bool
 
       const sandbox = request.sandbox === true
       const readOnly = request.readOnly === true
-      const runEval = async (): Promise<void> => {
+      const runEvalBody = async (): Promise<void> => {
         if (hasNativeV3) {
-          const evaluation = await (session.evaluate as (code: string, opts?: Record<string, unknown>) => Promise<{ ok: boolean }>)(request.code, {
+          await (session.evaluate as (code: string, opts?: Record<string, unknown>) => Promise<{ ok: boolean }>)(request.code, {
             id: evalId,
             ...(typeof request.settle === 'boolean' ? { settle: request.settle } : {}),
             ...(sandbox ? { sandbox: true } : {}),
             ...(readOnly ? { readOnly: true } : {}),
           })
           recordNewSessionVariables(beforeKeys)
-          if (!entry.cancelled && !evaluation.ok)
-            ok = false
           return
         }
 
         // Compat sandbox/readOnly guard for older `@stacksjs/tinker` builds
         const handle = (sandbox || readOnly) ? await resolveDbHandle() : null
         const dbGuard = await enterDbGuards(handle, { sandbox, readOnly })
-        if (sandbox)
+        if (sandbox && dbGuard.sandboxed)
           globals.__tinkerSandbox = true
-        if (readOnly)
+        if (readOnly && dbGuard.readOnly)
           globals.__tinkerReadOnly = true
-        if (sandbox || readOnly) {
+        if (dbGuard.sandboxed || dbGuard.readOnly) {
           evalMetaById.set(evalId, {
-            ...(sandbox ? { sandboxed: true, rolledBack: false } : {}),
-            ...(readOnly ? { readOnly: true } : {}),
+            ...(dbGuard.sandboxed ? { sandboxed: true, rolledBack: false } : {}),
+            ...(dbGuard.readOnly ? { readOnly: true } : {}),
           })
         }
         try {
-          const evaluation = await session.evaluate(request.code, {
+          await session.evaluate(request.code, {
             id: evalId,
             ...(typeof request.settle === 'boolean' ? { settle: request.settle } : {}),
           })
           recordNewSessionVariables(beforeKeys)
-          if (!entry.cancelled && !evaluation.ok)
-            ok = false
         }
         finally {
           await dbGuard.cleanup()
@@ -1278,17 +1619,18 @@ async function serveTinkerCompat(options: ServeOptions = {}): Promise<{ ok: bool
             for (const frame of deferred) {
               send({
                 ...frame,
-                ...(sandbox ? { sandboxed: true, rolledBack: dbGuard.rolledBack } : {}),
-                ...(readOnly ? { readOnly: true } : {}),
+                ...(dbGuard.sandboxed ? { sandboxed: true, rolledBack: dbGuard.rolledBack } : {}),
+                ...(dbGuard.readOnly ? { readOnly: true } : {}),
               } as TinkerExtendedWireFrame)
             }
           }
         }
       }
 
+      const runEval = (): Promise<void> => (sandbox || readOnly) ? withDbGuardLock(runEvalBody) : runEvalBody()
+
       const evalPromise = runEval().catch((error) => {
         if (!entry.cancelled) {
-          ok = false
           const message = error instanceof Error ? error.message : String(error)
           const name = error instanceof Error ? error.name : 'Error'
           send({
@@ -1309,6 +1651,8 @@ async function serveTinkerCompat(options: ServeOptions = {}): Promise<{ ok: bool
       }).finally(() => {
         pendingEvals.delete(evalPromise)
         activeEvals.delete(evalId)
+        outputCaps.delete(evalId)
+        nonStdioCaps.delete(evalId)
         deferredTerminalFrames.delete(evalId)
         evalMetaById.delete(evalId)
         if (activeEvals.size === 0 && !hasNativeCancel)
@@ -1450,7 +1794,16 @@ async function serveTinkerCompat(options: ServeOptions = {}): Promise<{ ok: bool
 
   const MAX_STDIN_LINE_CHARS = 16 * 1024 * 1024
   outer: for await (const chunk of source) {
-    buffered += typeof chunk === 'string' ? chunk : decoder.decode(chunk, { stream: true })
+    const piece = typeof chunk === 'string' ? chunk : decoder.decode(chunk, { stream: true })
+    let text = piece
+    if (discardingUntilNewline) {
+      const nl = text.indexOf('\n')
+      if (nl === -1)
+        continue
+      discardingUntilNewline = false
+      text = text.slice(nl + 1)
+    }
+    buffered += text
     let offset = 0
     let newline = buffered.indexOf('\n', offset)
     while (newline !== -1) {
@@ -1467,14 +1820,23 @@ async function serveTinkerCompat(options: ServeOptions = {}): Promise<{ ok: bool
     if (buffered.length > MAX_STDIN_LINE_CHARS) {
       send({ type: 'protocol-error', message: 'request line exceeds 16 MiB limit' })
       buffered = ''
+      discardingUntilNewline = true
     }
   }
-  buffered += decoder.decode()
-  if (!stopped && buffered.trim())
-    await handle(buffered)
+  if (!discardingUntilNewline) {
+    buffered += decoder.decode()
+    if (!stopped && buffered.trim())
+      await handle(buffered)
+  }
 
-  await drainPending()
-  return { ok, session }
+  await drainPending(250)
+  try {
+    session.dispose()
+  }
+  catch {
+    // Ignore dispose errors on exit.
+  }
+  return { ok: true, session }
 }
 
 // Keep a reference to serveTinker so bundling retains `@stacksjs/tinker` metadata cleanly.
