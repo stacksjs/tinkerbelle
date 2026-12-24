@@ -46,8 +46,11 @@ export function cellText(value: Described | undefined): string {
 function fieldsOf(item: Described | null | undefined): Array<[string, Described]> | undefined {
   if (!item || typeof item !== 'object')
     return undefined
-  if (item.t === 'model' && Array.isArray(item.attributes))
-    return item.attributes as Array<[string, Described]>
+  if (item.t === 'model' && Array.isArray(item.attributes)) {
+    const attrs = item.attributes as Array<[string, Described]>
+    const loaded = Array.isArray(item.loaded) ? (item.loaded as Array<[string, Described]>) : []
+    return loaded.length ? [...attrs, ...loaded] : attrs
+  }
   if (item.t === 'object' && Array.isArray(item.entries))
     return item.entries as Array<[string, Described]>
   return undefined

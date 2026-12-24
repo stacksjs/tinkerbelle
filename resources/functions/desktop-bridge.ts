@@ -142,9 +142,14 @@ const CHANNEL = 'tinkerbelle-preferences'
 export function announcePreferences(preferences: unknown): void {
   if (typeof BroadcastChannel === 'undefined')
     return
-  const channel = new BroadcastChannel(CHANNEL)
-  channel.postMessage(preferences)
-  channel.close()
+  try {
+    const channel = new BroadcastChannel(CHANNEL)
+    channel.postMessage(preferences)
+    channel.close()
+  }
+  catch {
+    // Restricted webviews without BroadcastChannel fall back to focus reload.
+  }
 }
 
 /** Tell the app's other windows that something other than a preference changed (the AI key, a license), so they read it again. */
@@ -156,9 +161,19 @@ export function announceChange(): void {
 export function onPreferences(listener: (preferences: unknown) => void): () => void {
   if (typeof BroadcastChannel === 'undefined')
     return () => {}
-  const channel = new BroadcastChannel(CHANNEL)
-  channel.onmessage = event => listener(event.data)
-  return () => channel.close()
+  try {
+    const channel = new BroadcastChannel(CHANNEL)
+    channel.onmessage = event => listener(event.data)
+    return () => {
+      try {
+        channel.close()
+      }
+      catch {}
+    }
+  }
+  catch {
+    return () => {}
+  }
 }
 
 /**
@@ -170,7 +185,7 @@ export function dragWindowFrom(selector: string): () => void {
     if (!(target instanceof Element))
       return false
     // Anything that can be pressed is not a handle, or a click released a pixel off would move the window.
-    if (target.closest('button, a, input, select, textarea, [role="button"], [role="tab"], .stx-settings-search'))
+    if (target.closest('button, a, input, select, textarea, [role="button"], [role="tab"], [role="tablist"], [data-tab-pill], .stx-settings-search'))
       return false
     return Boolean(target.closest(selector))
   }

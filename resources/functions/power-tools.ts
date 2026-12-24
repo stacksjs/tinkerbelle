@@ -227,8 +227,15 @@ export function tinkerValueToPlain(value: any, depth = 0): unknown {
   switch (value.t) {
     case 'undefined': return null
     case 'null': return null
-    case 'boolean':
     case 'number':
+      if (value.v === '-0')
+        return 0
+      if (value.v === 'NaN' || value.v === 'Infinity' || value.v === '-Infinity')
+        return null
+      if (typeof value.v === 'number')
+        return Number.isFinite(value.v) ? value.v : null
+      return value.v
+    case 'boolean':
     case 'string':
     case 'date':
     case 'regexp':
@@ -332,8 +339,13 @@ function extractRowsAndColumns(ctx: ExportContext): { columns: string[], rows: R
       const rows = plainVal as Record<string, unknown>[]
       const columns = [...new Set(rows.flatMap(r => Object.keys(r)))]
       let inferred = ctx.tableName || 'records'
-      if (!ctx.tableName && ctx.value.t === 'array' && ctx.value.items?.[0]?.t === 'model' && ctx.value.items[0].model)
-        inferred = `${String(ctx.value.items[0].model).toLowerCase()}s`
+      if (!ctx.tableName && ctx.value.t === 'array' && ctx.value.items?.[0]?.t === 'model') {
+        const first = ctx.value.items[0]
+        if (typeof first.table === 'string' && first.table.trim())
+          inferred = first.table.trim()
+        else if (first.model)
+          inferred = `${String(first.model).toLowerCase()}s`
+      }
       if (columns.length > 0)
         return { columns, rows, tableName: inferred }
     }
@@ -341,17 +353,33 @@ function extractRowsAndColumns(ctx: ExportContext): { columns: string[], rows: R
     if (grid && grid.rows.length > 0) {
       const columns = grid.columns.map(c => c.key)
       let inferred = ctx.tableName || 'records'
-      if (!ctx.tableName && ctx.value.t === 'array' && ctx.value.items?.[0]?.t === 'model' && ctx.value.items[0].model)
-        inferred = `${String(ctx.value.items[0].model).toLowerCase()}s`
-      else if (!ctx.tableName && ctx.value.t === 'model' && ctx.value.model)
-        inferred = `${String(ctx.value.model).toLowerCase()}s`
+      if (!ctx.tableName && ctx.value.t === 'array' && ctx.value.items?.[0]?.t === 'model') {
+        const first = ctx.value.items[0]
+        if (typeof first.table === 'string' && first.table.trim())
+          inferred = first.table.trim()
+        else if (first.model)
+          inferred = `${String(first.model).toLowerCase()}s`
+      }
+      else if (!ctx.tableName && ctx.value.t === 'model') {
+        if (typeof ctx.value.table === 'string' && ctx.value.table.trim())
+          inferred = ctx.value.table.trim()
+        else if (ctx.value.model)
+          inferred = `${String(ctx.value.model).toLowerCase()}s`
+      }
       return { columns, rows: grid.rows as Record<string, unknown>[], tableName: inferred }
     }
     if (plainVal && typeof plainVal === 'object' && !Array.isArray(plainVal)) {
       const rec = plainVal as Record<string, unknown>
       const columns = Object.keys(rec)
+      let inferred = ctx.tableName || 'records'
+      if (!ctx.tableName && ctx.value.t === 'model') {
+        if (typeof ctx.value.table === 'string' && ctx.value.table.trim())
+          inferred = ctx.value.table.trim()
+        else if (ctx.value.model)
+          inferred = `${String(ctx.value.model).toLowerCase()}s`
+      }
       if (columns.length > 0)
-        return { columns, rows: [rec], tableName: ctx.tableName || 'records' }
+        return { columns, rows: [rec], tableName: inferred }
     }
   }
   return null

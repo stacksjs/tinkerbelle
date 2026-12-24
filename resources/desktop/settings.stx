@@ -19,6 +19,13 @@ let pendingPrefCommit = null
 
 const systemDark = useMediaQuery('(prefers-color-scheme: dark)')
 const themeClass = derived(() => prefs().theme === 'dark' || (prefs().theme !== 'light' && systemDark()) ? 'dark' : 'light')
+// Keep the document root class in sync with the active theme so native macOS controls and scrollbars match.
+effect(() => {
+  if (typeof document === 'undefined') return
+  const dark = themeClass() === 'dark'
+  document.documentElement.classList.toggle('dark', dark)
+  document.documentElement.classList.toggle('light', !dark)
+})
 // The picker says "auto" for what the preference calls "system".
 const appearance = derived(() => prefs().theme === 'system' ? 'auto' : prefs().theme)
 
@@ -123,7 +130,32 @@ async function setPref(name, value, debounceMs = 0) {
     }, debounceMs)
     return
   }
-  await commitPref(name, value, previousValue)
+  let baseline = previousValue
+  if (pendingPrefCommit && pendingPrefCommit.name === name) {
+    if (prefDebounceTimer) {
+      clearTimeout(prefDebounceTimer)
+      prefDebounceTimer = null
+    }
+    baseline = pendingPrefCommit.previousValue
+    pendingPrefCommit = null
+  }
+  await commitPref(name, value, baseline)
+}
+
+async function resetPreferences() {
+  prefNote.set('')
+  if (prefDebounceTimer) {
+    clearTimeout(prefDebounceTimer)
+    prefDebounceTimer = null
+  }
+  pendingPrefCommit = null
+  const answer = await send('/__tinkerbelle/preferences/reset', {})
+  if (!answer.ok) {
+    prefNote.set(answer.body.error || 'Could not reset preferences.')
+    return
+  }
+  prefs.set(answer.body)
+  announcePreferences(answer.body)
 }
 
 const STARTUP = [{ value: 'sandbox', label: 'The sandbox' }, { value: 'last', label: 'The last project' }, { value: 'nothing', label: 'Nothing' }]
@@ -150,13 +182,36 @@ const SUGGEST_HINT = `Otherwise only when asked with ${ALT} \\.`
 
 // ---------- AI ----------
 const ai = state({ enabled: false, provider: 'anthropic', model: '', host: '', automatic: false, hasKey: false })
+const aiModels = state({ provider: 'anthropic', defaultModel: '', presets: [], discovered: [], reachable: undefined })
 const aiKey = state('')
 const aiBusy = state(false)
 const PROVIDERS = [{ value: 'anthropic', label: 'Anthropic' }, { value: 'openai', label: 'OpenAI' }, { value: 'ollama', label: 'Ollama (on this computer)' }]
 
+const modelOptions = derived(() => {
+  const catalog = aiModels()
+  const list = catalog.provider === ai().provider
+    ? [...new Set([...(catalog.discovered || []), ...(catalog.presets || [])])]
+    : []
+  const opts = [{ value: '', label: catalog.defaultModel ? `Default (${catalog.defaultModel})` : 'Default' }]
+  for (const id of list)
+    opts.push({ value: id, label: id })
+  const current = (ai().model || '').trim()
+  if (current && !list.includes(current))
+    opts.push({ value: current, label: `${current} (custom)` })
+  return opts
+})
+
+async function loadAiModels() {
+  const response = await fetch('/__tinkerbelle/ai/models').catch(() => null)
+  if (response && response.ok) aiModels.set(await response.json())
+}
+
 async function loadAi() {
   const response = await fetch('/__tinkerbelle/ai').catch(() => null)
-  if (response && response.ok) ai.set(await response.json())
+  if (response && response.ok) {
+    ai.set(await response.json())
+    void loadAiModels()
+  }
 }
 
 // One AI setting changed. The key is sent only when one was typed, and is never read back.
@@ -170,8 +225,12 @@ async function setAi(name, value) {
         const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '')
         if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:')
           throw new Error('Ollama address must start with http:// or https://.')
-        if (host.startsWith('169.254.') || host === 'metadata.google.internal' || host === 'fd00:ec2::254')
-          throw new Error('Cloud metadata addresses cannot be used as an Ollama host.')
+        if (parsed.username || parsed.password)
+          throw new Error('Ollama address cannot include embedded credentials.')
+        if ((parsed.pathname && parsed.pathname !== '/') || parsed.search || parsed.hash)
+          throw new Error('Ollama address must be an origin only (for example http://127.0.0.1:11434).')
+        if (host.startsWith('169.254.') || host.startsWith('fe80:') || host === 'metadata.google.internal' || host === 'fd00:ec2::254')
+          throw new Error('Link-local and cloud metadata addresses cannot be used as an Ollama host.')
       }
       catch (cause) {
         aiNote.set(cause instanceof Error ? cause.message : 'Enter a valid http:// or https:// Ollama address.')
@@ -190,7 +249,12 @@ async function setAi(name, value) {
   const { hasKey: _hasKey, ...settings } = next
   const answer = await send('/__tinkerbelle/ai', settings)
   if (answer.ok) {
-    ai.set(answer.body)
+    const { hostRejected, ...saved } = answer.body
+    ai.set(saved)
+    if (hostRejected)
+      aiNote.set('That Ollama host was rejected. Use a plain http:// or https:// origin.')
+    if (name === 'provider' || name === 'host')
+      void loadAiModels()
     announceChange()
   }
   else {
@@ -238,10 +302,20 @@ async function forgetKey() {
 
 // ---------- AI tools (MCP) ----------
 const mcp = state({ enabled: false, address: '', token: '' })
+const mcpAudit = state([])
+const mcpRotating = state(false)
 
 async function loadMcp() {
   const response = await fetch('/__tinkerbelle/mcp-settings').catch(() => null)
   if (response && response.ok) mcp.set({ token: '', ...(await response.json()) })
+}
+
+async function loadMcpAudit() {
+  const response = await fetch('/__tinkerbelle/mcp-audit?limit=15').catch(() => null)
+  if (response && response.ok) {
+    const body = await response.json().catch(() => ({}))
+    mcpAudit.set(Array.isArray(body.entries) ? body.entries : [])
+  }
 }
 
 async function setMcp(enabled) {
@@ -254,6 +328,25 @@ async function setMcp(enabled) {
   else {
     mcp.set({ ...mcp(), enabled: !enabled })
     mcpNote.set(answer.body.error || 'Could not update MCP settings.')
+  }
+}
+
+async function rotateMcpToken() {
+  if (mcpRotating()) return
+  mcpRotating.set(true)
+  mcpNote.set('')
+  try {
+    const answer = await send('/__tinkerbelle/mcp-settings/rotate', {})
+    if (answer.ok) {
+      mcp.set({ token: '', ...answer.body })
+      announceChange()
+    }
+    else {
+      mcpNote.set(answer.body.error || 'Could not rotate the MCP token.')
+    }
+  }
+  finally {
+    mcpRotating.set(false)
   }
 }
 
@@ -289,29 +382,49 @@ function openSite(path) {
 const licenseKey = state('')
 const licenseNote = state('')
 const licenseBusy = state(false)
+const licenseRefreshing = state(false)
+const licenseReleaseFailed = state(false)
 const licenseDevices = state([])
 
 const licenseSummary = derived(() => {
   const current = license()
   if (current.source === 'license' && current.standing) {
     const until = current.standing.updatesUntil
-    return current.standing.tier === 'lifetime' ? 'Pro, lifetime license' : until ? `Pro, updates until ${until.slice(0, 10)}` : 'Pro'
+    const base = current.standing.tier === 'lifetime' ? 'Pro, lifetime license' : until ? `Pro, updates until ${until.slice(0, 10)}` : 'Pro'
+    if (current.standing.offline) {
+      const checkByMs = current.standing.checkBy ? Date.parse(current.standing.checkBy) : Number.NaN
+      const daysLeft = Number.isFinite(checkByMs) ? Math.max(0, Math.ceil((checkByMs - Date.now()) / 86_400_000)) : null
+      return daysLeft !== null
+        ? `${base} (offline grace: ${daysLeft} ${daysLeft === 1 ? 'day' : 'days'} left)`
+        : `${base} (offline)`
+    }
+    return base
   }
   if (current.source === 'beta') return 'Beta: every feature is open until licenses go on sale.'
+  if (current.standing && current.standing.clockSkewed) return 'System clock appears earlier than the last license check. Verify your date and time, then refresh.'
+  if (current.standing && current.standing.reason) return current.standing.reason
   if (current.standing && current.standing.licensed) return 'Licensed, but this build is newer than the license covers. Remote targets and AI are locked on it.'
   return 'Free: local projects and the sandbox.'
 })
 const licensed = derived(() => Boolean(license().standing && license().standing.licensed))
 
-async function loadLicense() {
-  const response = await fetch('/__tinkerbelle/license?consume=1').catch(() => null)
-  if (response && response.ok) {
-    const body = await response.json()
-    license.set(body)
-    if (body.pendingActivationKey && !licenseKey().trim()) {
-      licenseKey.set(body.pendingActivationKey)
-      componentApi('settings')?.showPane?.('license')
+async function loadLicense(fresh = false) {
+  if (fresh) licenseRefreshing.set(true)
+  try {
+    const qs = fresh ? '?fresh=1' : '?consume=1'
+    const response = await fetch(`/__tinkerbelle/license${qs}`).catch(() => null)
+    if (response && response.ok) {
+      const body = await response.json()
+      license.set(body)
+      if (fresh) licenseNote.set('')
+      if (body.pendingActivationKey && !licenseKey().trim()) {
+        licenseKey.set(body.pendingActivationKey)
+        componentApi('settings')?.showPane?.('license')
+      }
     }
+  }
+  finally {
+    if (fresh) licenseRefreshing.set(false)
   }
 }
 
@@ -319,6 +432,7 @@ async function activateLicense() {
   if (!licenseKey().trim()) return
   licenseBusy.set(true)
   licenseNote.set('')
+  licenseReleaseFailed.set(false)
   licenseDevices.set([])
   try {
     const answer = await send('/__tinkerbelle/license', { key: licenseKey() })
@@ -341,26 +455,31 @@ async function activateLicense() {
   }
 }
 
-async function releaseLicense() {
+async function releaseLicense(localOnly = false) {
   licenseNote.set('')
   try {
-    const answer = await send('/__tinkerbelle/license', undefined, 'DELETE')
-    if (answer.ok) {
+    const qs = localOnly ? '?localOnly=1' : ''
+    const answer = await send(`/__tinkerbelle/license${qs}`, undefined, 'DELETE')
+    if (answer.ok && !answer.body.error) {
       license.set(answer.body)
-      licenseNote.set('This device no longer uses the license.')
+      licenseReleaseFailed.set(false)
+      licenseNote.set(localOnly ? 'Removed the license locally. Manage this seat from your account if needed.' : 'This device no longer uses the license.')
       announceChange()
     }
     else {
-      licenseNote.set(answer.body.error || 'Could not remove the license from this device.')
+      licenseReleaseFailed.set(!localOnly)
+      licenseNote.set(answer.body.error || answer.body.message || 'Could not reach the license server to release this seat.')
     }
   }
   catch (cause) {
+    licenseReleaseFailed.set(!localOnly)
     licenseNote.set(cause instanceof Error ? cause.message : 'Could not remove the license from this device.')
   }
 }
 
 // ---------- Updates ----------
 const update = state({ state: 'idle', currentVersion: '', selfUpdating: false })
+const updateLoaded = state(false)
 const updateBusy = state(false)
 const updatePhase = state('')
 const updateNote = state('')
@@ -375,7 +494,7 @@ const updateRowStatus = derived(() => {
   if (updateBusy() && updatePhase() === 'installing') {
     return { ...now, currentVersion, state: 'installing', selfUpdating: now.selfUpdating !== false }
   }
-  if (!now.currentVersion && now.state === 'idle') {
+  if (updateLoaded() && !now.currentVersion && now.state === 'idle') {
     return {
       ...now,
       currentVersion,
@@ -395,6 +514,7 @@ const updateRowStatus = derived(() => {
 async function loadUpdate() {
   const response = await fetch('/__desktop/update').catch(() => null)
   if (response && response.ok) update.set(await response.json())
+  updateLoaded.set(true)
 }
 
 async function checkForUpdate() {
@@ -433,8 +553,12 @@ async function installUpdate() {
   updateNote.set('')
   try {
     const answer = await send('/__desktop/update', { action: 'install', acknowledge: updateWarnedVersion === targetVersion })
+    if (!answer.ok) {
+      updateNote.set(answer.body.error || answer.body.message || 'Could not install the update.')
+      return
+    }
     update.set({ ...now, ...answer.body })
-    if (answer.body.message) updateNote.set(answer.body.message)
+    if (answer.body.error || answer.body.message) updateNote.set(answer.body.error || answer.body.message)
     // The editor window shows the same step.
     announceChange()
   }
@@ -449,7 +573,20 @@ async function restartForUpdate() {
     updateNote.set('Quit TinkerBelle and open it again to finish the update.')
 }
 
-const stopPrefsChannel = onPreferences((changed) => { if (changed && typeof changed === 'object' && !changed.changed) prefs.set({ ...prefs(), ...changed }) })
+const stopPrefsChannel = onPreferences((changed) => {
+  if (!changed || typeof changed !== 'object') return
+  if (changed.changed) {
+    void loadUpdate()
+    void loadLicense()
+    void loadTrustedProjects()
+    void loadAi()
+    void loadMcp()
+    void loadMcpAudit()
+  }
+  else {
+    prefs.set({ ...prefs(), ...changed })
+  }
+})
 
 onDestroy(() => {
   flushPendingPref()
@@ -460,13 +597,14 @@ onDestroy(() => {
 
 useEventListener('pagehide', flushPendingPref)
 useEventListener('beforeunload', flushPendingPref)
-useEventListener('focus', () => { void loadPreferences(); void loadUpdate(); void loadLicense(); void loadTrustedProjects() })
+useEventListener('focus', () => { void loadPreferences(); void loadUpdate(); void loadLicense(); void loadTrustedProjects(); void loadAi(); void loadMcp(); void loadMcpAudit() })
 
 void ensureCsrf()
 void loadPreferences()
 void loadTrustedProjects()
 void loadAi()
 void loadMcp()
+void loadMcpAudit()
 void loadLicense()
 void loadUpdate()
 </script>
@@ -522,7 +660,7 @@ void loadUpdate()
           </SettingsSidebarGroup>
           <SettingsSidebarGroup>
             <SettingsSidebarItem id="license" label="License" icon="i-f7-checkmark-seal-fill" tone="orange" />
-            <SettingsSidebarItem id="updates" label="Software Update" icon="i-f7-arrow-down-circle-fill" tone="green" />
+            <SettingsSidebarItem id="updates" label="Software Update" icon="i-f7-arrow-down-circle-fill" tone="green" :badge="update().state === 'available' ? '1' : ''" />
             <SettingsSidebarItem id="about" label="About" icon="i-f7-info-circle-fill" tone="grey" />
           </SettingsSidebarGroup>
         </template>
@@ -541,6 +679,9 @@ void loadUpdate()
           <SettingsGroup header="Results">
             <SettingsRow label="Show the result when code is run" description="Opens the side pane on every run." setting="open-pane" keywords="result pane side output">
               <Switch variant="mac" :checked="prefs().openPaneOnRun" @change="setPref('openPaneOnRun', $event)" />
+            </SettingsRow>
+            <SettingsRow label="Reset preferences" description="Restore appearance, font, indentation and editor hints to their defaults." setting="reset-prefs" keywords="reset defaults restore">
+              <Button appearance="mac" @click="resetPreferences()">Reset to Defaults</Button>
             </SettingsRow>
             @if(prefNote())
               <SettingsRow :label="prefNote()" destructive multiline></SettingsRow>
@@ -566,7 +707,7 @@ void loadUpdate()
             </SettingsRow>
             <SettingsRow label="Size" setting="font-size" keywords="font text larger smaller zoom code size">
               <span class="tb-figure tb-quiet">{{ prefs().fontSize }} px</span>
-              <Slider :value="prefs().fontSize" min="10" max="22" step="1" label="Code size" minIcon="i-f7-textformat-size-smaller" maxIcon="i-f7-textformat-size-larger" @input="setPref('fontSize', Number($event), 150)" @change="setPref('fontSize', Number($event))" />
+              <Slider :value="prefs().fontSize" :valueText="`${prefs().fontSize} px`" min="10" max="22" step="1" label="Code size" minIcon="i-f7-textformat-size-smaller" maxIcon="i-f7-textformat-size-larger" @input="setPref('fontSize', Number($event), 150)" @change="setPref('fontSize', Number($event))" />
             </SettingsRow>
             <SettingsRow label="Line spacing" setting="line-height" keywords="line height leading compact relaxed">
               <SegmentedControl variant="mac" :value="prefs().lineHeight" label="Line spacing" :options="LINE_HEIGHT" @change="setPref('lineHeight', $event)" />
@@ -620,6 +761,9 @@ void loadUpdate()
             <SettingsRow label="Save current buffer as snippet" keywords="shortcut key keyboard save snippet"><span class="tb-keys"><kbd class="tb-key">{{ MOD }}</kbd><kbd class="tb-key">{{ 'S' }}</kbd></span></SettingsRow>
             <SettingsRow label="Switch buffer (1-9)" keywords="shortcut key keyboard tab switch"><span class="tb-keys"><kbd class="tb-key">{{ MOD }}</kbd><kbd class="tb-key">{{ '1-9' }}</kbd></span></SettingsRow>
             <SettingsRow label="Show or hide the side pane" keywords="shortcut key keyboard"><span class="tb-keys"><kbd class="tb-key">{{ MOD }}</kbd><kbd class="tb-key">{{ 'J' }}</kbd></span></SettingsRow>
+            <SettingsRow label="Larger code" keywords="shortcut key keyboard zoom font size"><span class="tb-keys"><kbd class="tb-key">{{ MOD }}</kbd><kbd class="tb-key">{{ '+' }}</kbd></span></SettingsRow>
+            <SettingsRow label="Smaller code" keywords="shortcut key keyboard zoom font size"><span class="tb-keys"><kbd class="tb-key">{{ MOD }}</kbd><kbd class="tb-key">{{ '-' }}</kbd></span></SettingsRow>
+            <SettingsRow label="Reset code size" keywords="shortcut key keyboard zoom font size"><span class="tb-keys"><kbd class="tb-key">{{ MOD }}</kbd><kbd class="tb-key">{{ '0' }}</kbd></span></SettingsRow>
             <SettingsRow label="Settings" keywords="shortcut key keyboard"><span class="tb-keys"><kbd class="tb-key">{{ MOD }}</kbd><kbd class="tb-key">{{ ',' }}</kbd></span></SettingsRow>
           </SettingsGroup>
           <SettingsGroup header="Editing">
@@ -628,6 +772,7 @@ void loadUpdate()
             <SettingsRow label="Show the parameters of a call" keywords="shortcut key keyboard"><span class="tb-keys"><kbd class="tb-key">{{ MOD }}</kbd><kbd class="tb-key">{{ SHIFT }}</kbd><kbd class="tb-key">{{ 'Space' }}</kbd></span></SettingsRow>
             <SettingsRow label="Ask AI for a suggestion" keywords="shortcut key keyboard"><span class="tb-keys"><kbd class="tb-key">{{ ALT }}</kbd><kbd class="tb-key">\</kbd></span></SettingsRow>
             <SettingsRow label="Take a suggestion" keywords="shortcut key keyboard"><span class="tb-keys"><kbd class="tb-key">{{ TAB }}</kbd></span></SettingsRow>
+            <SettingsRow label="Outdent selection or line" keywords="shortcut key keyboard indent outdent tab"><span class="tb-keys"><kbd class="tb-key">{{ SHIFT }}</kbd><kbd class="tb-key">{{ TAB }}</kbd></span></SettingsRow>
             <SettingsRow label="Comment or uncomment the line" keywords="shortcut key keyboard"><span class="tb-keys"><kbd class="tb-key">{{ MOD }}</kbd><kbd class="tb-key">{{ '/' }}</kbd></span></SettingsRow>
             <SettingsRow label="Undo" keywords="shortcut key keyboard"><span class="tb-keys"><kbd class="tb-key">{{ MOD }}</kbd><kbd class="tb-key">{{ 'Z' }}</kbd></span></SettingsRow>
             <SettingsRow label="Redo" keywords="shortcut key keyboard"><span class="tb-keys"><kbd class="tb-key">{{ MOD }}</kbd><kbd class="tb-key">{{ SHIFT }}</kbd><kbd class="tb-key">{{ 'Z' }}</kbd></span></SettingsRow>
@@ -642,16 +787,19 @@ void loadUpdate()
             <SettingsRow label="Provider" setting="ai-provider" keywords="anthropic openai ollama" :disabled="!ai().enabled">
               <Select variant="mac" :value="ai().provider" placeholder="" :options="PROVIDERS" :disabled="!ai().enabled" @change="setAi('provider', $event)" />
             </SettingsRow>
-            <SettingsRow label="Model" description="Leave empty for the provider's fast model." setting="ai-model" :disabled="!ai().enabled">
-              <TextInput variant="mac" :value="ai().model" placeholder="Default" :disabled="!ai().enabled" @blur="setAi('model', $event.target.value)" @keydown.enter="setAi('model', $event.target.value)" />
+            <SettingsRow label="Model" description="Choose a preset or type any model ID." setting="ai-model" :disabled="!ai().enabled">
+              <Select variant="mac" :value="ai().model || ''" placeholder="" :options="modelOptions()" :disabled="!ai().enabled" @change="setAi('model', $event)" />
+            </SettingsRow>
+            <SettingsRow label="Custom model ID" description="Optional override if your model is not listed above." setting="ai-model-custom" :disabled="!ai().enabled">
+              <TextInput variant="mac" :value="ai().model" :placeholder="aiModels().defaultModel || 'Default'" :disabled="!ai().enabled" @blur="setAi('model', $event.target.value)" @keydown.enter="setAi('model', $event.target.value)" />
             </SettingsRow>
             @if(ai().provider === 'ollama')
-              <SettingsRow label="Ollama address" setting="ai-host" :disabled="!ai().enabled">
+              <SettingsRow label="Ollama address" :description="aiModels().provider === 'ollama' ? (aiModels().reachable ? `Connected (${(aiModels().discovered || []).length} local models found)` : 'Not reachable at this address.') : ''" setting="ai-host" :disabled="!ai().enabled">
                 <TextInput variant="mac" :value="ai().host" placeholder="http://127.0.0.1:11434" :disabled="!ai().enabled" @blur="setAi('host', $event.target.value)" @keydown.enter="setAi('host', $event.target.value)" />
               </SettingsRow>
             @endif
             @if(aiNote())
-              <SettingsRow :label="aiNote()" multiline></SettingsRow>
+              <SettingsRow :label="aiNote()" destructive multiline></SettingsRow>
             @endif
             <SettingsRow label="Suggest after a pause" :description="SUGGEST_HINT" setting="ai-automatic" keywords="ghost inline" :disabled="!ai().enabled">
               <Switch variant="mac" :checked="ai().automatic" :disabled="!ai().enabled" @change="setAi('automatic', $event)" />
@@ -661,7 +809,7 @@ void loadUpdate()
             <SettingsGroup header="API key" footer="Kept in this computer's keychain and never shown again.">
               <SettingsRow :label="ai().hasKey ? 'A key is saved' : 'No key yet'" :description="ai().hasKey ? 'Type a new one to replace it.' : 'Bring your own from the provider.'" setting="ai-key" keywords="api key secret token" layout="stacked">
                 <div class="flex gap-2 items-center">
-                  <div class="flex-1 min-w-0"><PasswordInput variant="mac" :value="aiKey()" :disabled="aiBusy()" placeholder="Paste a key" @input="aiKey.set($event)" @keydown.enter="saveKey()" /></div>
+                  <div class="flex-1 min-w-0"><PasswordInput variant="mac" autocomplete="off" :value="aiKey()" :disabled="aiBusy()" placeholder="Paste a key" @input="aiKey.set($event)" @keydown.enter="saveKey()" /></div>
                   <Button appearance="mac" variant="primary" :disabled="aiBusy() || !aiKey().trim()" @click="saveKey()">Save</Button>
                 </div>
               </SettingsRow>
@@ -685,13 +833,23 @@ void loadUpdate()
             @endif
           </SettingsGroup>
           @if(mcp().enabled)
-            <SettingsGroup header="Give this to the tool" :footer="mcp().token ? 'The token is shown once. Copy it now.' : 'The token was shown when this was turned on. Turn it off and on again for a new one.'">
+            <SettingsGroup header="Give this to the tool" :footer="mcp().token ? 'The token is shown once. Copy it now.' : 'The token was shown when this was turned on. Rotate the token below to generate a new one.'">
               <SettingsRow label="Configuration" layout="stacked">
                 <pre class="tb-config" data-tinkerbelle-mcp-config>{{ mcpConfig() }}</pre>
               </SettingsRow>
               <SettingsRow label="Copy the configuration">
                 <Button appearance="mac" :label="copied() ? 'Copied' : 'Copy'" @click="copyMcpConfig()" />
               </SettingsRow>
+              <SettingsRow label="Rotate bearer token" description="Generates a fresh token immediately and invalidates the previous one.">
+                <Button appearance="mac" :disabled="mcpRotating()" @click="rotateMcpToken()">{{ mcpRotating() ? 'Rotating...' : 'Rotate Token' }}</Button>
+              </SettingsRow>
+            </SettingsGroup>
+          @endif
+          @if(mcpAudit().length > 0)
+            <SettingsGroup header="Recent MCP activity" footer="Most recent tool invocations received over MCP.">
+              @foreach(mcpAudit() as entry)
+                <SettingsRow :label="entry.tool" :description="(entry.connection || 'no connection') + (entry.summary ? ' — ' + entry.summary : '')" :value="(entry.ok ? 'OK' : 'Error') + (entry.durationMs !== null && entry.durationMs !== undefined ? ' · ' + entry.durationMs + ' ms' : '')" :destructive="!entry.ok" multiline></SettingsRow>
+              @endforeach
             </SettingsGroup>
           @endif
         </SettingsPane>
@@ -701,6 +859,11 @@ void loadUpdate()
             <SettingsRow label="This copy" :description="licenseSummary()" setting="license-status" multiline>
               <Badge size="sm" :variant="planBadgeVariant()" :data-plan="planName()">{{ planName() }}</Badge>
             </SettingsRow>
+            @if(licensed())
+              <SettingsRow label="License standing" description="Re-verify this device with the licensing server.">
+                <Button appearance="mac" :disabled="licenseRefreshing()" @click="loadLicense(true)">{{ licenseRefreshing() ? 'Checking...' : 'Refresh' }}</Button>
+              </SettingsRow>
+            @endif
             <SettingsRow label="Plans and pricing" description="Opens the website." keywords="buy purchase upgrade pro price">
               <Button appearance="mac" @click="openSite('/pricing')">See Plans</Button>
             </SettingsRow>
@@ -713,15 +876,20 @@ void loadUpdate()
               </div>
             </SettingsRow>
             @if(licenseNote())
-              <SettingsRow :label="licenseNote()" multiline></SettingsRow>
+              <SettingsRow :label="licenseNote()" :destructive="licenseReleaseFailed()" multiline></SettingsRow>
             @endif
             @foreach(licenseDevices() as device)
-              <SettingsRow :label="device.name || 'A device'" :value="device.platform || ''"></SettingsRow>
+              <SettingsRow :label="device.name || 'A device'" :value="[device.platform, device.lastSeenAt ? 'seen ' + String(device.lastSeenAt).slice(0, 10) : ''].filter(Boolean).join(' · ')"></SettingsRow>
             @endforeach
             @if(licensed())
               <SettingsRow label="Stop using the license on this device" destructive>
-                <Button appearance="mac" variant="danger" @click="releaseLicense()">Remove</Button>
+                <Button appearance="mac" variant="danger" @click="releaseLicense(false)">Remove</Button>
               </SettingsRow>
+              @if(licenseReleaseFailed())
+                <SettingsRow label="Remove locally anyway" description="Clears this Mac's saved license token without contacting the server." destructive>
+                  <Button appearance="mac" variant="danger" @click="releaseLicense(true)">Remove Locally</Button>
+                </SettingsRow>
+              @endif
             @endif
           </SettingsGroup>
         </SettingsPane>

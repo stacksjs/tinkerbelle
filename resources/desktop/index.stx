@@ -5,7 +5,7 @@ import { modelsIn, neighbourhood } from '../functions/relation-graph'
 import { DEFAULT_PREFERENCES, editorStyle as editorStyleOf } from '../../app/TinkerBelle/preferences'
 import { announceChange, announcePreferences, dragWindowFrom, modifierKey, onPreferences, onSettingsRequested, openSettingsWindow, restartToFinishUpdate } from '../functions/desktop-bridge'
 import { trimHover } from '../functions/hover-text'
-import { analyzeQueries, computeLineDiff, exportResultAs, extractTemplateVarSpecs, substituteTemplateVars } from '../functions/power-tools'
+import { analyzeQueries, computeLineDiff, exportResultAs, extractTemplateVarSpecs, substituteTemplateVars, tinkerValueToPlain } from '../functions/power-tools'
 import { gridOf } from '../functions/tinker-table'
 import { renderTinkerValue } from '../functions/tinker-value'
 
@@ -58,12 +58,19 @@ const notice = state('')
 const output = state('')
 const result = state('')
 const failure = state('')
+const lastErrorValue = state(null)
 const duration = state('')
 const queries = state([])
 const pendingTrust = state(null)
 let connectGen = 0
+let connectSerial = 0
 let lastConnectionKey = ''
 let handledActivationKey = ''
+let runAbort = null
+let checkAbort = null
+let problemCursor = 0
+let discoverSerial = 0
+let uiCommitChain = Promise.resolve()
 
 // Safety & productivity toggles
 const sandboxMode = state(false)
@@ -74,8 +81,43 @@ let autoRunTimer = 0
 // Last run safety metadata
 const lastRunMeta = state({ sandboxed: false, rolledBack: false, readOnly: false })
 
-// Result diff baseline (per active tab)
+// Result diff baseline (per active tab) and previous-run auto-snapshot
 const pinnedBaseline = state(null)
+const previousRunText = state('')
+const paletteHistory = state([])
+
+function extractErrorFrames(errorVal, failureText) {
+  const rawStack = (errorVal && typeof errorVal === 'object' && typeof errorVal.stack === 'string' && errorVal.stack)
+    || String(failureText || '')
+  if (!rawStack) return []
+  const frames = []
+  const seen = new Set()
+  const re = /(?:at\s+([^\s(]+)\s+\()?((?:\/[^\s():]+|[^\s():]+\.[cm]?[jt]sx?|<anonymous>|eval|tinker[^\s():]*)):(\d+):(\d+)\)?/g
+  let match
+  while ((match = re.exec(rawStack)) !== null && frames.length < 12) {
+    const fn = match[1] || ''
+    const file = match[2] || ''
+    const line = Number(match[3])
+    const column = Number(match[4])
+    if (!Number.isFinite(line) || line < 1) continue
+    const isUserCode = !file.includes('node_modules') && !file.includes('remote-runner') && (file.includes('tinker') || file === '<anonymous>' || file === 'eval' || !file.startsWith('/'))
+    const key = `${file}:${line}:${column}`
+    if (seen.has(key)) continue
+    seen.add(key)
+    frames.push({ fn, file, line, column, isUserCode })
+  }
+  return frames
+}
+
+const errorFrames = derived(() => extractErrorFrames(lastErrorValue(), failure()))
+
+function jumpToErrorFrame(frame) {
+  if (!frame || !frame.line) return
+  const editor = getEditorApi()
+  if (editor && typeof editor.focus === 'function') editor.focus()
+  if (editor && typeof editor.setCursor === 'function')
+    editor.setCursor({ line: Math.max(0, frame.line - 1), column: Math.max(0, (frame.column || 1) - 1) })
+}
 
 // Query analysis (N+1 / duplicate detection & totals)
 const queryAnalysis = derived(() => analyzeQueries(queries()))
@@ -141,10 +183,12 @@ const shownLogs = derived(() => {
   return logLines().filter(line => LOG_RANK[line.level] >= floor && (!query || line.raw.toLowerCase().includes(query)))
 })
 
-function scrollLogsToBottom() {
+function scrollLogsToBottom(force = false) {
   void nextTick().then(() => {
     const el = logsBox.value
-    if (el && !logPaused())
+    if (!el || logPaused()) return
+    const nearBottom = (el.scrollHeight - el.scrollTop - el.clientHeight) < 32
+    if (force || nearBottom)
       el.scrollTop = el.scrollHeight
   })
 }
@@ -152,10 +196,12 @@ function scrollLogsToBottom() {
 function flushPendingLogs() {
   logFlushRaf = 0
   if (!pendingLogBatch.length) return
+  const el = logsBox.value
+  const wasNearBottom = !el || (el.scrollHeight - el.scrollTop - el.clientHeight) < 32
   const batch = pendingLogBatch
   pendingLogBatch = []
   logLines.set([...logLines(), ...batch].slice(-2000))
-  scrollLogsToBottom()
+  if (wasNearBottom) scrollLogsToBottom(true)
 }
 
 function toggleLogPause() {
@@ -166,7 +212,7 @@ function toggleLogPause() {
     pausedLogBuffer = []
     logPausedCount.set(0)
     logLines.set([...logLines(), ...buffered].slice(-2000))
-    scrollLogsToBottom()
+    scrollLogsToBottom(true)
   }
 }
 
@@ -220,6 +266,10 @@ async function followLogs(clearExisting = false) {
         if (!part) continue
         try {
           const parsed = JSON.parse(part)
+          if (parsed && typeof parsed === 'object' && parsed.context && typeof parsed.context === 'object' && Object.keys(parsed.context).length)
+            parsed.contextText = JSON.stringify(parsed.context)
+          else if (parsed && typeof parsed === 'object')
+            parsed.contextText = ''
           if (logPaused()) {
             pausedLogBuffer.push(parsed)
             if (pausedLogBuffer.length > 1000) pausedLogBuffer.shift()
@@ -259,7 +309,9 @@ async function followLogs(clearExisting = false) {
 function showView(name) {
   view.set(name)
   paneOpen.set(true)
-  if (name === 'logs' && !logFollowing()) void followLogs(false)
+  if (name === 'logs' && !logFollowing()) void followLogs(true)
+  if (name === 'sql') void loadSqlHistory()
+  if (name === 'assistant') void loadChatHistory()
   if (name === 'info') void loadInfoTab(infoTab())
   if (name === 'snippets') void loadSnippets()
   if (name === 'history') void loadHistory()
@@ -274,16 +326,18 @@ function logClass(level) {
 }
 
 const ai = state({ enabled: false, provider: 'anthropic', model: '', host: '', automatic: false, hasKey: false })
+const aiReady = derived(() => Boolean(ai().enabled && (ai().hasKey || ai().provider === 'ollama')))
 const chat = state([])
 const question = state('')
 const asking = state(false)
 const chatNote = state('')
+const chatDiffIdx = state(-1)
 const ghost = state('')
 let ghostTimer = 0
 let ghostAbort = null
 let ghostFailures = 0
 let chatAbort = null
-let caret = { line: 0, column: 0 }
+let caret = { line: 0, column: 0, selectionText: '' }
 
 async function loadAi() {
   const response = await fetch('/__tinkerbelle/ai').catch(() => null)
@@ -291,6 +345,15 @@ async function loadAi() {
     ai.set(await response.json())
     ghostFailures = 0
   }
+}
+
+async function loadChatHistory() {
+  const gen = connectGen
+  const response = await fetch('/__tinkerbelle/ai/history').catch(() => null)
+  if (!response || !response.ok || gen !== connectGen || asking()) return
+  const body = await response.json().catch(() => ({}))
+  if (Array.isArray(body.messages))
+    chat.set(body.messages)
 }
 
 function abortGhost() {
@@ -353,7 +416,11 @@ function onSelection(detail) {
   if (!detail) return
   if (detail.line !== caret.line || detail.column !== caret.column)
     abortGhost()
-  caret = { line: detail.line, column: detail.column }
+  caret = {
+    line: detail.line,
+    column: detail.column,
+    selectionText: typeof detail.text === 'string' ? detail.text : '',
+  }
   caretLabel.set(`Ln ${detail.line + 1}, Col ${detail.column + 1}`)
 }
 
@@ -365,22 +432,33 @@ function buildErrorContext() {
   return parts.join('\n\n')
 }
 
+function buildSchemaContext() {
+  const tables = schemaTables()
+  if (!tables || !tables.length) return ''
+  return tables.slice(0, 25).map(t => `${t.name}(${(t.columns || []).slice(0, 12).map(c => c.name).join(', ')})`).join('\n')
+}
+
 function stopAsk() {
   if (chatAbort) {
     chatAbort.abort()
     chatAbort = null
   }
-  asking.set(false)
+  if (asking()) {
+    asking.set(false)
+    if (!chatNote()) chatNote.set('Cancelled.')
+  }
 }
 
-function clearChat() {
+async function clearChat() {
   stopAsk()
   chat.set([])
   chatNote.set('')
+  chatDiffIdx.set(-1)
+  await apiFetch('/__tinkerbelle/ai/history', { method: 'DELETE', body: '{}' }).catch(() => null)
 }
 
 function askToFixError() {
-  if (!failure()) return
+  if (!failure() || !aiReady()) return
   question.set('Explain this error and fix the code in the buffer.')
   showView('assistant')
   void ask()
@@ -390,7 +468,12 @@ async function ask(retryMessages) {
   let messages
   if (Array.isArray(retryMessages) && retryMessages.length) {
     if (asking()) return
-    messages = retryMessages
+    // Drop a trailing empty/partial assistant placeholder when retrying.
+    const trimmed = retryMessages.slice()
+    while (trimmed.length && trimmed[trimmed.length - 1].role === 'assistant' && !String(trimmed[trimmed.length - 1].content || '').trim())
+      trimmed.pop()
+    messages = trimmed
+    chat.set(messages)
   }
   else {
     const text = question().trim()
@@ -399,37 +482,98 @@ async function ask(retryMessages) {
     chat.set(messages)
     question.set('')
   }
+  if (!messages.length) return
   if (chatAbort) chatAbort.abort()
   chatAbort = new AbortController()
+  const gen = connectGen
   asking.set(true)
   chatNote.set('')
   const errorContext = buildErrorContext()
+  const schemaContext = buildSchemaContext()
+  const lastOutput = [output(), result()].filter(Boolean).join('\n').slice(0, 2000)
   try {
     const response = await apiFetch('/__tinkerbelle/ai/ask', {
       method: 'POST',
       signal: chatAbort.signal,
       body: JSON.stringify({
+        stream: true,
         messages: messages.map(message => ({ role: message.role, content: message.content })),
         code: code(),
+        ...(caret.selectionText ? { selection: caret.selectionText } : {}),
         ...(errorContext ? { errorContext } : {}),
+        ...(schemaContext ? { schemaContext } : {}),
+        ...(lastOutput ? { lastOutput } : {}),
+        ...(environmentLabel() ? { environment: environmentLabel() } : {}),
       }),
     })
-    const body = await response.json().catch(() => ({}))
-    if (!response.ok) {
-      chatNote.set(body.error || 'The assistant could not answer.')
-      if (response.status === 402 && body.needsPro) void openSettingsWindow('license')
-      else if (body.notReady) void openSettingsWindow('ai')
+    if (gen !== connectGen) return
+    const contentType = response.headers.get('content-type') || ''
+    if (!response.ok || !response.body || !contentType.includes('ndjson')) {
+      const body = await response.json().catch(() => ({}))
+      if (!response.ok) {
+        chatNote.set(body.error || 'The assistant could not answer.')
+        if (response.status === 402 && body.needsPro) void openSettingsWindow('license')
+        else if (body.notReady) void openSettingsWindow('ai')
+        return
+      }
+      chat.set([...messages, { role: 'assistant', content: body.answer, code: body.code, model: body.model, usage: body.usage, truncated: body.truncated }])
       return
     }
-    chat.set([...messages, { role: 'assistant', content: body.answer, code: body.code }])
+    const reader = response.body.getReader()
+    const decoder = new TextDecoder()
+    let pending = ''
+    let streamed = ''
+    let finalMeta = null
+    chat.set([...messages, { role: 'assistant', content: '', streaming: true }])
+    const handleFrame = (line) => {
+      if (!line || gen !== connectGen) return
+      let frame
+      try { frame = JSON.parse(line) }
+      catch { return }
+      if (frame.type === 'delta' && typeof frame.text === 'string') {
+        streamed += frame.text
+        chat.set([...messages, { role: 'assistant', content: streamed, streaming: true }])
+      }
+      else if (frame.type === 'done') {
+        finalMeta = frame
+        chat.set([...messages, {
+          role: 'assistant',
+          content: frame.answer ?? streamed,
+          code: frame.code,
+          model: frame.model,
+          usage: frame.usage,
+          finishReason: frame.finishReason,
+          truncated: frame.truncated,
+        }])
+      }
+      else if (frame.type === 'error') {
+        chatNote.set(frame.error || 'The assistant could not finish.')
+      }
+    }
+    for (;;) {
+      const { value, done } = await reader.read()
+      if (done || gen !== connectGen) break
+      pending += decoder.decode(value, { stream: true })
+      const parts = pending.split('\n')
+      pending = parts.pop() || ''
+      for (const part of parts) handleFrame(part)
+    }
+    pending += decoder.decode()
+    if (pending.trim()) handleFrame(pending)
+    if (!finalMeta && gen === connectGen && streamed)
+      chat.set([...messages, { role: 'assistant', content: streamed }])
   }
   catch (cause) {
-    if (!(cause && cause.name === 'AbortError'))
-      chatNote.set(cause instanceof Error ? cause.message : 'The assistant could not answer.')
+    if (gen === connectGen) {
+      if (cause && cause.name === 'AbortError')
+        chatNote.set('Cancelled.')
+      else
+        chatNote.set(cause instanceof Error ? cause.message : 'The assistant could not answer.')
+    }
   }
   finally {
     chatAbort = null
-    asking.set(false)
+    if (gen === connectGen) asking.set(false)
   }
 }
 
@@ -439,6 +583,17 @@ function useCode(source) {
   scheduleCheck()
   scheduleSave()
   showView('result')
+}
+
+function insertCodeAtCursor(source) {
+  confirming.set('')
+  const text = code()
+  const at = offsetOf(text, caret.line, caret.column)
+  const prefix = at > 0 && !text.slice(0, at).endsWith('\n') ? '\n' : ''
+  const suffix = at < text.length && !text.slice(at).startsWith('\n') ? '\n' : ''
+  code.set(`${text.slice(0, at)}${prefix}${source}${suffix}${text.slice(at)}`)
+  scheduleCheck()
+  scheduleSave()
 }
 
 const panels = state([])
@@ -566,11 +721,33 @@ const sqlRunning = state(false)
 const sqlResult = state(null)
 const sqlError = state('')
 const sqlConfirming = state('')
+const sqlHistory = state([])
 const sqlGridColumns = derived(() => {
   const res = sqlResult()
   if (!res || !Array.isArray(res.columns)) return []
   return res.columns.map(col => ({ key: col, label: col }))
 })
+
+function inferSqlTable(query) {
+  const match = /\bfrom\s+["`\[]?([A-Za-z_][\w.]*)["`\]]?/i.exec(String(query || ''))
+  return match ? match[1] : 'records'
+}
+
+async function loadSqlHistory() {
+  const gen = connectGen
+  const response = await fetch('/__tinkerbelle/sql/history?limit=25').catch(() => null)
+  if (!response || !response.ok || gen !== connectGen) return
+  const body = await response.json().catch(() => ({}))
+  if (Array.isArray(body.entries)) sqlHistory.set(body.entries)
+}
+
+function applySqlHistoryEntry(entry) {
+  if (!entry) return
+  sqlQuery.set(entry.query || '')
+  sqlParams.set(Array.isArray(entry.params) && entry.params.length ? JSON.stringify(entry.params) : '')
+  sqlConfirming.set('')
+  sqlExplain.set(null)
+}
 
 function isMysqlConnection() {
   const explainDialect = (sqlExplain() && sqlExplain().dialect) || ''
@@ -786,6 +963,25 @@ function parseSqlParamsInput(raw) {
   }
 }
 
+async function refreshInfoTab() {
+  const tab = infoTab()
+  if (tab === 'overview') await reloadDriver()
+  else if (tab === 'routes') await loadRoutes()
+  else if (tab === 'schema') await loadSchema()
+  else if (tab === 'config') await loadConfig()
+  else if (tab === 'queue') await loadQueue()
+  else if (tab === 'cache') await loadCache()
+  else if (tab === 'features') await loadFeatures()
+}
+
+function serializeQueryParams(params) {
+  if (params === undefined || params === null) return ''
+  if (typeof params === 'string') return params
+  const plain = tinkerValueToPlain(params)
+  if (Array.isArray(plain)) return JSON.stringify(plain)
+  return JSON.stringify([plain])
+}
+
 async function executeSql(query) {
   const text = (query ?? sqlQuery()).trim()
   if (!text || sqlRunning() || !connected()) return
@@ -814,6 +1010,7 @@ async function executeSql(query) {
       return
     }
     sqlResult.set(body)
+    void loadSqlHistory()
   }
   catch (cause) {
     sqlError.set(cause instanceof Error ? cause.message : 'The SQL query failed.')
@@ -827,8 +1024,12 @@ async function executeSql(query) {
 async function explainSql(query, params) {
   const text = (query ?? sqlQuery()).trim()
   if (!text || sqlExplaining() || !connected()) return
+  if (query) {
+    sqlQuery.set(text)
+    showView('sql')
+  }
   if (params !== undefined)
-    sqlParams.set(typeof params === 'string' ? params : JSON.stringify(params))
+    sqlParams.set(serializeQueryParams(params))
   const parsedParams = parseSqlParamsInput(sqlParams())
   if (!parsedParams.ok) {
     sqlError.set(parsedParams.error)
@@ -838,10 +1039,6 @@ async function explainSql(query, params) {
   sqlError.set('')
   sqlResult.set(null)
   sqlExplain.set(null)
-  if (query) {
-    sqlQuery.set(text)
-    showView('sql')
-  }
   try {
     const response = await apiFetch('/__tinkerbelle/explain', {
       method: 'POST',
@@ -867,7 +1064,8 @@ async function explainSql(query, params) {
 
 function openQueryInSql(sql, params) {
   sqlQuery.set(String(sql || ''))
-  sqlParams.set(params !== undefined ? (typeof params === 'string' ? params : JSON.stringify(params)) : '')
+  sqlParams.set(params !== undefined ? serializeQueryParams(params) : '')
+  sqlConfirming.set('')
   sqlExplain.set(null)
   showView('sql')
 }
@@ -1048,6 +1246,14 @@ function expandRelations(detail) {
     graph.updateNode(detail.node.id, { expandable: false })
 }
 
+function openGraphModel(detail) {
+  const name = detail && detail.node && detail.node.id
+  if (!name) return
+  const line = `await ${name}.limit(10).get()`
+  insertCodeAtCursor(line)
+  notice.set(`Inserted ${line}`)
+}
+
 // A node in the inspector that is a list of records or a page opens in the view made for it.
 function openNode(detail) {
   if (!detail) return
@@ -1079,6 +1285,7 @@ function emptyTabState() {
     output: '',
     result: '',
     failure: '',
+    lastErrorValue: null,
     duration: '',
     queries: [],
     widgets: [],
@@ -1087,6 +1294,7 @@ function emptyTabState() {
     resultView: 'text',
     lastRunMeta: { sandboxed: false, rolledBack: false, readOnly: false },
     pinnedBaseline: null,
+    previousRunText: '',
     outputTruncated: false,
   }
 }
@@ -1105,6 +1313,7 @@ function saveActiveTabState() {
   entry.output = output()
   entry.result = result()
   entry.failure = failure()
+  entry.lastErrorValue = lastErrorValue()
   entry.duration = duration()
   entry.queries = queries()
   entry.widgets = widgets()
@@ -1113,12 +1322,14 @@ function saveActiveTabState() {
   entry.resultView = resultView()
   entry.lastRunMeta = lastRunMeta()
   entry.pinnedBaseline = pinnedBaseline()
+  entry.previousRunText = previousRunText()
 }
 function restoreTabState(id) {
   const entry = getTabState(id)
   output.set(entry.output)
   result.set(entry.result)
   failure.set(entry.failure)
+  lastErrorValue.set(entry.lastErrorValue)
   duration.set(entry.duration)
   queries.set(entry.queries)
   widgets.set(entry.widgets.filter(w => !w.tabId || w.tabId === id))
@@ -1127,6 +1338,7 @@ function restoreTabState(id) {
   resultView.set(entry.resultView)
   lastRunMeta.set(entry.lastRunMeta)
   pinnedBaseline.set(entry.pinnedBaseline)
+  previousRunText.set(entry.previousRunText || '')
 }
 
 // The preferences Settings changes (app/TinkerBelle/preferences.ts holds the list and its defaults).
@@ -1138,6 +1350,13 @@ let tabCounter = 1
 // "System" follows the machine: the dark variants are class based, so the class is set from the media query.
 const systemDark = useMediaQuery('(prefers-color-scheme: dark)')
 const themeClass = derived(() => ui().theme === 'dark' || (ui().theme !== 'light' && systemDark()) ? 'dark' : 'light')
+// Keep the document root class in sync so syntax highlighting and native scrollbars follow light/dark mode.
+effect(() => {
+  if (typeof document === 'undefined') return
+  const dark = themeClass() === 'dark'
+  document.documentElement.classList.toggle('dark', dark)
+  document.documentElement.classList.toggle('light', !dark)
+})
 // The code's colours follow the same class the window does, so a chosen theme and the system's never disagree.
 const editorTheme = derived(() => themeClass())
 // The editor sets its own size on itself, which an inherited value cannot change: the page's rule below hands these to it.
@@ -1221,10 +1440,15 @@ function newTab() {
 function closeTab(id) {
   clearTimeout(autoRunTimer)
   clearTimeout(checkTimer)
+  checkAbort?.abort()
   abortGhost()
   confirming.set('')
   pendingOutputChunks.delete(id)
   pendingQueryBatches.delete(id)
+  if (running() && runningTabId() === id) {
+    runAbort?.abort()
+    void cancelRun()
+  }
   if (tabs().length === 1) {
     code.set('')
     tabs.set([{ ...tabs()[0], code: '' }])
@@ -1250,10 +1474,14 @@ function closeTab(id) {
 // One preference changed here: kept by the agent, and told to the app's other windows.
 async function setUi(name, value) {
   ui.set({ ...ui(), [name]: value })
-  const response = await apiFetch('/__tinkerbelle/preferences', { method: 'POST', body: JSON.stringify({ [name]: value }) })
-  if (!response.ok) return
-  ui.set(await response.json())
-  announcePreferences(ui())
+  const runCommit = async () => {
+    const response = await apiFetch('/__tinkerbelle/preferences', { method: 'POST', body: JSON.stringify({ [name]: value }) })
+    if (!response.ok) return
+    ui.set(await response.json())
+    announcePreferences(ui())
+  }
+  uiCommitChain = uiCommitChain.then(runCommit, runCommit)
+  return uiCommitChain
 }
 
 // Result Diff View & Universal Export helpers
@@ -1267,6 +1495,32 @@ function pinCurrentResult(customText, label) {
   pinnedBaseline.set(pin)
   getTabState(activeTab()).pinnedBaseline = pin
   notice.set('Pinned current output as diff baseline.')
+}
+
+function diffAgainstPrevious() {
+  const prev = previousRunText()
+  if (!prev) {
+    notice.set('No previous run recorded on this tab yet.')
+    return
+  }
+  pinCurrentResult(prev, 'Previous run')
+  resultView.set('diff')
+}
+
+async function copyUnifiedDiff() {
+  const diff = resultDiff()
+  if (!diff || !diff.unified) return
+  if (!navigator.clipboard || typeof navigator.clipboard.writeText !== 'function') {
+    notice.set('Clipboard access unavailable.')
+    return
+  }
+  try {
+    await navigator.clipboard.writeText(diff.unified)
+    notice.set('Copied unified diff.')
+  }
+  catch {
+    notice.set('Clipboard access unavailable.')
+  }
 }
 
 function clearPinnedBaseline() {
@@ -1333,28 +1587,38 @@ function openSnippetEditor(snippet) {
   }
 }
 
+const snippetSaving = state(false)
+
 async function saveSnippetForm() {
   const draft = snippetEditor()
-  if (!draft || !draft.code.trim()) return
-  const tags = draft.tagsText.split(',').map(t => t.trim()).filter(Boolean)
-  const response = await apiFetch('/__tinkerbelle/snippets', {
-    method: 'POST',
-    body: JSON.stringify({
-      ...(draft.id !== undefined ? { id: draft.id } : {}),
-      title: draft.title.trim() || 'Untitled',
-      code: draft.code,
-      scoped: draft.scoped === true,
-      tags,
-    }),
-  })
-  const body = await response.json().catch(() => ({}))
-  if (!response.ok) {
-    notice.set(body.error || 'Could not save snippet.')
-    return
+  if (!draft || !draft.code.trim() || snippetSaving()) return
+  snippetSaving.set(true)
+  try {
+    const tags = draft.tagsText.split(',').map(t => t.trim()).filter(Boolean)
+    const response = await apiFetch('/__tinkerbelle/snippets', {
+      method: 'POST',
+      body: JSON.stringify({
+        ...(draft.id !== undefined ? { id: draft.id } : {}),
+        title: draft.title.trim() || 'Untitled',
+        code: draft.code,
+        scoped: draft.scoped === true,
+        tags,
+      }),
+    })
+    const body = await response.json().catch(() => ({}))
+    if (!response.ok) {
+      notice.set(body.error || 'Could not save snippet.')
+      return
+    }
+    snippetEditor.set(null)
+    await loadSnippets()
+    if (snippetTagFilter() && !snippetTags().includes(snippetTagFilter()))
+      snippetTagFilter.set('')
+    notice.set(draft.id !== undefined ? 'Snippet updated.' : 'Snippet saved.')
   }
-  snippetEditor.set(null)
-  await loadSnippets()
-  notice.set(draft.id !== undefined ? 'Snippet updated.' : 'Snippet saved.')
+  finally {
+    snippetSaving.set(false)
+  }
 }
 
 async function deleteSnippetItem(id) {
@@ -1507,9 +1771,9 @@ async function loadPreferences() {
 
 async function loadWorkspace() {
   const response = await fetch('/__tinkerbelle/workspace').catch(() => null)
-  if (!response || !response.ok || saveDirty) return
+  if (!response || !response.ok || saveDirty || running()) return
   const body = await response.json()
-  if (Array.isArray(body.tabs) && body.tabs.length && !saveDirty) {
+  if (Array.isArray(body.tabs) && body.tabs.length && !saveDirty && !running()) {
     tabs.set(body.tabs)
     const active = body.tabs.find(tab => tab.id === body.active) || body.tabs[0]
     activeTab.set(active.id)
@@ -1537,6 +1801,8 @@ const recentProjects = derived(() => recent().filter(item => item.kind === 'loca
 
 function resetInspectorData() {
   connectGen++
+  runAbort?.abort()
+  checkAbort?.abort()
   stopLogs()
   logLines.set([])
   pausedLogBuffer = []
@@ -1544,6 +1810,8 @@ function resetInspectorData() {
   stopAsk()
   chat.set([])
   chatNote.set('')
+  chatDiffIdx.set(-1)
+  paletteHistory.set([])
   modelList.set(null)
   panels.set([])
   routesList.set([])
@@ -1555,10 +1823,12 @@ function resetInspectorData() {
   featuresList.set([])
   sqlResult.set(null)
   sqlExplain.set(null)
+  sqlHistory.set([])
   sqlError.set('')
   confirming.set('')
   sqlConfirming.set('')
   diagnostics.set([])
+  problemCursor = 0
 }
 
 function getEditorApi() {
@@ -1648,8 +1918,9 @@ useHead(() => {
 let firstState = true
 
 async function loadState() {
+  if (connecting()) return
   const response = await fetch('/__tinkerbelle/state').catch(() => null)
-  if (!response || !response.ok) return
+  if (!response || !response.ok || connecting()) return
   const hdrToken = response.headers.get('x-tinkerbelle-csrf')
   const body = await response.json()
   if (hdrToken || body.csrfToken) csrfToken = hdrToken || body.csrfToken
@@ -1738,7 +2009,7 @@ const paletteItems = derived(() => {
     else if (item.spec && item.kind !== 'sandbox') items.push({ kind: item.kind, id: item.key, title: `Open ${item.label}`, hint: item.where || '', spec: item.spec })
   }
   for (const item of snippets()) items.push({ kind: 'snippet', id: `s${item.id}`, title: item.title, hint: firstLine(item.code), code: item.code })
-  for (const item of historyEntries()) items.push({ kind: 'history', id: `h${item.id}`, title: firstLine(item.code), hint: item.ok ? '' : 'failed', code: item.code })
+  for (const item of paletteHistory()) items.push({ kind: 'history', id: `h${item.id}`, title: firstLine(item.code), hint: item.ok ? '' : 'failed', code: item.code })
   return fuzzyFilter(paletteQuery(), items, item => `${item.title} ${item.hint || ''}`).slice(0, 80)
 })
 
@@ -1748,9 +2019,14 @@ async function openPalette() {
   paletteOpen.set(true)
   await nextTick()
   if (paletteInput.value) paletteInput.value.focus()
-  const [snippetsResponse, historyResponse] = await Promise.all([fetch('/__tinkerbelle/snippets'), fetch('/__tinkerbelle/history')])
-  if (snippetsResponse.ok) snippets.set((await snippetsResponse.json()).snippets || [])
-  if (historyResponse.ok) historyEntries.set((await historyResponse.json()).entries || [])
+  const [snippetsResponse, historyResponse] = await Promise.all([
+    fetch('/__tinkerbelle/snippets').catch(() => null),
+    fetch('/__tinkerbelle/history?limit=40').catch(() => null),
+  ])
+  if (snippetsResponse && snippetsResponse.ok) snippets.set((await snippetsResponse.json().catch(() => ({}))).snippets || [])
+  if (historyResponse && historyResponse.ok) paletteHistory.set((await historyResponse.json().catch(() => ({}))).entries || [])
+  const count = paletteItems().length
+  if (paletteActive() >= count) paletteActive.set(Math.max(0, count - 1))
   await loadState()
 }
 
@@ -1856,14 +2132,20 @@ async function choose(item) {
     await connect({ kind: 'sandbox' })
   }
   else if (item.id === 'save') {
-    await apiFetch('/__tinkerbelle/snippets', {
+    const response = await apiFetch('/__tinkerbelle/snippets', {
       method: 'POST',
-      body: JSON.stringify({ title: firstLine(code()) || 'Untitled', code: code(), scoped: connection() && connection().kind === 'local' }),
+      body: JSON.stringify({ title: firstLine(code()) || 'Untitled', code: code(), scoped: Boolean(connection() && connection().kind === 'local') }),
     })
+    const body = await response.json().catch(() => ({}))
+    if (!response.ok) {
+      notice.set(body.error || 'Could not save snippet.')
+      return
+    }
     await loadSnippets()
     notice.set('Saved as a snippet.')
   }
   else if (item.id === 'clear-history') {
+    historyScope.set('connection')
     showView('history')
     await clearHistoryEntries()
   }
@@ -1879,20 +2161,24 @@ function scrollActivePaletteItem() {
 }
 
 function paletteKey(event) {
-  const count = paletteItems().length
-  if (event.key === 'ArrowDown') { event.preventDefault(); paletteActive.set(count ? (paletteActive() + 1) % count : 0); scrollActivePaletteItem() }
-  else if (event.key === 'ArrowUp') { event.preventDefault(); paletteActive.set(count ? (paletteActive() - 1 + count) % count : 0); scrollActivePaletteItem() }
-  else if (event.key === 'Enter') { event.preventDefault(); void choose(paletteItems()[paletteActive()]) }
+  const items = paletteItems()
+  const count = items.length
+  const current = count ? Math.min(paletteActive(), count - 1) : 0
+  if (event.key === 'ArrowDown') { event.preventDefault(); paletteActive.set(count ? (current + 1) % count : 0); scrollActivePaletteItem() }
+  else if (event.key === 'ArrowUp') { event.preventDefault(); paletteActive.set(count ? (current - 1 + count) % count : 0); scrollActivePaletteItem() }
+  else if (event.key === 'Enter') { event.preventDefault(); void choose(items[current]) }
   else if (event.key === 'Escape') { event.preventDefault(); closePalette() }
 }
 
 function isEditableTarget(target) {
   if (!target || !(target instanceof Element)) return false
+  if (target.matches('[data-ce="input"]')) return false
   const tag = target.tagName
   return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || Boolean(target.closest('[contenteditable="true"]'))
 }
 
 function appKey(event) {
+  if (event.defaultPrevented) return
   if (event.altKey && event.code === 'Backslash') {
     event.preventDefault()
     void suggest(true)
@@ -1910,6 +2196,13 @@ function appKey(event) {
   }
   if (!(event.metaKey || event.ctrlKey)) return
   const key = event.key.toLowerCase()
+  if (connectOpen() || snippetPrompt()) {
+    if (key === ',') {
+      event.preventDefault()
+      void openSettingsWindow()
+    }
+    return
+  }
   if (key === ',') {
     event.preventDefault()
     void openSettingsWindow()
@@ -1971,6 +2264,7 @@ function appKey(event) {
 }
 
 async function connect(target) {
+  const serial = ++connectSerial
   clearTimeout(autoRunTimer)
   connecting.set(true)
   notice.set('')
@@ -1981,6 +2275,7 @@ async function connect(target) {
       body: JSON.stringify(target),
     })
     const body = await response.json().catch(() => ({}))
+    if (serial !== connectSerial) return false
     if (!response.ok) {
       if (response.status === 402 && body.needsPro)
         void openSettingsWindow('license')
@@ -1998,7 +2293,7 @@ async function connect(target) {
     }
     if (body.connection && body.connection.kind === 'local')
       logSource.set('file')
-    if (paneOpen() && ['info', 'snippets', 'history', 'logs'].includes(view()))
+    if (paneOpen() && ['info', 'snippets', 'history', 'logs', 'sql', 'assistant'].includes(view()))
       showView(view())
     scheduleCheck()
     const warnings = body.session?.warnings || []
@@ -2006,13 +2301,14 @@ async function connect(target) {
     return true
   }
   catch (cause) {
+    if (serial !== connectSerial) return false
     const msg = cause instanceof Error ? cause.message : 'Could not connect.'
     if (connectOpen()) remoteError.set(msg)
     else notice.set(msg)
     return false
   }
   finally {
-    connecting.set(false)
+    if (serial === connectSerial) connecting.set(false)
   }
 }
 
@@ -2059,6 +2355,7 @@ function remoteTarget() {
 
 // List what is running on the target, so a container or a pod is picked, not typed.
 async function discover(what) {
+  const serial = ++discoverSerial
   finding.set(true)
   found.set([])
   remoteError.set('')
@@ -2069,6 +2366,7 @@ async function discover(what) {
       body: JSON.stringify({ what, ssh: connectKind() === 'ssh' ? sshPart() : undefined, context: f.context.trim() || undefined, namespace: f.namespace.trim() || undefined }),
     })
     const body = await response.json().catch(() => ({}))
+    if (serial !== discoverSerial || !connectOpen()) return
     if (!response.ok) throw new Error(body.error || 'Nothing could be listed.')
     if (what === 'containers') found.set(body.containers.map(item => ({ field: 'container', value: item.name, hint: `${item.image} (${item.status})` })))
     else if (what === 'pods') found.set(body.pods.map(item => ({ field: 'pod', value: item.name, hint: item.phase })))
@@ -2076,10 +2374,11 @@ async function discover(what) {
     else if (what === 'namespaces') found.set(body.namespaces.map(item => ({ field: 'namespace', value: item, hint: '' })))
   }
   catch (cause) {
-    remoteError.set(cause instanceof Error ? cause.message : 'Nothing could be listed.')
+    if (serial === discoverSerial && connectOpen())
+      remoteError.set(cause instanceof Error ? cause.message : 'Nothing could be listed.')
   }
   finally {
-    finding.set(false)
+    if (serial === discoverSerial) finding.set(false)
   }
 }
 
@@ -2168,8 +2467,19 @@ function enqueueTabQuery(tabId, frame) {
     queryFlushRaf = requestAnimationFrame(flushPendingQueries)
 }
 
-function take(frame, runTabId) {
-  if (!tabStates.has(runTabId)) return
+function pickResultView(prevView, val, hasPin) {
+  if (prevView === 'diff' && hasPin) return 'diff'
+  if (prevView === 'text') return 'text'
+  if (prevView === 'preview' && val && val.t === 'html') return 'preview'
+  if (prevView === 'table' && gridOf(val)) return 'table'
+  if (prevView === 'tree' && val && !SCALARS.includes(val.t) && val.t !== 'html') return 'tree'
+  if (prevView === 'graph' && modelsIn(val).length) return 'graph'
+  if (!val) return 'text'
+  return val.t === 'html' ? 'preview' : gridOf(val) ? 'table' : SCALARS.includes(val.t) ? 'text' : 'tree'
+}
+
+function take(frame, runTabId, gen, lineOffset = 0) {
+  if (gen !== connectGen || !tabStates.has(runTabId)) return
   const tabState = tabStates.get(runTabId)
   const isCurrent = () => runTabId === activeTab()
   // Colour codes are for a terminal. Here they are noise.
@@ -2178,7 +2488,10 @@ function take(frame, runTabId) {
   }
   else if (frame.type === 'log') {
     const lvl = String(frame.level || 'info').toUpperCase()
-    enqueueTabOutput(runTabId, `[${lvl}] ${String(frame.message || '')}\n`)
+    const ctxText = frame.context && typeof frame.context === 'object' && Object.keys(frame.context).length
+      ? ` ${JSON.stringify(frame.context)}`
+      : ''
+    enqueueTabOutput(runTabId, `[${lvl}] ${String(frame.message || '')}${ctxText}\n`)
   }
   else if (frame.type === 'dump') {
     enqueueTabOutput(runTabId, `${renderTinkerValue(frame.value)}\n`)
@@ -2188,8 +2501,20 @@ function take(frame, runTabId) {
   }
   else if (frame.type === 'probe') {
     const text = frame.kind === 'time' ? `${frame.ms} ms` : renderTinkerValue(frame.value).replace(/\s*\n\s*/g, ' ')
-    const widget = { tabId: runTabId, line: frame.line, text: text.length > 120 ? `${text.slice(0, 120)}...` : text, kind: frame.kind === 'time' ? 'info' : 'result' }
-    tabState.widgets = [...tabState.widgets, widget]
+    const short = text.length > 120 ? `${text.slice(0, 120)}...` : text
+    const targetLine = (frame.line || 0) + lineOffset
+    const kind = frame.kind === 'time' ? 'info' : 'result'
+    const existingIdx = tabState.widgets.findIndex(w => w.line === targetLine && w.kind === kind)
+    if (existingIdx >= 0) {
+      const prev = tabState.widgets[existingIdx]
+      const hits = (prev.hits || 1) + 1
+      const updated = tabState.widgets.slice()
+      updated[existingIdx] = { ...prev, hits, text: `${short} (×${hits})` }
+      tabState.widgets = updated
+    }
+    else if (tabState.widgets.length < 200) {
+      tabState.widgets = [...tabState.widgets, { tabId: runTabId, line: targetLine, text: short, kind, hits: 1 }]
+    }
     if (isCurrent()) widgets.set(tabState.widgets)
   }
   else if (frame.type === 'result') {
@@ -2199,9 +2524,7 @@ function take(frame, runTabId) {
     tabState.duration = `${frame.durationMs} ms`
     tabState.lastValue = frame.value
     tabState.lastRunMeta = { sandboxed: Boolean(frame.sandboxed), rolledBack: Boolean(frame.rolledBack), readOnly: Boolean(frame.readOnly) }
-    // Keep Diff view active across re-runs (especially Watch mode) when a baseline is pinned.
-    if (!(tabState.resultView === 'diff' && tabState.pinnedBaseline))
-      tabState.resultView = frame.value.t === 'html' ? 'preview' : gridOf(frame.value) ? 'table' : SCALARS.includes(frame.value.t) ? 'text' : 'tree'
+    tabState.resultView = pickResultView(tabState.resultView, frame.value, Boolean(tabState.pinnedBaseline))
     if (isCurrent()) {
       result.set(tabState.result)
       duration.set(tabState.duration)
@@ -2214,12 +2537,13 @@ function take(frame, runTabId) {
     flushPendingOutput()
     flushPendingQueries()
     tabState.failure = renderTinkerValue(frame.error)
+    tabState.lastErrorValue = frame.error || null
     tabState.duration = frame.durationMs !== undefined ? `${frame.durationMs} ms` : tabState.duration
     tabState.lastRunMeta = { sandboxed: Boolean(frame.sandboxed), rolledBack: Boolean(frame.rolledBack), readOnly: Boolean(frame.readOnly) }
     if (Array.isArray(frame.diagnostics) && frame.diagnostics.length) {
       tabState.diagnostics = frame.diagnostics.map(d => ({
-        from: { line: Math.max(0, (d.line || 1) - 1), column: Math.max(0, (d.column || 1) - 1) },
-        to: { line: Math.max(0, (d.line || 1) - 1), column: Math.max(0, (d.column || 1)) },
+        from: { line: Math.max(0, (d.line || 1) - 1) + lineOffset, column: Math.max(0, (d.column || 1) - 1) },
+        to: { line: Math.max(0, (d.line || 1) - 1) + lineOffset, column: Math.max(0, (d.column || 1)) },
         message: String(d.message || 'Parse error'),
         severity: 'error',
       }))
@@ -2227,6 +2551,7 @@ function take(frame, runTabId) {
     }
     if (isCurrent()) {
       failure.set(tabState.failure)
+      lastErrorValue.set(tabState.lastErrorValue)
       duration.set(tabState.duration)
       lastRunMeta.set(tabState.lastRunMeta)
     }
@@ -2248,7 +2573,11 @@ function take(frame, runTabId) {
   }
   else if (frame.type === 'agent-error') {
     tabState.failure = frame.message
-    if (isCurrent()) failure.set(tabState.failure)
+    tabState.lastErrorValue = null
+    if (isCurrent()) {
+      failure.set(tabState.failure)
+      lastErrorValue.set(null)
+    }
   }
 }
 
@@ -2297,29 +2626,38 @@ async function resetSession() {
   }
 }
 
-async function run(source) {
+async function run(source, lineOffset = 0) {
   if (running() || !connected()) return
   abortGhost()
+  const gen = connectGen
   const runTabId = activeTab()
   const tabState = getTabState(runTabId)
+  const prevParts = []
+  if (tabState.output) prevParts.push(`// Output\n${tabState.output.trimEnd()}`)
+  if (tabState.failure) prevParts.push(`// Error\n${tabState.failure.trimEnd()}`)
+  else if (tabState.result) prevParts.push(`// Result\n${tabState.result.trimEnd()}`)
+  if (prevParts.length) tabState.previousRunText = prevParts.join('\n\n')
   const keepPin = tabState.pinnedBaseline
   const keepView = tabState.resultView
   tabState.output = ''
   tabState.outputTruncated = false
   tabState.result = ''
   tabState.failure = ''
+  tabState.lastErrorValue = null
   tabState.duration = ''
   tabState.queries = []
   tabState.widgets = []
   tabState.lastValue = null
   tabState.lastRunMeta = { sandboxed: sandboxMode(), rolledBack: false, readOnly: readOnlyMode() }
   tabState.pinnedBaseline = keepPin
-  tabState.resultView = keepView === 'diff' && keepPin ? 'diff' : 'text'
+  tabState.resultView = keepView
   // Clear stale parse diagnostics before re-running.
   tabState.diagnostics = []
   pendingOutputChunks.delete(runTabId)
   pendingQueryBatches.delete(runTabId)
 
+  runAbort?.abort()
+  runAbort = new AbortController()
   running.set(true)
   runningTabId.set(runTabId)
   view.set('result')
@@ -2329,12 +2667,14 @@ async function run(source) {
   try {
     const response = await apiFetch('/__tinkerbelle/run', {
       method: 'POST',
+      signal: runAbort.signal,
       body: JSON.stringify({
         code: source,
         ...(sandboxMode() ? { sandbox: true } : {}),
         ...(readOnlyMode() ? { readOnly: true } : {}),
       }),
     })
+    if (gen !== connectGen) return
     if (!response.ok || !response.body) {
       const body = await response.json().catch(() => ({}))
       throw new Error(body.error || 'The run could not start.')
@@ -2345,7 +2685,7 @@ async function run(source) {
     const processLine = (line) => {
       if (!line) return
       try {
-        take(JSON.parse(line), runTabId)
+        take(JSON.parse(line), runTabId, gen, lineOffset)
       }
       catch {
         // Ignore malformed NDJSON line.
@@ -2353,7 +2693,7 @@ async function run(source) {
     }
     for (;;) {
       const { value, done } = await reader.read()
-      if (done) break
+      if (done || gen !== connectGen) break
       pending += decoder.decode(value, { stream: true })
       const lines = pending.split('\n')
       pending = lines.pop() || ''
@@ -2365,13 +2705,20 @@ async function run(source) {
     flushPendingQueries()
   }
   catch (cause) {
-    const msg = cause instanceof Error ? cause.message : 'The run failed.'
-    tabState.failure = msg
-    if (runTabId === activeTab()) failure.set(msg)
+    if (gen === connectGen && !(cause && cause.name === 'AbortError')) {
+      const msg = cause instanceof Error ? cause.message : 'The run failed.'
+      tabState.failure = msg
+      tabState.lastErrorValue = null
+      if (runTabId === activeTab()) {
+        failure.set(msg)
+        lastErrorValue.set(null)
+      }
+    }
   }
   finally {
     flushPendingOutput()
     flushPendingQueries()
+    runAbort = null
     running.set(false)
     runningTabId.set('')
   }
@@ -2403,7 +2750,7 @@ async function complete(detail) {
   const matched = query ? fuzzyFilter(query, body.items, item => item.label) : body.items
   const items = matched
     .slice(0, 60)
-    .map(item => ({ label: item.label, kind: item.kind, detail: item.detail, insert: item.insert }))
+    .map(item => ({ label: item.label, kind: item.kind, detail: item.detail, documentation: item.documentation, insert: item.insert }))
   if (items.length) editor.showCompletions(items, { from: detail.from })
 }
 
@@ -2437,47 +2784,59 @@ async function onSignature(request) {
 
 function scheduleCheck() {
   clearTimeout(checkTimer)
+  checkAbort?.abort()
   if (!connected()) return
   const checkTabId = activeTab()
   const gen = connectGen
   checkTimer = setTimeout(async () => {
+    checkAbort?.abort()
+    checkAbort = new AbortController()
     const serial = ++checkSerial
-    const body = await language('diagnostics', code(), 0, 0)
+    const body = await language('diagnostics', code(), 0, 0, checkAbort.signal)
     if (serial === checkSerial && gen === connectGen && tabStates.has(checkTabId)) {
       const items = body.diagnostics || []
       tabStates.get(checkTabId).diagnostics = items
-      if (checkTabId === activeTab()) diagnostics.set(items)
+      if (checkTabId === activeTab()) {
+        diagnostics.set(items)
+        problemCursor = 0
+      }
     }
   }, 350)
 }
 
 function jumpToFirstProblem() {
-  const first = diagnostics().find(item => item.severity !== 'info' && item.severity !== 'hint')
-  if (!first) return
+  const list = diagnostics().filter(item => item.severity !== 'info' && item.severity !== 'hint')
+  if (!list.length) return
+  const target = list[problemCursor % list.length]
+  problemCursor = (problemCursor + 1) % list.length
   const editor = getEditorApi()
   if (editor && typeof editor.focus === 'function') editor.focus()
   if (editor && typeof editor.setCursor === 'function')
-    editor.setCursor({ line: first.from.line, column: first.from.column })
+    editor.setCursor({ line: target.from.line, column: target.from.column })
   else
-    notice.set(`Ln ${first.from.line + 1}: ${first.message}`)
+    notice.set(`Ln ${target.from.line + 1}: ${target.message}`)
 }
 
 // On production a run is asked for twice: once to say what it will touch, once to do it.
-function guarded(source) {
+let confirmingLineOffset = 0
+function guarded(source, lineOffset = 0) {
   if (!isProduction() || confirming() === source) {
+    const offset = confirming() === source ? confirmingLineOffset : lineOffset
     confirming.set('')
-    void run(source)
+    confirmingLineOffset = 0
+    void run(source, offset)
     return
   }
   confirming.set(source)
+  confirmingLineOffset = lineOffset
 }
 
 function runAll(detail) {
-  guarded(detail && typeof detail.value === 'string' ? detail.value : code())
+  guarded(detail && typeof detail.value === 'string' ? detail.value : code(), 0)
 }
 
 function runSelection(detail) {
-  if (detail && detail.text) guarded(detail.text)
+  if (detail && detail.text) guarded(detail.text, typeof detail.line === 'number' ? detail.line : 0)
 }
 
 // App-wide shortcuts work wherever the focus is, including before anything has been clicked.
@@ -2513,6 +2872,8 @@ onDestroy(() => {
   stopLogs()
   abortGhost()
   stopAsk()
+  runAbort?.abort()
+  checkAbort?.abort()
   completeAbort?.abort()
   hoverAbort?.abort()
   signatureAbort?.abort()
@@ -2715,7 +3076,7 @@ void loadUpdate()
         <div class="flex overflow-x-auto flex-1 gap-0.5 items-center px-1 min-w-0">
           <div class="flex gap-0.5 items-center min-w-0" role="tablist" aria-label="Buffers" data-tinkerbelle-tabs>
             @foreach(tabs() as tab)
-              <span :class="tab.id === activeTab() ? 'flex items-center shrink-0 pl-2.5 pr-1 h-7 text-[12px] tb-fg tb-fill rounded-md' : 'flex items-center shrink-0 pl-2.5 pr-1 h-7 text-[12px] tb-fg-2 tb-hover-fg rounded-md'">
+              <span data-tab-pill :class="tab.id === activeTab() ? 'flex items-center shrink-0 pl-2.5 pr-1 h-7 text-[12px] tb-fg tb-fill rounded-md' : 'flex items-center shrink-0 pl-2.5 pr-1 h-7 text-[12px] tb-fg-2 tb-hover-fg rounded-md'">
                 @if(running() && tab.id === runningTabId())
                   <span class="shrink-0 mr-1.5 h-1.5 w-1.5 rounded-full tb-dot-info" aria-label="Running"></span>
                 @endif
@@ -2791,37 +3152,37 @@ void loadUpdate()
         </section>
 
         <aside :class="paneOpen() ? 'flex flex-col shrink-0 min-h-0 tinkerbelle-pane' : 'hidden'" aria-label="Result, log, assistant and connection" data-tinkerbelle-pane>
-          <div class="flex gap-0.5 items-center shrink-0 px-2 h-9 border-b tb-line" role="tablist">
+          <div class="flex overflow-x-auto gap-0.5 items-center shrink-0 px-2 h-9 border-b tb-line" role="tablist" aria-label="Side pane views">
             @foreach(PANE_VIEWS as item)
-              <button type="button" role="tab" :aria-selected="view() === item.id ? 'true' : 'false'" :class="view() === item.id ? 'px-2 h-6 text-[12px] font-medium tb-fg ' : 'px-2 h-6 text-[12px] tb-fg-3 tb-hover-fg '" @click="showView(item.id)" :data-tinkerbelle-view="item.id">{{ item.title }}</button>
+              <button type="button" role="tab" :aria-selected="view() === item.id ? 'true' : 'false'" :class="view() === item.id ? 'shrink-0 px-2 h-6 text-[12px] font-medium tb-fg ' : 'shrink-0 px-2 h-6 text-[12px] tb-fg-3 tb-hover-fg '" @click="showView(item.id)" :data-tinkerbelle-view="item.id">{{ item.title }}</button>
             @endforeach
             @if(view() === 'result' && duration())
-              <span class="ml-auto pr-1 font-mono text-[11px] tb-fg-3">{{ duration() }}</span>
+              <span class="shrink-0 ml-auto pr-1 font-mono text-[11px] tb-fg-3">{{ duration() }}</span>
             @endif
-            @if(view() === 'logs')
+          </div>
+
+          @if(view() === 'logs')
+            <div class="flex flex-wrap gap-1.5 items-center shrink-0 px-2.5 py-1.5 border-b tb-line" data-tinkerbelle-log-toolbar>
               @if(connection() && connection().kind !== 'local' && connection().kind !== 'sandbox')
-                <select :value="logSource()" @change="setLogSource($event.target.value)" aria-label="Log source" class="ml-auto px-1 h-6 text-[11px] bg-transparent rounded focus:outline-none tb-fg-2">
+                <select :value="logSource()" @change="setLogSource($event.target.value)" aria-label="Log source" class="px-1 h-6 text-[11px] bg-transparent rounded focus:outline-none tb-fg-2">
                   <option value="file">File</option>
                   <option value="runtime">Runtime</option>
                 </select>
               @endif
-              <select :value="logLevel()" @change="logLevel.set($event.target.value)" aria-label="Lowest level to show" :class="(connection() && connection().kind !== 'local' && connection().kind !== 'sandbox') ? 'px-1 h-6 text-[11px] bg-transparent rounded focus:outline-none tb-fg-2' : 'ml-auto px-1 h-6 text-[11px] bg-transparent rounded focus:outline-none tb-fg-2'">
+              <select :value="logLevel()" @change="logLevel.set($event.target.value)" aria-label="Lowest level to show" class="px-1 h-6 text-[11px] bg-transparent rounded focus:outline-none tb-fg-2">
                 <option value="all">All levels</option>
                 <option value="info">Info and up</option>
                 <option value="warning">Warnings and errors</option>
                 <option value="error">Errors</option>
               </select>
-              <input type="text" :value="logQuery()" @input="logQuery.set($event.target.value)" placeholder="Filter" aria-label="Filter log lines" class="px-2 h-6 w-24 text-[11px] rounded focus:outline-none tb-fill">
+              <input type="text" :value="logQuery()" @input="logQuery.set($event.target.value)" placeholder="Filter" aria-label="Filter log lines" class="flex-1 px-2 h-6 min-w-[6rem] text-[11px] rounded focus:outline-none tb-fill">
               <button type="button" class="px-1.5 h-6 text-[10px] rounded tb-fg-2 tb-fill tb-hover-fg" @click="toggleLogPause()">{{ logPaused() ? (logPausedCount() ? 'Resume (' + logPausedCount() + ')' : 'Resume') : 'Pause' }}</button>
               @if(!logFollowing() && connected())
-                <button type="button" class="px-1.5 h-6 text-[10px] rounded tb-fg-2 tb-fill tb-hover-fg" @click="followLogs(false)">Reconnect</button>
+                <button type="button" class="px-1.5 h-6 text-[10px] rounded tb-fg-2 tb-fill tb-hover-fg" @click="followLogs(true)">Reconnect</button>
               @endif
               <button type="button" class="px-1.5 h-6 text-[10px] rounded tb-fg-2 tb-fill tb-hover-fg" @click="logLines.set([]); pausedLogBuffer = []; logPausedCount.set(0)">Clear</button>
-              <span :class="logFollowing() && !logPaused() ? 'tb-dot-ok' : 'tb-dot-off '" class="h-1.5 w-1.5 rounded-full" :title="logPaused() ? 'Paused' : logFollowing() ? 'Following' : 'Stopped'" data-tinkerbelle-log-state></span>
-            @endif
-          </div>
-
-          @if(view() === 'logs')
+              <span :class="logFollowing() && !logPaused() ? 'tb-dot-ok' : 'tb-dot-off '" class="shrink-0 h-1.5 w-1.5 rounded-full" :title="logPaused() ? 'Paused' : logFollowing() ? 'Following' : 'Stopped'" data-tinkerbelle-log-state></span>
+            </div>
             <div ref="logsBox" class="overflow-y-auto flex-1 p-2 min-h-0 font-mono leading-5 text-[11px]" data-tinkerbelle-logs>
               @if(logNote())
                 <p class="px-1 tb-danger-fg" role="alert">{{ logNote() }}</p>
@@ -2836,8 +3197,8 @@ void loadUpdate()
                     @endif
                     <span class="min-w-0 break-words whitespace-pre-wrap">{{ line.message }}</span>
                   </div>
-                  @if(line.context && Object.keys(line.context).length)
-                    <pre class="mt-0.5 pl-16 break-all text-[10px] whitespace-pre-wrap tb-fg-3">{{ JSON.stringify(line.context) }}</pre>
+                  @if(line.contextText)
+                    <pre class="mt-0.5 pl-16 break-all text-[10px] whitespace-pre-wrap tb-fg-3">{{ line.contextText }}</pre>
                   @endif
                 </div>
               @endforeach
@@ -2864,7 +3225,7 @@ void loadUpdate()
                 <input
                   type="text"
                   :value="sqlParams()"
-                  @input="sqlParams.set($event.target.value)"
+                  @input="sqlParams.set($event.target.value); if (sqlConfirming()) sqlConfirming.set('')"
                   @keydown="sqlKeydown($event)"
                   placeholder="Params JSON array (optional), e.g. [42, &quot;active&quot;]"
                   aria-label="SQL parameters JSON array"
@@ -2872,6 +3233,14 @@ void loadUpdate()
                   class="px-2 h-7 w-full font-mono text-[11px] border rounded-md focus:outline-none tb-fg tb-focus tb-line tb-surface"
                   data-tinkerbelle-sql-params
                 >
+                @if(sqlHistory().length > 0)
+                  <select aria-label="Recent SQL queries" class="px-2 h-7 w-full font-mono text-[11px] border rounded-md focus:outline-none tb-fg-2 tb-focus tb-line tb-surface" @change="const idx = Number($event.target.value); if (Number.isInteger(idx) && idx >= 0 && sqlHistory()[idx]) applySqlHistoryEntry(sqlHistory()[idx]); $event.target.value = ''">
+                    <option value="">Recent SQL queries ({{ sqlHistory().length }})...</option>
+                    @foreach(sqlHistory() as entry, hIdx)
+                      <option :value="hIdx">{{ entry.ok ? '' : '[err] ' }}{{ firstLine(entry.query) }}</option>
+                    @endforeach
+                  </select>
+                @endif
                 @if(sqlConfirming())
                   <div class="flex gap-2 items-center px-2.5 py-1.5 text-xs border rounded tb-danger-bg tb-danger-fg tb-danger-line" role="alert">
                     <span class="flex-1">Run SQL on <strong>{{ environmentLabel() }}</strong>?{{ sandboxMode() ? ' (Dry Run: rolled back)' : readOnlyMode() ? ' (Read-Only)' : '' }}</span>
@@ -2885,11 +3254,11 @@ void loadUpdate()
                   <span class="text-[11px] tb-fg-3">{{ RUN_KEYS }}</span>
                   @if(sqlResult() && !sqlExplain())
                     <span class="ml-auto font-mono text-[11px] tb-fg-3">
-                      {{ sqlResult().rows.length }} {{ sqlResult().rows.length === 1 ? 'row' : 'rows' }} · {{ sqlResult().durationMs }} ms{{ sqlResult().rolledBack ? ' · rolled back' : '' }}{{ sqlResult().readOnly ? ' · read-only' : '' }}
+                      {{ sqlResult().rows.length }} {{ sqlResult().rows.length === 1 ? 'row' : 'rows' }}{{ sqlResult().truncated ? ' (capped)' : '' }} · {{ sqlResult().durationMs }} ms{{ sqlResult().rolledBack ? ' · rolled back' : '' }}{{ sqlResult().readOnly ? ' · read-only' : '' }}
                     </span>
                     <button type="button" class="px-1.5 h-5 text-[10px] rounded tb-fg-2 tb-fill tb-hover-fg" @click="copyExport('json', { rows: sqlResult().rows, columns: sqlResult().columns })">JSON</button>
                     <button type="button" class="px-1.5 h-5 text-[10px] rounded tb-fg-2 tb-fill tb-hover-fg" @click="copyExport('markdown', { rows: sqlResult().rows, columns: sqlResult().columns })">MD</button>
-                    <button type="button" class="px-1.5 h-5 text-[10px] rounded tb-fg-2 tb-fill tb-hover-fg" @click="copyExport('sql', { rows: sqlResult().rows, columns: sqlResult().columns })">INSERT</button>
+                    <button type="button" class="px-1.5 h-5 text-[10px] rounded tb-fg-2 tb-fill tb-hover-fg" @click="copyExport('sql', { rows: sqlResult().rows, columns: sqlResult().columns, tableName: inferSqlTable(sqlQuery()) })">INSERT</button>
                   @endif
                 </div>
               </div>
@@ -2939,7 +3308,7 @@ void loadUpdate()
                   <div class="flex gap-2 items-center text-xs">
                     <label class="flex gap-1.5 items-center tb-fg-2"><input type="checkbox" :checked="snippetEditor().scoped" @change="snippetEditor.set({ ...snippetEditor(), scoped: $event.target.checked })">Current project only</label>
                     <button type="button" class="ml-auto px-2.5 h-6 text-xs border rounded tb-line" @click="snippetEditor.set(null)">Cancel</button>
-                    <button type="button" class="px-2.5 h-6 font-medium text-xs rounded tb-primary" @click="saveSnippetForm()">Save</button>
+                    <button type="button" class="px-2.5 h-6 font-medium text-xs rounded disabled:opacity-40 tb-primary" :disabled="snippetSaving()" @click="saveSnippetForm()">{{ snippetSaving() ? 'Saving...' : 'Save' }}</button>
                   </div>
                 </div>
               @endif
@@ -3015,20 +3384,8 @@ void loadUpdate()
                 @foreach(INFO_TABS as tab)
                   <button type="button" role="tab" :aria-selected="infoTab() === tab.id ? 'true' : 'false'" :class="infoTab() === tab.id ? VIEW_ON + ' text-[11px] font-medium shrink-0' : VIEW_OFF + ' text-[11px] tb-fg-3 shrink-0'" @click="loadInfoTab(tab.id)" :data-tinkerbelle-info-tab="tab.id">{{ tab.title }}</button>
                 @endforeach
-                @if(infoTab() === 'overview' && connected())
-                  <button type="button" class="shrink-0 ml-auto px-2 h-5 text-[11px] rounded tb-fg-3 tb-hover tb-hover-fg" @click="reloadDriver()">Reload driver</button>
-                @elseif(infoTab() === 'routes' && connected())
-                  <button type="button" class="shrink-0 ml-auto px-2 h-5 text-[11px] rounded tb-fg-3 tb-hover tb-hover-fg" @click="loadRoutes()">Refresh</button>
-                @elseif(infoTab() === 'schema' && connected())
-                  <button type="button" class="shrink-0 ml-auto px-2 h-5 text-[11px] rounded tb-fg-3 tb-hover tb-hover-fg" @click="loadSchema()">Refresh</button>
-                @elseif(infoTab() === 'config' && connected())
-                  <button type="button" class="shrink-0 ml-auto px-2 h-5 text-[11px] rounded tb-fg-3 tb-hover tb-hover-fg" @click="loadConfig()">Refresh</button>
-                @elseif(infoTab() === 'queue' && connected())
-                  <button type="button" class="shrink-0 ml-auto px-2 h-5 text-[11px] rounded tb-fg-3 tb-hover tb-hover-fg" @click="loadQueue()">Refresh</button>
-                @elseif(infoTab() === 'cache' && connected())
-                  <button type="button" class="shrink-0 ml-auto px-2 h-5 text-[11px] rounded tb-fg-3 tb-hover tb-hover-fg" @click="loadCache()">Refresh</button>
-                @elseif(infoTab() === 'features' && connected())
-                  <button type="button" class="shrink-0 ml-auto px-2 h-5 text-[11px] rounded tb-fg-3 tb-hover tb-hover-fg" @click="loadFeatures()">Refresh</button>
+                @if(connected())
+                  <button type="button" class="shrink-0 ml-auto px-2 h-5 text-[11px] rounded tb-fg-3 tb-hover tb-hover-fg" @click="refreshInfoTab()">{{ infoTab() === 'overview' ? 'Reload driver' : 'Refresh' }}</button>
                 @endif
               </div>
 
@@ -3261,20 +3618,38 @@ void loadUpdate()
                 </div>
               @endif
               <div class="overflow-y-auto flex-1 p-3 space-y-3 min-h-0">
-                @if(!ai().enabled || (!ai().hasKey && ai().provider !== 'ollama'))
+                @if(!aiReady())
                   <div class="p-3 text-sm border rounded-lg tb-fg-2 tb-line tb-surface">
                     <p>The assistant uses your own API key (or local Ollama). Keys stay in this computer's keychain. Only your code, your question and the names of your models and columns are sent, never rows of data.</p>
                     <button type="button" class="mt-3 px-3 h-7 font-medium text-xs rounded-md tb-primary" @click="openSettingsWindow('ai')">Set up AI</button>
                   </div>
                 @endif
-                @foreach(chat() as message)
+                @foreach(chat() as message, msgIdx)
                   <div :class="message.role === 'user' ? 'ml-8 p-2.5 text-sm tb-fill rounded-lg' : 'mr-8 p-2.5 text-sm tb-surface border tb-line rounded-lg'">
                     <pre class="break-words font-sans whitespace-pre-wrap">{{ message.content }}</pre>
+                    @if(message.truncated)
+                      <p class="mt-1 text-[11px] tb-warn-fg">Response was truncated at the model token limit.</p>
+                    @endif
+                    @if(message.model || message.usage)
+                      <p class="mt-1 font-mono text-[10px] tb-fg-3">{{ [message.model, message.usage ? ((message.usage.inputTokens || 0) + ' in / ' + (message.usage.outputTokens || 0) + ' out') : ''].filter(Boolean).join(' · ') }}</p>
+                    @endif
                     @if(message.code)
-                      <div class="flex gap-1.5 mt-2">
-                        <button type="button" class="px-2.5 h-6 text-xs border rounded tb-hover tb-line" @click="useCode(message.code)">Put in editor</button>
-                        <button type="button" class="px-2.5 h-6 text-xs rounded tb-primary" @click="useCode(message.code); guarded(message.code)">Insert & Run</button>
+                      <div class="flex flex-wrap gap-1.5 mt-2">
+                        <button type="button" class="px-2 h-6 text-xs border rounded tb-hover tb-line" @click="insertCodeAtCursor(message.code)">Insert at cursor</button>
+                        <button type="button" class="px-2 h-6 text-xs border rounded tb-hover tb-line" @click="useCode(message.code)">Replace buffer</button>
+                        <button type="button" class="px-2 h-6 text-xs border rounded tb-hover tb-line" @click="chatDiffIdx.set(chatDiffIdx() === msgIdx ? -1 : msgIdx)">{{ chatDiffIdx() === msgIdx ? 'Hide diff' : 'Diff' }}</button>
+                        <button type="button" class="px-2 h-6 text-xs rounded tb-primary" @click="useCode(message.code); guarded(message.code)">Run</button>
                       </div>
+                      @if(chatDiffIdx() === msgIdx)
+                        <div class="overflow-x-auto mt-2 font-mono text-[11px] border rounded tb-line">
+                          @foreach(computeLineDiff(code(), message.code).lines as dline)
+                            <div :class="dline.kind === 'add' ? 'flex gap-2 px-2 py-0.5 tb-ok-bg tb-ok-fg' : dline.kind === 'del' ? 'flex gap-2 px-2 py-0.5 tb-danger-bg tb-danger-fg' : 'flex gap-2 px-2 py-0.5 tb-fg-2'">
+                              <span class="shrink-0 w-3 select-none">{{ dline.kind === 'add' ? '+' : dline.kind === 'del' ? '-' : ' ' }}</span>
+                              <span class="min-w-0 whitespace-pre">{{ dline.text }}</span>
+                            </div>
+                          @endforeach
+                        </div>
+                      @endif
                     @endif
                   </div>
                 @endforeach
@@ -3340,6 +3715,9 @@ void loadUpdate()
                   <span class="px-1.5 py-0.5 text-[10px] rounded tb-fg-2 tb-fill">Read-only</span>
                 @endif
                 <span class="flex gap-1 items-center ml-auto">
+                  @if(previousRunText() && !pinnedBaseline())
+                    <button type="button" class="px-1.5 h-5 text-[10px] rounded tb-fg-2 tb-fill tb-hover-fg" @click="diffAgainstPrevious()" title="Compare against the previous run">Diff prev</button>
+                  @endif
                   <button type="button" class="px-1.5 h-5 text-[10px] rounded tb-fg-2 tb-fill tb-hover-fg" @click="pinCurrentResult()" title="Pin result as diff baseline" data-tinkerbelle-pin>{{ pinnedBaseline() ? 'Re-pin' : 'Pin' }}</button>
                   @if(pinnedBaseline())
                     <button type="button" class="px-1.5 h-5 text-[10px] rounded tb-fg-3 tb-fill tb-hover-fg" @click="clearPinnedBaseline()" title="Clear diff baseline">Unpin</button>
@@ -3359,6 +3737,7 @@ void loadUpdate()
                   <div class="flex gap-2 items-center text-[10px] tb-fg-3">
                     <span>Baseline: {{ pinnedBaseline().label }}</span>
                     <span class="ml-auto font-mono">+{{ resultDiff().added }} / -{{ resultDiff().removed }} / {{ resultDiff().unchanged }} same</span>
+                    <button type="button" class="px-1.5 h-5 text-[10px] rounded tb-fg-2 tb-fill tb-hover-fg" @click="copyUnifiedDiff()">Copy diff</button>
                   </div>
                   <div class="overflow-x-auto font-mono text-[11px] border rounded-md tb-line tb-surface">
                     @foreach(resultDiff().lines as line)
@@ -3390,7 +3769,7 @@ void loadUpdate()
               @if(resultView() === 'graph' && resultModels().length)
                 <div data-tinkerbelle-graph>
                   @if(relations().nodes.length)
-                    <GraphView id="tinkerbelle-relations" label="Model relations" height="calc(100vh - 9.5rem)" :nodes="relations().nodes" :edges="relations().edges" @expand="expandRelations($event)" />
+                    <GraphView id="tinkerbelle-relations" label="Model relations" height="calc(100vh - 9.5rem)" :nodes="relations().nodes" :edges="relations().edges" @expand="expandRelations($event)" @open="openGraphModel($event)" />
                   @else
                     <p class="p-3 text-xs tb-fg-2">{{ modelList() ? 'This session lists no relations for that model.' : 'Reading the models...' }}</p>
                   @endif
@@ -3399,7 +3778,7 @@ void loadUpdate()
 
               @if(resultView() === 'preview' && previewMarkup())
                 <div data-tinkerbelle-preview>
-                  <PreviewFrame title="Rendered preview" height="calc(100vh - 9.5rem)" :html="previewMarkup()" />
+                  <PreviewFrame title="Rendered preview" height="calc(100vh - 9.5rem)" :scheme="themeClass()" :html="previewMarkup()" />
                 </div>
               @endif
 
@@ -3413,11 +3792,20 @@ void loadUpdate()
             <article class="border-b tb-danger-bg tb-danger-line" data-tinkerbelle-error>
               <h2 class="flex gap-2 items-center pt-2.5 px-3 text-[10px] tracking-wide uppercase tb-danger-fg">
                 <span>Error{{ lastRunMeta().sandboxed ? (lastRunMeta().rolledBack ? ' (Rolled back)' : ' (Sandbox)') : '' }}</span>
-                @if(ai().enabled)
+                @if(aiReady())
                   <button type="button" class="ml-auto px-2 h-5 normal-case text-[10px] tracking-normal border rounded tb-danger-line tb-fg tb-surface" @click="askToFixError()">Ask AI to fix</button>
                 @endif
               </h2>
               <pre class="overflow-x-auto p-3 font-mono text-xs whitespace-pre-wrap tb-danger-fg">{{ failure() }}</pre>
+              @if(errorFrames().length > 0)
+                <div class="flex flex-wrap gap-1 px-3 pb-2.5" data-tinkerbelle-error-frames>
+                  @foreach(errorFrames() as frame)
+                    <button type="button" class="px-1.5 py-0.5 font-mono text-[10px] border rounded tb-danger-line tb-surface tb-hover" :title="frame.file + ':' + frame.line + ':' + frame.column" @click="jumpToErrorFrame(frame)">
+                      {{ frame.fn ? frame.fn + ' · ' : '' }}Ln {{ frame.line }}:{{ frame.column }}
+                    </button>
+                  @endforeach
+                </div>
+              @endif
             </article>
           @endif
 
@@ -3488,8 +3876,8 @@ void loadUpdate()
       </footer>
 
       @if(connectOpen())
-        <div class="flex fixed inset-0 z-40 items-start justify-center pt-16 tb-scrim" @click.self="connectOpen.set(false)" data-tinkerbelle-connect>
-          <div class="max-w-lg w-full border rounded-xl tb-line tb-surface tinkerbelle-float" role="dialog" aria-modal="true" aria-label="Connect to a remote target">
+        <div class="flex fixed inset-0 z-40 items-start justify-center pt-10 tb-scrim" @click.self="connectOpen.set(false)" data-tinkerbelle-connect>
+          <div class="overflow-y-auto max-h-[calc(100vh-5rem)] max-w-lg w-full border rounded-xl tb-line tb-surface tinkerbelle-float" role="dialog" aria-modal="true" aria-label="Connect to a remote target">
             <div class="flex gap-1 p-2 border-b tb-line" role="tablist">
               <button type="button" role="tab" :aria-selected="connectKind() === 'ssh' ? 'true' : 'false'" :class="connectKind() === 'ssh' ? 'px-3 h-7 text-xs font-medium tb-fill rounded-md' : 'px-3 h-7 text-xs tb-fg-2 rounded-md'" @click="selectConnectKind('ssh')">SSH</button>
               <button type="button" role="tab" :aria-selected="connectKind() === 'docker' ? 'true' : 'false'" :class="connectKind() === 'docker' ? 'px-3 h-7 text-xs font-medium tb-fill rounded-md' : 'px-3 h-7 text-xs tb-fg-2 rounded-md'" @click="selectConnectKind('docker')">Docker</button>
@@ -3512,7 +3900,7 @@ void loadUpdate()
                 </ul>
               @endif
             </div>
-            <div class="grid gap-3 grid-cols-2 p-4">
+            <div class="grid gap-3 grid-cols-2 p-4" @keydown.enter="if ($event.target && $event.target.tagName === 'INPUT') { $event.preventDefault(); void connectRemote() }">
               @if(connectKind() === 'ssh')
               <label class="flex flex-col gap-1 text-[11px] tb-fg-2">Host
                 <input type="text" :value="form().host" @input="setField('host', $event.target.value)" placeholder="box.example.com" autocomplete="off" spellcheck="false" class="px-2 h-8 font-mono text-xs border rounded-md focus:outline-none tb-fg tb-focus tb-line tb-surface">
