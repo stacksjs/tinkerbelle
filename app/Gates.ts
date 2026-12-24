@@ -35,13 +35,12 @@ export default defineGates({
 
     /** Check if user can edit application settings */
     'edit-settings': (user: GateUser | null) => {
-      // Add your logic here
-      return user !== null
+      return user?.email?.endsWith('@stacksjs.com') ?? false
     },
 
     /** Check if user can view dashboard */
     'view-dashboard': (user: GateUser | null) => {
-      return user !== null
+      return user?.email?.endsWith('@stacksjs.com') ?? false
     },
 
     /**

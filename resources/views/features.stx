@@ -73,8 +73,9 @@ const pageDescription = 'What TinkerBelle does: typed result cards, table mode, 
 
 <section class="mx-auto px-4 md:px-8 max-w-6xl">
   <div class="py-14 md:py-20 border-line border-t reveal">
-    <h2 class="max-w-[20ch] font-semibold leading-tight text-3xl text-ink tracking-tight">Coming from PHP? See how it compares.</h2>
+    <h2 class="max-w-[20ch] font-semibold leading-tight text-3xl text-ink tracking-tight">Ready to run TypeScript against your real app?</h2>
     <div class="flex flex-wrap gap-3 items-center mt-8">
+      <DownloadButton />
       <a href="/compare" class="btn btn-ghost">TinkerBelle and Tinkerwell</a>
       <a href="/pricing" class="btn btn-ghost">See pricing</a>
     </div>

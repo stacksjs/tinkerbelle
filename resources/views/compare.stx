@@ -31,8 +31,9 @@ const pageDescription = `A fair comparison of TinkerBelle and Tinkerwell, with e
 
 <section class="mx-auto px-4 md:px-8 max-w-6xl">
   <div class="py-14 md:py-20 border-line border-t reveal">
-    <h2 class="max-w-[22ch] font-semibold leading-tight text-3xl text-ink tracking-tight">Building on Stacks? See what TinkerBelle will do.</h2>
+    <h2 class="max-w-[22ch] font-semibold leading-tight text-3xl text-ink tracking-tight">Building on Stacks? Try TinkerBelle today.</h2>
     <div class="flex flex-wrap gap-3 items-center mt-8">
+      <DownloadButton />
       <a href="/features" class="btn btn-ghost">See the features</a>
       <a href="https://tinkerwell.app/" class="btn btn-ghost" rel="noopener">Visit tinkerwell.app</a>
     </div>

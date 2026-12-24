@@ -1,6 +1,16 @@
 import { describe, expect, test } from 'bun:test'
-import { saleOf, siteOrigin, startCheckout, thanksFor } from '../../app/Billing/checkout'
+import {
+  buildPurchaseCookie,
+  isSafeCheckoutUrl,
+  maskEmail,
+  matchesPurchaseCookie,
+  saleOf,
+  siteOrigin,
+  startCheckout,
+  thanksFor,
+} from '../../app/Billing/checkout'
 import { planById } from '../../app/Billing/plans'
+import { sanitizeChangelogHtml } from '../../resources/data/changelog'
 
 function deps(overrides: Record<string, unknown> = {}) {
   const calls: any[] = []
@@ -29,7 +39,7 @@ describe('checkout', () => {
 
   test('a paid plan starts a hosted checkout that carries the license reference both ways', async () => {
     const { calls, value } = deps()
-    expect(await startCheckout('standard', value)).toEqual({ kind: 'redirect', url: 'https://pay.example/session' })
+    expect(await startCheckout('standard', value)).toEqual({ kind: 'redirect', url: 'https://pay.example/session', reference: 'license:standard:abc' })
     expect(calls[0]).toEqual({
       lines: [{ name: 'TinkerBelle Pro Standard', unitAmount: 3900, quantity: 1 }],
       successUrl: 'https://tinkerbelle.app/thanks?purchase=license%3Astandard%3Aabc',
@@ -74,5 +84,33 @@ describe('the thank-you page', () => {
 
   test('a lookup that fails claims nothing', async () => {
     expect(await thanksFor('any', { find: async () => { throw new Error('db down') } })).toBeNull()
+  })
+
+  test('masks emails, validates purchase cookies, enforces thanks TTL, blocks unsafe checkout URLs, and allowlist-sanitizes changelog HTML', async () => {
+    expect(maskEmail('chris@stacksjs.com')).toBe('ch***@stacksjs.com')
+    expect(maskEmail('a@b.io')).toBe('a***@b.io')
+    expect(maskEmail('invalid')).toBe('')
+
+    const cookie = buildPurchaseCookie('license:standard:abc', true)
+    expect(cookie).toContain('HttpOnly')
+    expect(cookie).toContain('Path=/thanks')
+    expect(matchesPurchaseCookie('license:standard:abc', cookie.split(';')[0])).toBe(true)
+    expect(matchesPurchaseCookie('license:standard:other', cookie.split(';')[0])).toBe(false)
+
+    expect(isSafeCheckoutUrl('https://checkout.stripe.com/c/pay/123')).toBe(true)
+    expect(isSafeCheckoutUrl('https://169.254.169.254/latest')).toBe(false)
+    expect(isSafeCheckoutUrl('https://user:pass@checkout.stripe.com/')).toBe(false)
+
+    const oldDate = new Date(Date.now() - 48 * 60 * 60 * 1000).toISOString()
+    expect(await thanksFor('old', { find: async () => ({ key: 'OLD-KEY', tier: 'standard', status: 'active', createdAt: oldDate }) })).toBeNull()
+
+    const cleaned = sanitizeChangelogHtml('<p onclick="alert(1)">Hello</p><svg onload=alert(1)><script>x()</script></svg><a href="javascript:alert(1)" style="color:red">bad</a><a href="https://stacksjs.com">good</a><img src=x onerror=alert(1)>')
+    expect(cleaned).not.toContain('onclick')
+    expect(cleaned).not.toContain('<svg')
+    expect(cleaned).not.toContain('<script')
+    expect(cleaned).not.toContain('javascript:')
+    expect(cleaned).not.toContain('<img')
+    expect(cleaned).toContain('<p>Hello</p>')
+    expect(cleaned).toContain('<a href="https://stacksjs.com" rel="noopener noreferrer">good</a>')
   })
 })

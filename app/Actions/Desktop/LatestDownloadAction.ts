@@ -1,5 +1,7 @@
+import process from 'node:process'
 import { Action } from '@stacksjs/actions/runtime'
 import { Storage } from '@stacksjs/storage'
+import { productionHost } from '../../../config/address'
 
 /** What `buddy release:desktop` or `.github/workflows/release.yml` writes beside the manifests: every build of the newest release. */
 export interface ReleaseFile { name?: string, url: string }
@@ -11,14 +13,31 @@ export interface ReleaseRecord {
 
 const PLATFORMS: Record<string, string> = { macos: 'darwin-', windows: 'win32-', linux: 'linux-' }
 const DEFAULT_ARCH: Record<string, string> = { macos: 'arm64', windows: 'x64', linux: 'x64' }
+const VALID_FORMAT_RE = /^[a-z0-9]+(?:\.[a-z0-9]+)?$/i
+const VALID_ARCH_RE = /^[a-z0-9_-]{2,16}$/i
 const GITHUB_RELEASE_API = 'https://api.github.com/repos/stacksjs/tinkerbelle/releases/latest'
 
-function isSafeRedirectUrl(url: string): boolean {
-  if (url.startsWith('/api/updates/files/'))
+const ALLOWED_REDIRECT_HOSTS = new Set([
+  'github.com',
+  'objects.githubusercontent.com',
+  'release-assets.githubusercontent.com',
+  'tinkerbelle.app',
+])
+
+export function isSafeRedirectUrl(url: string): boolean {
+  if (url.startsWith('/api/updates/files/') && !url.includes('..'))
     return true
   try {
     const parsed = new URL(url)
-    return parsed.protocol === 'https:'
+    if (parsed.protocol !== 'https:' || parsed.username || parsed.password)
+      return false
+    const host = parsed.hostname.toLowerCase()
+    if (ALLOWED_REDIRECT_HOSTS.has(host))
+      return true
+    const configuredHost = productionHost()
+    if (configuredHost && host === configuredHost)
+      return true
+    return false
   }
   catch {
     return false
@@ -69,46 +88,77 @@ export function releaseRecordFromGitHub(payload: { tag_name?: string, assets?: A
 }
 
 let cachedGitHubRelease: { at: number, record: ReleaseRecord } | undefined
+let lastGitHubFailureAt = 0
+let inFlightGitHubFetch: Promise<ReleaseRecord | null> | undefined
 
 async function fetchLatestGitHubRelease(): Promise<ReleaseRecord | null> {
-  if (cachedGitHubRelease && Date.now() - cachedGitHubRelease.at < 5 * 60_000)
+  const now = Date.now()
+  if (cachedGitHubRelease && now - cachedGitHubRelease.at < 5 * 60_000)
     return cachedGitHubRelease.record
-  try {
-    const response = await fetch(GITHUB_RELEASE_API, {
-      headers: {
-        'accept': 'application/vnd.github+json',
-        'user-agent': 'TinkerBelle-Download-Redirector',
-      },
-      signal: AbortSignal.timeout(5000),
-    })
-    if (!response.ok)
-      return cachedGitHubRelease?.record ?? null
-    const parsed = await response.json() as { tag_name?: string, assets?: Array<{ name?: string, browser_download_url?: string }> }
-    const record = releaseRecordFromGitHub(parsed)
-    if (record)
-      cachedGitHubRelease = { at: Date.now(), record }
-    return record
-  }
-  catch {
+  // Negative-result backoff (30s) so transient GitHub failures or 403 rate limits do not hammer api.github.com.
+  if (lastGitHubFailureAt && now - lastGitHubFailureAt < 30_000)
     return cachedGitHubRelease?.record ?? null
-  }
+  if (inFlightGitHubFetch)
+    return inFlightGitHubFetch
+
+  inFlightGitHubFetch = (async () => {
+    try {
+      const token = (process.env.GITHUB_TOKEN || '').trim()
+      const response = await fetch(GITHUB_RELEASE_API, {
+        headers: {
+          'accept': 'application/vnd.github+json',
+          'user-agent': 'TinkerBelle-Download-Redirector',
+          ...(token ? { authorization: `Bearer ${token}` } : {}),
+        },
+        signal: AbortSignal.timeout(5000),
+      })
+      if (!response.ok) {
+        lastGitHubFailureAt = Date.now()
+        return cachedGitHubRelease?.record ?? null
+      }
+      const parsed = await response.json() as { tag_name?: string, assets?: Array<{ name?: string, browser_download_url?: string }> }
+      const record = releaseRecordFromGitHub(parsed)
+      if (record) {
+        cachedGitHubRelease = { at: Date.now(), record }
+        lastGitHubFailureAt = 0
+      }
+      else {
+        lastGitHubFailureAt = Date.now()
+      }
+      return record ?? cachedGitHubRelease?.record ?? null
+    }
+    catch {
+      lastGitHubFailureAt = Date.now()
+      return cachedGitHubRelease?.record ?? null
+    }
+    finally {
+      inFlightGitHubFetch = undefined
+    }
+  })()
+
+  return inFlightGitHubFetch
 }
 
 /**
  * The newest build a person downloads for a platform, or null when there is none.
  *
- * What an installed app updates from and what a person installs are the same
- * file on Windows (the MSI) and on Linux by default (the AppImage, which runs
- * anywhere); on macOS a person takes the disk image and the app updates from a
- * zip. `format` asks for another package the release has: `deb`, `rpm`, `tar.gz`, or `zip`.
+ * When `architecture` is explicitly provided, only an exact architecture match
+ * is returned (never silently redirecting e.g. `?arch=x64` to `arm64`).
  */
 export function latestDownload(record: ReleaseRecord, platform: string, architecture?: string, format?: string): string | null {
   const prefix = PLATFORMS[platform]
   if (!prefix)
     return null
+  if (format && !VALID_FORMAT_RE.test(format))
+    return null
+  const explicitArch = architecture?.trim().toLowerCase()
+  if (explicitArch && !VALID_ARCH_RE.test(explicitArch))
+    return null
+
   const builds = record.targets.filter(target => target.target.startsWith(prefix))
-  const wantedArch = architecture?.trim().toLowerCase() || DEFAULT_ARCH[platform]
-  const build = (wantedArch ? builds.find(target => target.target === `${prefix}${wantedArch}`) : undefined) ?? builds[0]
+  const build = explicitArch
+    ? builds.find(target => target.target === `${prefix}${explicitArch}`)
+    : (builds.find(target => target.target === `${prefix}${DEFAULT_ARCH[platform]}`) ?? builds[0])
   if (!build)
     return null
   const files = [...build.downloads, ...(build.update ? [build.update] : [])].filter(file => isSafeRedirectUrl(file.url))
@@ -118,8 +168,6 @@ export function latestDownload(record: ReleaseRecord, platform: string, architec
     return urlPath.endsWith(suffix) || fileName.endsWith(suffix)
   }
   if (format) {
-    if (!/^[a-z0-9]+(?:\.[a-z0-9]+)?$/i.test(format))
-      return null
     const suffix = `.${format.toLowerCase()}`
     return files.find(file => matchesSuffix(file, suffix))?.url ?? null
   }
@@ -137,8 +185,8 @@ export function latestDownload(record: ReleaseRecord, platform: string, architec
 }
 
 /**
- * `GET /api/download/{platform}`: the newest released build for macOS, Windows
- * or Linux, as a redirect to the file. `?format=deb`, `?format=rpm`,
+ * `GET|HEAD /api/download/{platform}`: the newest released build for macOS,
+ * Windows or Linux, as a redirect to the file. `?format=deb`, `?format=rpm`,
  * `?format=tar.gz`, or `?format=zip` asks for a specific package format.
  */
 export default new Action({
@@ -152,6 +200,14 @@ export default new Action({
     const formatParam = request.get('format')
     const arch = typeof archParam === 'string' && archParam ? archParam : undefined
     const format = typeof formatParam === 'string' && formatParam ? formatParam : undefined
+
+    // Validate query/path parameters upfront before touching disk or GitHub API.
+    if (!PLATFORMS[platform] || (format && !VALID_FORMAT_RE.test(format)) || (arch && !VALID_ARCH_RE.test(arch.trim()))) {
+      return new Response(JSON.stringify({ error: 'There is no build for this platform or format.' }), {
+        status: 404,
+        headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' },
+      })
+    }
 
     let url: string | null = null
     try {

@@ -6,29 +6,55 @@
  * issued by the payment webhook, not here: this page shows the key once it
  * exists, and until then says it is on its way without claiming anything.
  */
-import { thanksFor } from '../../app/Billing/checkout'
+import { maskEmail, thanksFor } from '../../app/Billing/checkout'
+import { planById } from '../../app/Billing/plans'
 
 const canonicalPath = '/thanks'
 const pageTitle = 'Thank you - TinkerBelle'
 const noindex = true
 
 setResponseHeader('Cache-Control', 'no-store')
+setResponseHeader('Referrer-Policy', 'no-referrer')
 const thanks = await thanksFor(query?.purchase)
 
 const licenseKey = thanks?.licenseKey ?? ''
-const email = thanks?.email ?? ''
+const maskedEmail = thanks?.email ? maskEmail(thanks.email) : ''
 const activateUrl = thanks?.activateUrl ?? ''
+const tierPlan = thanks?.tier ? planById(thanks.tier) : undefined
 const tierName = thanks?.tier === 'lifetime' ? 'Lifetime' : thanks?.tier === 'standard' ? 'Standard' : ''
+const heading = tierName ? `You have TinkerBelle Pro, ${tierName}.` : 'You have TinkerBelle Pro.'
+const maxDevices = tierPlan?.maxDevices ?? 2
+</script>
+<script client>
+const copied = state(false)
+
+async function copyLicenseKey(key) {
+  try {
+    await navigator.clipboard.writeText(key)
+    copied.set(true)
+    setTimeout(() => copied.set(false), 1800)
+  }
+  catch {
+    copied.set(false)
+  }
+}
+
+function reloadPage() {
+  globalThis.location.reload()
+}
 </script>
 <section class="flex flex-col justify-center mx-auto px-4 py-24 md:px-8 md:py-32 max-w-3xl">
   <span class="size-7 text-accent-ink i-hugeicons-checkmark-circle-02" aria-hidden="true"></span>
   @if(licenseKey)
-    <h1 class="mt-6 font-semibold text-4xl text-ink tracking-tight">You have TinkerBelle Pro, {{ tierName }}.</h1>
-    @if(email)
-      <p class="mt-4 text-lg text-muted">Your key is also on its way to {{ email }}.</p>
+    <h1 class="mt-6 font-semibold text-4xl text-ink tracking-tight">{{ heading }}</h1>
+    @if(maskedEmail)
+      <p class="mt-4 text-lg text-muted">Your key is also on its way to {{ maskedEmail }}.</p>
     @endif
-    <p class="mt-8 break-all font-mono text-ink text-lg select-all" data-license-key>{{ licenseKey }}</p>
-    <p class="mt-3 text-muted text-sm">It activates on two devices. In TinkerBelle, open the command palette, choose License, and paste it.</p>
+    <div class="flex flex-wrap gap-3 items-center mt-8">
+      <p class="break-all font-mono text-ink text-lg select-all" data-license-key>{{ licenseKey }}</p>
+      <button type="button" class="btn btn-ghost" @click="copyLicenseKey('{{ licenseKey }}')">{{ copied() ? 'Copied' : 'Copy key' }}</button>
+    </div>
+    <p class="mt-3 text-muted text-sm">It activates on {{ maxDevices }} devices. In TinkerBelle, open the command palette, choose License, and paste it.</p>
     <div class="flex flex-wrap gap-3 mt-8">
       <a href="{{ activateUrl }}" class="btn btn-primary">Open TinkerBelle and activate</a>
       <a href="/download" class="btn btn-ghost">Download TinkerBelle</a>
@@ -37,7 +63,8 @@ const tierName = thanks?.tier === 'lifetime' ? 'Lifetime' : thanks?.tier === 'st
     <h1 class="mt-6 font-semibold text-4xl text-ink tracking-tight">Thank you.</h1>
     <p class="mt-4 text-lg text-muted">Once the payment is confirmed, your license key arrives by email. That usually takes a minute or two. Reload this page to see it here.</p>
     <div class="flex flex-wrap gap-3 mt-8">
-      <a href="/download" class="btn btn-primary">Download TinkerBelle</a>
+      <button type="button" class="btn btn-primary" @click="reloadPage()">Check again</button>
+      <a href="/download" class="btn btn-ghost">Download TinkerBelle</a>
     </div>
   @endif
 </section>

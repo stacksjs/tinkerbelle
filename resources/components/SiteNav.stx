@@ -8,6 +8,10 @@ const links = navLinks.map(link => ({ ...link, current: link.href === here }))
 <script client>
 const menuOpen = state(false)
 function toggleMenu() { menuOpen.update(open => !open) }
+useEventListener('keydown', (event) => {
+  if (event.key === 'Escape' && menuOpen())
+    menuOpen.set(false)
+})
 </script>
 <header class="sticky top-0 border-b border-line site-nav" style="z-index: 20">
   <nav class="flex gap-6 items-center justify-between mx-auto px-4 md:px-8 h-16 max-w-6xl" aria-label="Main">

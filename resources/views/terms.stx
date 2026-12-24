@@ -5,28 +5,29 @@ import { formatCents, planById } from '~/app/Billing/plans'
 
 const canonicalPath = '/terms'
 const pageTitle = 'Terms - TinkerBelle'
-const pageDescription = 'The terms for this site and the planned license terms for TinkerBelle, as of the pre-release site.'
-const updated = 'November 11, 2026'
+const pageDescription = 'The terms for this site, the TinkerBelle beta, and the planned Pro license terms.'
+const updated = 'December 23, 2026'
 const standardPrice = formatCents(planById('standard')!.priceCents)
 const lifetimePrice = formatCents(planById('lifetime')!.priceCents)
+const maxDevices = planById('standard')!.maxDevices ?? 2
 </script>
 <article class="mx-auto pb-8 pt-12 px-4 md:pt-20 md:px-8 max-w-3xl">
   <h1 class="font-semibold leading-[1.05] text-4xl text-ink tracking-tighter md:text-5xl">Terms</h1>
   <p class="mt-5 text-muted">Last updated {{ updated }}.</p>
   <div class="prose">
-    <p>TinkerBelle is in development. Nothing is sold or licensed through this site yet, so there is no purchase agreement to accept. This page states what applies today and what the license is planned to be. The full license terms will be published here before checkout opens.</p>
+    <p>TinkerBelle is in public beta. Nothing is sold through this site yet, so there is no purchase agreement to accept. This page states what applies to the beta today and the license terms checkout will open with.</p>
 
-    <h2>This site</h2>
+    <h2>This site and the beta</h2>
     <ul>
-      <li>The site describes software that is still being built. Features, platforms and dates can change before release, and the changelog is the record of what actually exists.</li>
-      <li>The site is provided as it is, without warranty.</li>
+      <li>Beta builds may change between releases; the changelog records what each build changes.</li>
+      <li>The site and beta builds are provided as is, without warranty.</li>
     </ul>
 
     <h2>The planned license</h2>
     <ul>
-      <li>TinkerBelle will be free to use for local projects and the sandbox.</li>
-      <li>Pro Standard is planned at {{ standardPrice }}: one year of updates, a perpetual fallback license for the last version you received, and activation on 2 devices.</li>
-      <li>Pro Lifetime is planned at {{ lifetimePrice }}, with every future update.</li>
+      <li>TinkerBelle is free to use for local projects and the sandbox.</li>
+      <li>Pro Standard is {{ standardPrice }}: one year of updates, a perpetual fallback license for the last version you received, and activation on {{ maxDevices }} devices.</li>
+      <li>Pro Lifetime is {{ lifetimePrice }}: every future update and activation on {{ maxDevices }} devices.</li>
       <li>Team seats are planned and have no price yet.</li>
     </ul>
 

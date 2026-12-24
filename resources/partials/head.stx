@@ -1,5 +1,5 @@
 <script server>
-import { site } from '~/resources/data/site'
+import { release, site } from '~/resources/data/site'
 
 // A page names itself by declaring these in its own server script. A page
 // that declares nothing describes the site. The declarations below only tell
@@ -12,16 +12,31 @@ declare const noindex: boolean | undefined
 const headTitle = typeof pageTitle !== 'undefined' && pageTitle ? pageTitle : site.title
 const headDescription = typeof pageDescription !== 'undefined' && pageDescription ? pageDescription : site.description
 const headPath = typeof canonicalPath !== 'undefined' && canonicalPath ? canonicalPath : '/'
-const headUrl = `${site.url}${headPath}`
+const isPublicOrigin = Boolean(site.url) && !/^https?:\/\/(?:localhost|127\.0\.0\.1)(?::|\/|$)/i.test(site.url)
+const headUrl = isPublicOrigin ? `${site.url}${headPath}` : ''
+const ogImage = isPublicOrigin ? `${site.url}/brand/og.png` : '/brand/og.png'
 const isNoindex = typeof noindex !== 'undefined' && Boolean(noindex)
-const headRobots = isNoindex ? 'noindex' : 'index, follow'
+const headRobots = isNoindex ? 'noindex, nofollow' : 'index, follow'
+const structuredData = !isNoindex && isPublicOrigin
+  ? JSON.stringify({
+      '@context': 'https://schema.org',
+      '@type': 'SoftwareApplication',
+      'name': site.name,
+      'applicationCategory': 'DeveloperApplication',
+      'operatingSystem': 'macOS, Windows, Linux',
+      'softwareVersion': release.version,
+      'url': site.url,
+      'description': site.description,
+      'offers': { '@type': 'Offer', 'price': '0', 'priceCurrency': 'USD' },
+    })
+  : ''
 </script>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{{ headTitle }}</title>
 <meta name="description" content="{{ headDescription }}">
 <meta name="robots" content="{{ headRobots }}">
-@if(!isNoindex)
+@if(!isNoindex && headUrl)
 <link rel="canonical" href="{{ headUrl }}">
 @endif
 <link rel="icon" href="/favicon.svg" type="image/svg+xml">
@@ -30,14 +45,21 @@ const headRobots = isNoindex ? 'noindex' : 'index, follow'
 <meta name="theme-color" content="#fafafa" media="(prefers-color-scheme: light)">
 <meta name="theme-color" content="#0b0b0d" media="(prefers-color-scheme: dark)">
 <meta property="og:type" content="website">
-<meta property="og:image" content="{{ site.url }}/brand/og.png">
+<meta property="og:image" content="{{ ogImage }}">
 <meta property="og:image:width" content="1200">
 <meta property="og:image:height" content="630">
 <meta property="og:image:alt" content="TinkerBelle: run TypeScript against your real app.">
-<meta name="twitter:card" content="summary_large_image">
 <meta property="og:site_name" content="{{ site.name }}">
 <meta property="og:title" content="{{ headTitle }}">
 <meta property="og:description" content="{{ headDescription }}">
+@if(headUrl)
 <meta property="og:url" content="{{ headUrl }}">
+@endif
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="{{ headTitle }}">
+<meta name="twitter:description" content="{{ headDescription }}">
+<meta name="twitter:image" content="{{ ogImage }}">
+@if(structuredData)
+<script type="application/ld+json">{!! structuredData !!}</script>
+@endif
 <link rel="preload" href="/fonts/geist-latin.woff2" as="font" type="font/woff2" crossorigin>
-<link rel="preload" href="/fonts/geist-mono-latin.woff2" as="font" type="font/woff2" crossorigin>

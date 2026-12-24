@@ -1,4 +1,5 @@
 import { route } from '@stacksjs/router'
+import { handleCheckoutRequest } from '../app/Actions/Billing/CheckoutAction'
 
 /**
  * This file is the entry point for your application's API routes.
@@ -35,3 +36,5 @@ route.get('/updates/{platform}/{arch}', 'Actions/Desktop/UpdateFeedAction')
 route.get('/updates/files/{channel}/{target}/{version}/{file}', 'Actions/Desktop/UpdateArtifactAction')
 // The newest build for a platform, as a redirect. The site's download button points here.
 route.get('/download/{platform}', 'Actions/Desktop/LatestDownloadAction')
+// Start a Pro checkout session on POST only (never on GET).
+route.post('/checkout', request => handleCheckoutRequest(request))

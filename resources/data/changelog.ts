@@ -1,17 +1,10 @@
 import { readdirSync, readFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
 import process from 'node:process'
 
 /**
  * The changelog, read from `content/changelog/*.md`: one file per release.
  * Each file opens with a small front matter block and the rest is Markdown.
- *
- *   ---
- *   title: The first beta
- *   date: 2026-11-11
- *   version: 0.3.2        (omit until a build with that version exists)
- *   status: In development
- *   ---
  *
  * Entries sort newest first by `date`. A file without a title or a date is a
  * mistake in the file, so it throws here and the page fails loudly instead of
@@ -32,14 +25,70 @@ export interface ChangelogEntry {
   html: string
 }
 
-const directory = join(process.cwd(), 'content', 'changelog')
+const directory = resolve(import.meta.dir, '../../content/changelog')
 
-function sanitizeChangelogHtml(html: string): string {
-  return html
-    .replace(/<(script|iframe|object|embed|style)\b[\s\S]*?<\/\1>/gi, '')
-    .replace(/<(script|iframe|object|embed|link|meta)\b[^>]*\/?>/gi, '')
-    .replace(/\son[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '')
-    .replace(/(href|src)\s*=\s*(["'])\s*(?:javascript|vbscript|data):[^"']*\2/gi, '$1=$2#$2')
+const ALLOWED_TAGS = new Set([
+  'h1', 'h2', 'h3', 'h4', 'h5', 'h6',
+  'p', 'ul', 'ol', 'li', 'a', 'code', 'pre',
+  'strong', 'b', 'em', 'i', 'del', 's',
+  'blockquote', 'hr', 'br',
+  'table', 'thead', 'tbody', 'tr', 'th', 'td',
+])
+const VOID_TAGS = new Set(['hr', 'br'])
+const DROP_WITH_CONTENT_RE = /<(script|style|iframe|object|embed|svg|math|template|noscript)\b[^>]*>[\s\S]*?<\/\1\s*>/gi
+
+function isSafeHref(raw: string): boolean {
+  const trimmed = raw.trim()
+  if (!trimmed)
+    return false
+  if (trimmed.startsWith('/') && !trimmed.startsWith('//'))
+    return true
+  if (trimmed.startsWith('#'))
+    return true
+  try {
+    const parsed = new URL(trimmed)
+    return parsed.protocol === 'https:' || parsed.protocol === 'http:'
+  }
+  catch {
+    return false
+  }
+}
+
+function escapeAttr(value: string): string {
+  return value
+    .replaceAll('&', '&amp;')
+    .replaceAll('"', '&quot;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+}
+
+/**
+ * Strict allowlist HTML sanitizer for rendered Markdown changelog bodies.
+ * Strips all non-allowlisted tags and all attributes except safe `href` on `<a>`.
+ */
+export function sanitizeChangelogHtml(html: string): string {
+  const stripped = html
+    .replace(/<!--[\s\S]*?-->/g, '')
+    .replace(DROP_WITH_CONTENT_RE, '')
+
+  return stripped.replace(/<(\/?)([a-zA-Z][a-zA-Z0-9-]*)((?:\s+[^>"']*?(?:"[^"]*"|'[^']*'|[^\s>"']*))*\s*\/?)>/g, (_full, closing: string, rawTag: string, rawAttrs: string) => {
+    const tag = rawTag.toLowerCase()
+    if (!ALLOWED_TAGS.has(tag))
+      return ''
+    if (closing)
+      return VOID_TAGS.has(tag) ? '' : `</${tag}>`
+    if (tag === 'a') {
+      const hrefMatch = /\bhref\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i.exec(rawAttrs)
+      const href = (hrefMatch?.[1] ?? hrefMatch?.[2] ?? hrefMatch?.[3] ?? '').trim()
+      if (!isSafeHref(href))
+        return '<a>'
+      const external = /^https?:\/\//i.test(href)
+      return external
+        ? `<a href="${escapeAttr(href)}" rel="noopener noreferrer">`
+        : `<a href="${escapeAttr(href)}">`
+    }
+    return `<${tag}>`
+  })
 }
 
 function parse(slug: string, source: string): ChangelogEntry {
@@ -74,9 +123,17 @@ function parse(slug: string, source: string): ChangelogEntry {
   }
 }
 
+let cachedEntries: ChangelogEntry[] | undefined
+
 export function changelogEntries(): ChangelogEntry[] {
-  return readdirSync(directory)
+  const isProd = process.env.NODE_ENV === 'production' || process.env.APP_ENV === 'production'
+  if (isProd && cachedEntries)
+    return cachedEntries
+  const entries = readdirSync(directory)
     .filter(file => file.endsWith('.md'))
     .map(file => parse(file.slice(0, -3), readFileSync(join(directory, file), 'utf8')))
     .sort((a, b) => b.date.localeCompare(a.date))
+  if (isProd)
+    cachedEntries = entries
+  return entries
 }

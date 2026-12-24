@@ -2,54 +2,49 @@
 @section('content')
 <script server>
 /**
- * /checkout/<plan> - start a hosted checkout for the plan and send the browser
- * to it (303). An unknown plan is a 404. While checkout is closed the page
- * says so and nothing is started.
+ * /checkout/<plan> - confirmation page before starting a hosted checkout.
  *
- * One await: a view's server script may await only once.
+ * Creating a live payment session is strictly POST-only (`POST /api/checkout`)
+ * so link prefetchers, crawlers, or cross-site GET navigations never trigger
+ * checkout sessions.
  */
-import { startCheckout } from '../../../app/Billing/checkout'
+import { saleOf } from '../../../app/Billing/checkout'
+import { CHECKOUT_OPEN, formatCents, planById } from '../../../app/Billing/plans'
 
 const canonicalPath = '/pricing'
 const pageTitle = 'Checkout - TinkerBelle'
 const noindex = true
 
-const outcome = await startCheckout(params?.plan)
-
-// A session is single-use and personal: nothing may cache this answer.
 setResponseHeader('Cache-Control', 'no-store')
-if (outcome.kind === 'unknown-plan') {
-  notFound()
-}
-else if (outcome.kind === 'redirect') {
-  setResponseStatus(303)
-  setResponseHeader('Location', outcome.url)
-}
-else if (outcome.kind === 'unavailable') {
-  setResponseStatus(503)
-  console.error(`[checkout] ${params?.plan}: ${outcome.reason}`)
-}
+setResponseHeader('Referrer-Policy', 'no-referrer')
 
-const payUrl = outcome.kind === 'redirect' ? outcome.url : ''
-const closed = outcome.kind === 'closed'
-const failed = outcome.kind === 'unavailable'
+const plan = planById(params?.plan)
+const sale = saleOf(plan)
+if (!plan || !sale)
+  notFound()
+
+const checkoutOpen = CHECKOUT_OPEN
+const planId = sale?.tier ?? ''
+const planName = sale?.name ?? ''
+const planPrice = sale ? formatCents(sale.unitAmount) : ''
+const planTerms = plan?.terms ?? ''
+const maxDevices = plan?.maxDevices ?? 2
 </script>
 <section class="flex flex-col justify-center mx-auto px-4 py-24 md:px-8 md:py-32 max-w-3xl">
-  @if(payUrl)
-    <h1 class="font-semibold text-4xl text-ink tracking-tight">Taking you to the payment page.</h1>
-    <p class="mt-4 text-lg text-muted">If nothing happens, <a href="{{ payUrl }}" class="text-accent-ink underline">continue to payment</a>.</p>
-  @elseif(closed)
+  @if(checkoutOpen && planId)
+    <h1 class="font-semibold text-4xl text-ink tracking-tight">{{ planName }}</h1>
+    <p class="mt-4 text-lg text-muted">{{ planPrice }} once · Activates on {{ maxDevices }} devices. {{ planTerms }}</p>
+    <form method="POST" action="/api/checkout" class="flex flex-wrap gap-3 mt-8">
+      <input type="hidden" name="plan" value="{{ planId }}">
+      <button type="submit" class="btn btn-primary">Continue to payment</button>
+      <a href="/pricing" class="btn btn-ghost">Back to pricing</a>
+    </form>
+  @else
     <h1 class="font-semibold text-4xl text-ink tracking-tight">Checkout is not open yet.</h1>
-    <p class="mt-4 text-lg text-muted">TinkerBelle is in beta and every feature is open while it is. Licenses go on sale with the first release.</p>
+    <p class="mt-4 text-lg text-muted">TinkerBelle is in beta and every feature is open while it is. Licenses go on sale with the first stable release.</p>
     <div class="flex flex-wrap gap-3 mt-8">
       <a href="/pricing" class="btn btn-primary">Back to pricing</a>
       <a href="/download" class="btn btn-ghost">Get the beta</a>
-    </div>
-  @elseif(failed)
-    <h1 class="font-semibold text-4xl text-ink tracking-tight">Checkout is not available right now.</h1>
-    <p class="mt-4 text-lg text-muted">Nothing was charged. Please try again in a few minutes.</p>
-    <div class="flex flex-wrap gap-3 mt-8">
-      <a href="/pricing" class="btn btn-primary">Back to pricing</a>
     </div>
   @endif
 </section>

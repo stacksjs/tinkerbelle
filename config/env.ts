@@ -27,7 +27,7 @@ const envSchema = defineEnv({
 
   APP_KEY: {
     validation: schema.string(),
-    default: 'base64:1234567890',
+    default: '',
   },
 
   LOGHQ_KEY: {

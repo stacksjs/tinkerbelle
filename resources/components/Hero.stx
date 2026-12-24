@@ -48,7 +48,7 @@ function runSnippet() {
           </button>
         </div>
 
-        <div class="overflow-x-auto px-4 py-4 code" role="img" aria-label="A TypeScript snippet that finds the newest user with an example.com email address">
+        <div class="overflow-x-auto px-4 py-4 code" role="region" aria-label="Example TypeScript snippet querying the newest example.com user">
           @foreach(lines as line)
             <div class="flex gap-4 whitespace-pre"><span class="shrink-0 w-4 text-right select-none num tk-c">{{ line.number }}</span><span>@foreach(line.tokens as token)<span class="tk-{{ token.kind }}">{{ token.text }}</span>@endforeach</span></div>
           @endforeach

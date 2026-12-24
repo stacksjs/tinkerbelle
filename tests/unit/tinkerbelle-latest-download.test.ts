@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test'
-import { latestDownload, releaseRecordFromGitHub } from '../../app/Actions/Desktop/LatestDownloadAction'
+import { isSafeRedirectUrl, latestDownload, releaseRecordFromGitHub } from '../../app/Actions/Desktop/LatestDownloadAction'
 
 const at = (file: string) => `https://tinkerbelle.app/files/${file}`
 // The shape `buddy release:desktop` writes: what an app updates from, and what else a person can take.
@@ -55,5 +55,11 @@ describe('the newest build for a platform', () => {
     expect(latestDownload(gh!, 'macos')).toContain('darwin-arm64.dmg')
     expect(latestDownload(gh!, 'linux', undefined, 'tar.gz')).toContain('linux-x64.tar.gz')
     expect(latestDownload(gh!, 'windows')).toContain('win32-x64.msi')
+    // Explicit arch must NOT silently redirect to a different architecture
+    expect(latestDownload(gh!, 'macos', 'x64')).toBeNull()
+    expect(isSafeRedirectUrl('https://github.com/stacksjs/tinkerbelle/releases/download/v0.2.8/a.dmg')).toBe(true)
+    expect(isSafeRedirectUrl('https://evil.example/malware.dmg')).toBe(false)
+    expect(isSafeRedirectUrl('/api/updates/files/stable/darwin-arm64/0.2.8/a.zip')).toBe(true)
+    expect(isSafeRedirectUrl('/api/updates/files/../../etc/passwd')).toBe(false)
   })
 })

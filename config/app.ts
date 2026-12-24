@@ -12,7 +12,7 @@ export default {
   name: env.APP_NAME ?? 'TinkerBelle',
   // Shown on the starter page, the coming-soon page, and any page that sets
   // no description of its own.
-  description: '',
+  description: 'TinkerBelle is a desktop app for macOS, Windows and Linux that runs TypeScript against a booted Stacks app, locally or on a remote target.',
   env: env.APP_ENV ?? 'local',
   url: env.APP_URL ?? 'stacks.localhost',
   redirectUrls: [],
@@ -43,7 +43,7 @@ export default {
     },
     robots: {
       // Added to the default '/api/'.
-      disallow: [],
+      disallow: ['/checkout/', '/thanks'],
     },
   },
 } satisfies AppConfig

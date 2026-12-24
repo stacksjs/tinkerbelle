@@ -58,7 +58,7 @@ const releaseVersion = release.version
       </li>
     @endforeach
   </ul>
-  <p class="mt-6 max-w-[62ch] leading-relaxed text-muted reveal">The <a href="/changelog" class="link">changelog</a> records what each build changed.</p>
+  <p class="mt-6 max-w-[62ch] leading-relaxed text-muted reveal">The <a href="/changelog" class="link">changelog</a> records what each build changed. Verify checksums against <a href="https://github.com/stacksjs/tinkerbelle/releases/latest/download/SHA256SUMS.txt" class="link" rel="noopener noreferrer">SHA256SUMS.txt</a>.</p>
 </section>
 
 <Faq :items="downloadFaqs" heading="About the beta" />

@@ -17,7 +17,7 @@ const checkoutOpen = CHECKOUT_OPEN
   @if(!checkoutOpen)
     <p class="flex gap-2 items-start mt-6 max-w-[60ch] font-medium text-accent-ink rise" style="--i: 2">
       <span class="shrink-0 mt-0.5 size-5 i-hugeicons-wrench-01" aria-hidden="true"></span>
-      TinkerBelle is in development, so nothing is on sale yet. These are the prices checkout will open with.
+      TinkerBelle is in public beta — every Pro feature is open to try right now, and checkout opens with the first stable release.
     </p>
   @endif
 </section>

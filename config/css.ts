@@ -1,4 +1,5 @@
 import type { CssOptions } from '@stacksjs/ts-css/engine'
+import process from 'node:process'
 
 /**
  * ts-css (utility CSS) — content globs for STX views.
@@ -28,7 +29,7 @@ export default {
    * layer of the generated CSS either way, which is what the key was reaching
    * for.
    */
-  minify: false,
+  minify: process.env.NODE_ENV === 'production' || process.env.APP_ENV === 'production',
 
   /*
    * Classes that only exist at runtime, so no file names them: an icon chosen

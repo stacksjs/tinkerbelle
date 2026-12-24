@@ -1,3 +1,5 @@
+import { formatCents, planById } from '~/app/Billing/plans'
+
 /**
  * Questions and answers, grouped by the page that asks them. Each answer
  * states only what is decided; where something is not settled it says so.
@@ -7,6 +9,12 @@ export interface FaqItem {
   q: string
   a: string
 }
+
+const standardPlan = planById('standard')!
+const lifetimePlan = planById('lifetime')!
+const standardPrice = formatCents(standardPlan.priceCents)
+const lifetimePrice = formatCents(lifetimePlan.priceCents)
+const maxDevices = standardPlan.maxDevices ?? 2
 
 export const homeFaqs: FaqItem[] = [
   {
@@ -27,7 +35,7 @@ export const homeFaqs: FaqItem[] = [
   },
   {
     q: 'Is it free?',
-    a: 'Local projects and the sandbox are free. Pro adds remote targets, AI and the built-in MCP server, for $39 with a year of updates or $149 for a lifetime license. Every feature is open while TinkerBelle is in beta.',
+    a: `Local projects and the sandbox are free. Pro adds remote targets, AI and the built-in MCP server, for ${standardPrice} with a year of updates or ${lifetimePrice} for a lifetime license. Every feature is open while TinkerBelle is in beta.`,
   },
 ]
 
@@ -42,11 +50,11 @@ export const pricingFaqs: FaqItem[] = [
   },
   {
     q: 'How many devices can I use?',
-    a: 'A Pro Standard license activates on 2 devices.',
+    a: `Both Pro Standard and Pro Lifetime activate on ${maxDevices} devices.`,
   },
   {
     q: 'What does the AI cost?',
-    a: 'Nothing from us. You bring an API key from your own provider and pay them for what you use.',
+    a: 'Nothing from us. You bring an API key from your own provider (or run Ollama locally) and pay them directly for what you use.',
   },
   {
     q: 'Is there a team plan?',

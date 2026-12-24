@@ -22,9 +22,13 @@ import { decryptValue } from '@stacksjs/env/crypto'
 
 const LOCAL = /^(?:localhost|127\.0\.0\.1|\[::1\]|.*\.localhost|.*\.test)$/i
 
+function isEncryptedValue(text: string): boolean {
+  return text.startsWith('encrypted:') || text.startsWith('enc:')
+}
+
 function hostOf(value: string | undefined): string | null {
   const text = (value ?? '').trim().replace(/^["']|["']$/g, '')
-  if (!text || text.startsWith('encrypted:'))
+  if (!text || isEncryptedValue(text))
     return null
   try {
     const url = new URL(/^[a-z][a-z0-9+.-]*:\/\//i.test(text) ? text : `https://${text}`)
@@ -57,7 +61,7 @@ function productionValue(name: string, root: string): string | undefined {
     if (!match)
       continue
     const value = match[1]!.trim().replace(/^["']|["']$/g, '')
-    if (!value.startsWith('encrypted:'))
+    if (!isEncryptedValue(value))
       return value
     const key = productionKey(root)
     if (!key)
