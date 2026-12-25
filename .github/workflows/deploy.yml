@@ -86,10 +86,8 @@ jobs:
     environment: ${{ github.event.inputs.environment || 'production' }}
 
     steps:
-      # A fresh app has nowhere to deploy to, and a red X on day one is worse
-      # than no deploy, so every step below is gated on the two secrets that
-      # cannot be defaulted. Without them this finishes green with a notice
-      # saying exactly what to add.
+      # This app is live, so a deploy with no credentials has to fail. It used to
+      # finish green, which hid that pushes were not being released.
       #
       # Checked here rather than in `if:` on the job, because a job-level
       # condition cannot read `secrets`.
@@ -103,7 +101,8 @@ jobs:
             echo 'configured=true' >> "$GITHUB_OUTPUT"
           else
             echo 'configured=false' >> "$GITHUB_OUTPUT"
-            echo '::notice::Deployment is not configured, so this run did nothing. Add DEPLOY_SSH_KEY (a private key the target server trusts) and DOTENV_PRIVATE_KEY_PRODUCTION (from .env.keys) to deploy on every green push to main.'
+            echo '::error::Deployment is not configured, so nothing was deployed. Add DEPLOY_SSH_KEY (a private key the target server trusts) and DOTENV_PRIVATE_KEY_PRODUCTION (from .env.keys) to deploy on every green push to main.'
+            exit 1
           fi
 
       - name: Checkout
@@ -124,6 +123,22 @@ jobs:
       - name: Install dependencies
         if: steps.check.outputs.configured == 'true'
         run: bun install --frozen-lockfile
+
+      # This repository is public, so the server's address and the encrypted
+      # .env.production are secrets.
+      # The deploy finds the server from this record and needs no provider token.
+      # Without .env.production it would generate a new APP_KEY on every deploy.
+      - name: Restore the settings kept out of the repository
+        if: steps.check.outputs.configured == 'true'
+        env:
+          DEPLOY_SERVER_STATE: ${{ secrets.DEPLOY_SERVER_STATE }}
+          DOTENV_PRODUCTION: ${{ secrets.DOTENV_PRODUCTION }}
+        run: |
+          [ -n "$DEPLOY_SERVER_STATE" ] || { echo "::error::Add DEPLOY_SERVER_STATE: the contents of storage/cloud/state/fettler-production.json."; exit 1; }
+          mkdir -p storage/cloud/state
+          printf '%s\n' "$DEPLOY_SERVER_STATE" > storage/cloud/state/fettler-production.json
+          [ -n "$DOTENV_PRODUCTION" ] || { echo "::error::Add DOTENV_PRODUCTION: the contents of the encrypted .env.production."; exit 1; }
+          printf '%s\n' "$DOTENV_PRODUCTION" > .env.production
 
       # The deploy talks to the server as root over SSH with BatchMode on, so
       # the key has to be in an agent before it runs — there is no prompt to
