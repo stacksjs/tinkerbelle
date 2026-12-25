@@ -1,6 +1,22 @@
 PRAGMA foreign_keys=OFF;
 BEGIN;
 
+-- The commerce bundle is off here, so production never got its license_keys
+-- table. Start from an empty one there; an existing table is left as it is.
+CREATE TABLE IF NOT EXISTS "license_keys" (
+  "id" INTEGER PRIMARY KEY AUTOINCREMENT,
+  "key" TEXT not null,
+  "template" TEXT not null,
+  "expiry_date" TEXT,
+  "status" TEXT,
+  "customer_id" INTEGER,
+  "product_id" INTEGER,
+  "order_id" INTEGER,
+  "created_at" TEXT not null default CURRENT_TIMESTAMP,
+  "updated_at" TEXT,
+  "uuid" TEXT
+);
+
 CREATE TABLE "_qb_tmp_license_keys" (
   "id" INTEGER PRIMARY KEY AUTOINCREMENT,
   "key" TEXT not null,
