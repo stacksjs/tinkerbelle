@@ -319,7 +319,7 @@ describe('pending request cleanup on crash and timeout', () => {
     const silentScript = `
       import { writeSync } from 'node:fs'
       writeSync(1, '\\x1E' + JSON.stringify({ type: 'ready', session: { cwd: process.cwd(), booted: false, bun: Bun.version, warnings: [] }, protocol: 2 }) + '\\n')
-      await new Promise(() => {})
+      setInterval(() => {}, 60_000)
     `
     const runner = track(new Runner({ command: [process.execPath, '-e', silentScript] }))
     await runner.ready
