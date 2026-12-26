@@ -117,7 +117,7 @@ jobs:
           chmod +x appimagetool
           sudo mv appimagetool /usr/local/bin/appimagetool
 
-      - name: Build, smoke-test & package slim home-app desktop app
+      - name: Build, smoke-test & package slim home desktop app
         shell: bash
         env:
           APP_URL: ${{ vars.APP_URL || 'https://tinkerbelle.app' }}

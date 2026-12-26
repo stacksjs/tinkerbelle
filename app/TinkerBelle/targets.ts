@@ -259,7 +259,7 @@ export async function commandFor(
   return localCommand({ directory: root, boot, bun, isolateConfig: options.isolateBunConfig === true })
 }
 
-/** Whether the current host executable is itself Bun (dev/test) rather than the slim `home-app` desktop binary. */
+/** Whether the current host executable is itself Bun (dev/test) rather than the `home` binary of the desktop app. */
 export function isBunRuntimeExecutable(execPath: string = process.execPath): boolean {
   if (typeof Bun !== 'undefined' && typeof Bun.version === 'string' && Bun.version.includes('-home'))
     return false
@@ -269,8 +269,8 @@ export function isBunRuntimeExecutable(execPath: string = process.execPath): boo
 
 /**
  * Find the Bun executable on this machine for running local & sandbox sessions.
- * In development/tests (under Bun) this is `process.execPath`; in the slim
- * `home-app` packaged app it resolves the installed `bun` binary on PATH or in
+ * In development/tests (under Bun) this is `process.execPath`; in the
+ * packaged app, which runs on `home`, it resolves the installed `bun` binary on PATH or in
  * standard install directories.
  */
 export function resolveBunExecutable(): string {

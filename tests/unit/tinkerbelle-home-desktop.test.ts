@@ -1,6 +1,7 @@
 import { Buffer } from 'node:buffer'
 import { describe, expect, test } from 'bun:test'
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { execFileSync } from 'node:child_process'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { gzipSync } from 'node:zlib'
@@ -14,7 +15,7 @@ import { DEFAULT_PREFERENCES, mergePreferences } from '../../app/TinkerBelle/pre
 import { assertReadOnlySql, lookupConfigPath, redactConfigValue, redactUrlCredentials } from '../../app/TinkerBelle/protocol'
 import { Store } from '../../app/TinkerBelle/store'
 import { isBunRuntimeExecutable, resolveBunExecutable, summarize } from '../../app/TinkerBelle/targets'
-import { crc32, patchPeSubsystemGui, writeStandaloneHomeApp } from '../../bin/build-desktop-home'
+import { crc32, HOME_ASSETS, HOME_TAG, patchPeSubsystemGui, resolveHomeRuntime, sha256File, writeStandaloneHomeApp } from '../../bin/build-desktop-home'
 import { exportResultAs, normalizeSqlFingerprint } from '../../resources/functions/power-tools'
 import { viewRows } from '../../resources/functions/tinker-table'
 
@@ -70,7 +71,69 @@ describe('desktop view optimizer and compressed asset handler', () => {
   })
 })
 
-describe('home-app standalone packer', () => {
+describe('home runtime', () => {
+  test('pins the single home release with a SHA-256 for every target', () => {
+    for (const target of ['darwin-arm64', 'linux-x64', 'windows-x64'] as const) {
+      const asset = HOME_ASSETS[target]
+      expect(asset.url).toBe(`https://github.com/home-lang/home/releases/download/${HOME_TAG}/${asset.filename}`)
+      expect(asset.filename).toStartWith(`home-${target}.`)
+      expect(asset.sha256).toMatch(/^[0-9a-f]{64}$/)
+    }
+  })
+
+  test('refuses a cached or downloaded archive that does not match its digest', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'tb-home-cache-'))
+    const cacheDir = join(root, 'storage/framework/cache/home', HOME_TAG)
+    mkdirSync(cacheDir, { recursive: true })
+    const archive = join(cacheDir, HOME_ASSETS['darwin-arm64'].filename)
+    writeFileSync(archive, 'tampered')
+    const realFetch = globalThis.fetch
+    const requested: string[] = []
+    globalThis.fetch = (async (url: string) => {
+      requested.push(String(url))
+      return new Response('also tampered')
+    }) as unknown as typeof fetch
+    try {
+      await expect(resolveHomeRuntime('darwin-arm64', root)).rejects.toThrow('SHA-256 mismatch')
+      expect(requested).toEqual([HOME_ASSETS['darwin-arm64'].url])
+      expect(existsSync(archive)).toBe(false)
+      expect(readdirSync(cacheDir)).toEqual([])
+    }
+    finally {
+      globalThis.fetch = realFetch
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  test('unpacks the binary from both archive formats', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'tb-home-unpack-'))
+    const cacheDir = join(root, 'storage/framework/cache/home', HOME_TAG)
+    mkdirSync(cacheDir, { recursive: true })
+    const saved = { ...HOME_ASSETS }
+    try {
+      for (const target of ['darwin-arm64', 'windows-x64'] as const) {
+        const asset = HOME_ASSETS[target]
+        const source = mkdtempSync(join(root, 'source-'))
+        writeFileSync(join(source, asset.binary), `binary for ${target}`)
+        const archive = join(cacheDir, asset.filename)
+        if (asset.filename.endsWith('.zip'))
+          execFileSync('zip', ['-qj', archive, join(source, asset.binary)])
+        else
+          execFileSync('tar', ['-czf', archive, '-C', source, asset.binary])
+        HOME_ASSETS[target] = { ...asset, sha256: sha256File(archive) }
+        const binary = await resolveHomeRuntime(target, root)
+        expect(binary).toEndWith(target === 'windows-x64' ? 'home-windows-x64.exe' : 'home-darwin-arm64')
+        expect(readFileSync(binary, 'utf8')).toBe(`binary for ${target}`)
+      }
+    }
+    finally {
+      Object.assign(HOME_ASSETS, saved)
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+})
+
+describe('home standalone packer', () => {
   test('writeStandaloneHomeApp emits HOMEAPP2 gzip trailer and patches PE GUI subsystem', () => {
     const dir = mkdtempSync(join(tmpdir(), 'tb-home-pack-'))
     try {
@@ -84,7 +147,7 @@ describe('home-app standalone packer', () => {
       pe.writeUInt16LE(0x20B, peOff + 24)
       pe.writeUInt16LE(3, peOff + 24 + 68)
 
-      const runtime = join(dir, 'home-app.exe')
+      const runtime = join(dir, 'home.exe')
       const out = join(dir, 'TinkerBelle.exe')
       writeFileSync(runtime, pe)
 
@@ -110,11 +173,11 @@ describe('home-app standalone packer', () => {
 })
 
 describe('TinkerBelle core improvements', () => {
-  test('isBunRuntimeExecutable distinguishes Bun from packaged home-app binaries and resolves Bun', () => {
+  test('isBunRuntimeExecutable distinguishes Bun from the packaged home binary and resolves Bun', () => {
     expect(isBunRuntimeExecutable('/usr/local/bin/bun')).toBe(true)
     expect(isBunRuntimeExecutable('C:\\Users\\dev\\.bun\\bin\\bun.exe')).toBe(true)
     expect(isBunRuntimeExecutable('/Applications/TinkerBelle.app/Contents/MacOS/TinkerBelle')).toBe(false)
-    expect(isBunRuntimeExecutable('/tmp/home-app')).toBe(false)
+    expect(isBunRuntimeExecutable('/tmp/home')).toBe(false)
     expect(resolveBunExecutable().length).toBeGreaterThan(0)
   })
 

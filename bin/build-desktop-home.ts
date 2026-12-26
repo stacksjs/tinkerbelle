@@ -1,13 +1,11 @@
 #!/usr/bin/env bun
 /**
  * Builds and packages slim cross-platform TinkerBelle desktop apps powered by
- * Home's standalone `home-app` runtime (`home-lang/home`) and Craft (`craft-native/craft`).
+ * the single `home` binary (`home-lang/home`) and Craft (`craft-native/craft`).
  *
- * Compared to `bun build --compile` (~116 MB per platform), `home-app` + `HOMEAPP2`
- * gzip-compressed bundles + slim `craft-webview` cut desktop app sizes by ~10-15x:
- *   - macOS arm64:  ~7.5 MB .app (~4-5 MB .dmg / .zip)
- *   - Linux x64:    ~12-15 MB installers (.AppImage, .deb, .rpm, .tar.gz)
- *   - Windows x64:  ~12-15 MB installers (.msi, .zip)
+ * `home` holds the runtime and the compiler (~20 MB). With a zstd-compressed
+ * bundle and slim `craft-webview` the macOS arm64 .app is ~22 MB, compared to
+ * ~116 MB per platform for `bun build --compile`.
  *
  * Usage:
  *   bun bin/build-desktop-home.ts --target darwin-arm64 --package
@@ -32,7 +30,7 @@ import {
   writeFileSync,
 } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { basename, dirname, join, relative, resolve, sep } from 'node:path'
+import { basename, dirname, extname, join, relative, resolve, sep } from 'node:path'
 import process from 'node:process'
 import { gzipSync } from 'node:zlib'
 import {
@@ -54,32 +52,41 @@ import {
   windowsRuntimeCompanions,
 } from '@stacksjs/desktop-build'
 
-export type HomeAppTarget = 'darwin-arm64' | 'linux-x64' | 'windows-x64'
+export type HomeTarget = 'darwin-arm64' | 'linux-x64' | 'windows-x64'
 
-export interface HomeAppAsset {
+export interface HomeAsset {
+  /** Release archive holding the single `home` binary. */
   readonly filename: string
+  /** Name of the binary inside the archive. */
+  readonly binary: string
   readonly url: string
+  /** SHA-256 of the archive. */
   readonly sha256: string
 }
 
-export const HOME_APP_TAG = 'home-app-v0.3.6'
+export const HOME_TAG = 'v0.1.0'
 export const CRAFT_VERSION = '0.0.588'
 
-export const HOME_APP_ASSETS: Record<HomeAppTarget, HomeAppAsset> = {
+const HOME_RELEASE = `https://github.com/home-lang/home/releases/download/${HOME_TAG}`
+
+export const HOME_ASSETS: Record<HomeTarget, HomeAsset> = {
   'darwin-arm64': {
-    filename: 'home-app-darwin-arm64',
-    url: `https://github.com/home-lang/home/releases/download/${HOME_APP_TAG}/home-app-darwin-arm64`,
-    sha256: '3f564bf95af7590f72f88eb4e8c87979ed8697f8c2718fbd68a21214b3031dd6',
+    filename: 'home-darwin-arm64.tar.gz',
+    binary: 'home',
+    url: `${HOME_RELEASE}/home-darwin-arm64.tar.gz`,
+    sha256: '9adc6ac1915ff521f4493ddfb506cb5bffd99333d70cdd7eb823332eba0700a3',
   },
   'linux-x64': {
-    filename: 'home-app-linux-x64',
-    url: `https://github.com/home-lang/home/releases/download/${HOME_APP_TAG}/home-app-linux-x64`,
-    sha256: 'b77a6358b9ec5e3d67f06d222f94c52e2efa38d26f63bd8bc670bb60f0c7e379',
+    filename: 'home-linux-x64.tar.gz',
+    binary: 'home',
+    url: `${HOME_RELEASE}/home-linux-x64.tar.gz`,
+    sha256: '05c74dcb2ce0ba528827fa3659ca1f5530afa91fa2832f936aa185b7e6891ffd',
   },
   'windows-x64': {
-    filename: 'home-app-windows-x64.exe',
-    url: `https://github.com/home-lang/home/releases/download/${HOME_APP_TAG}/home-app-windows-x64.exe`,
-    sha256: '75542ca2a4fe606d292fff115df10a5fb57ec71015350e37d7b70a5de8d236fc',
+    filename: 'home-windows-x64.zip',
+    binary: 'home.exe',
+    url: `${HOME_RELEASE}/home-windows-x64.zip`,
+    sha256: 'fe5dcf58e32b3f0061155be29e7f82c4a3c0dfa0cf4e46912cb7be7819ba2233',
   },
 }
 
@@ -242,56 +249,80 @@ export function writeStandaloneHomeApp(
   }
 }
 
-export function homeAppTargetFor(desktopTarget: string): HomeAppTarget {
+export function homeTargetFor(desktopTarget: string): HomeTarget {
   if (desktopTarget === 'darwin-arm64')
     return 'darwin-arm64'
   if (desktopTarget === 'linux-x64')
     return 'linux-x64'
   if (desktopTarget === 'win32-x64')
     return 'windows-x64'
-  throw new Error(`No home-app runtime published for desktop target "${desktopTarget}". Supported: darwin-arm64, linux-x64, win32-x64.`)
+  throw new Error(`The desktop app is not built for "${desktopTarget}". Supported: darwin-arm64, linux-x64, win32-x64.`)
 }
 
-export async function resolveHomeAppBinary(target: HomeAppTarget, root: string): Promise<string> {
-  const asset = HOME_APP_ASSETS[target]
-  const envKey = `HOME_APP_RUNTIME_${target.toUpperCase().replace(/-/g, '_')}`
-  const override = [process.env[envKey], process.env.HOME_APP_RUNTIME].find(v => Boolean(v?.trim()))
+/** Unpack the `home` binary from a verified release archive into `cacheDir`. */
+function unpackHome(archive: string, asset: HomeAsset, cacheDir: string): string {
+  const scratch = mkdtempSync(join(cacheDir, 'unpack-'))
+  try {
+    // Windows runs its own bsdtar by path: the GNU tar of Git Bash, first on PATH in CI, reads neither zip files nor drive-letter paths.
+    const tar = process.platform === 'win32'
+      ? join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'tar.exe')
+      : 'tar'
+    const command = asset.filename.endsWith('.zip') && process.platform === 'linux'
+      ? ['unzip', '-q', archive, '-d', scratch]
+      : [tar, '-xf', archive, '-C', scratch]
+    runCommand(command, `Unpacking ${asset.filename}`)
+    const unpacked = join(scratch, asset.binary)
+    if (!existsSync(unpacked))
+      throw new Error(`${asset.filename} does not contain ${asset.binary}`)
+    chmodSync(unpacked, 0o755)
+    const binary = join(cacheDir, asset.filename.replace(/\.(?:tar\.gz|zip)$/, extname(asset.binary)))
+    renameSync(unpacked, binary)
+    return binary
+  }
+  finally {
+    rmSync(scratch, { recursive: true, force: true })
+  }
+}
+
+/**
+ * The `home` binary for a target: `HOME_RUNTIME_<TARGET>` or `HOME_RUNTIME` when
+ * set, else the pinned release. The archive's SHA-256 is checked on every call and
+ * the binary unpacked from it again, so a changed cache file never reaches a build.
+ */
+export async function resolveHomeRuntime(target: HomeTarget, root: string): Promise<string> {
+  const asset = HOME_ASSETS[target]
+  const envKey = `HOME_RUNTIME_${target.toUpperCase().replace(/-/g, '_')}`
+  const override = [process.env[envKey], process.env.HOME_RUNTIME].find(v => Boolean(v?.trim()))
   if (override) {
     const resolved = resolve(override.trim())
     if (!existsSync(resolved))
-      throw new Error(`Configured ${envKey}/HOME_APP_RUNTIME does not exist: ${resolved}`)
+      throw new Error(`Configured ${envKey}/HOME_RUNTIME does not exist: ${resolved}`)
     return resolved
   }
 
-  const cacheDir = join(root, 'storage/framework/cache/home-app', HOME_APP_TAG)
-  const cached = join(cacheDir, asset.filename)
-  const verifyHash = !asset.sha256.startsWith('PENDING_')
-  if (existsSync(cached)) {
-    if (!verifyHash || sha256File(cached) === asset.sha256) {
-      if (process.platform !== 'win32' && !cached.endsWith('.exe'))
-        chmodSync(cached, 0o755)
-      return cached
-    }
-    rmSync(cached, { force: true })
+  const cacheDir = join(root, 'storage/framework/cache/home', HOME_TAG)
+  const archive = join(cacheDir, asset.filename)
+  if (existsSync(archive)) {
+    if (sha256File(archive) === asset.sha256)
+      return unpackHome(archive, asset, cacheDir)
+    rmSync(archive, { force: true })
   }
 
   mkdirSync(cacheDir, { recursive: true })
-  console.log(`[home-app] Fetching ${asset.url}`)
+  console.log(`[home] Fetching ${asset.url}`)
   const response = await fetch(asset.url, { redirect: 'follow' })
   if (!response.ok)
     throw new Error(`Could not download ${asset.url}: HTTP ${response.status}`)
 
   const bytes = Buffer.from(await response.arrayBuffer())
   const actual = createHash('sha256').update(bytes).digest('hex')
-  if (verifyHash && actual !== asset.sha256)
+  if (actual !== asset.sha256)
     throw new Error(`SHA-256 mismatch for ${asset.url}: expected ${asset.sha256}, got ${actual}`)
 
-  const tmp = `${cached}.${process.pid}.tmp`
+  const tmp = `${archive}.${process.pid}.tmp`
   writeFileSync(tmp, bytes)
-  if (process.platform !== 'win32' && !cached.endsWith('.exe'))
-    chmodSync(tmp, 0o755)
-  renameSync(tmp, cached)
-  return cached
+  renameSync(tmp, archive)
+  return unpackHome(archive, asset, cacheDir)
 }
 
 function escapeRegExp(value: string): string {
@@ -349,7 +380,7 @@ export async function bundleEntryForHomeApp(entrypoint: string, virtualOutfile: 
   })
 
   if (!built.success || !built.outputs[0])
-    throw new Error(`Bundling ${entrypoint} for home-app failed: ${built.logs.map(l => l.message).join('; ')}`)
+    throw new Error(`Bundling ${entrypoint} for home failed: ${built.logs.map(l => l.message).join('; ')}`)
 
   const rawCode = (await built.outputs[0].text())
     .replace(/^#![^\n]*\n/, '')
@@ -457,7 +488,7 @@ function packageMacosApp(options: {
   mkdirSync(resourcesDir, { recursive: true })
 
   // Keep the Mach-O binary completely unmodified so macOS strict codesign & notarization pass;
-  // unified `home` / `home-app` automatically decompresses `../Resources/launcher.bundle.js.zst`.
+  // `home` decompresses `../Resources/launcher.bundle.js.zst`.
   const executable = join(macosDir, config.executable)
   const runtimeDest = join(macosDir, 'craft-runtime')
   copyFileSync(runtimeBinary, executable)
@@ -578,7 +609,7 @@ function packageLinuxApp(options: {
   chmodSync(binPath, 0o755)
   chmodSync(runtimePath, 0o755)
 
-  // Strip craft-runtime on Linux if strip is available (never strip home-app, which carries HOMEAPP2/3 trailer at EOF).
+  // Strip craft-runtime on Linux if strip is available (never strip the agent binary, which carries a HOMEAPP trailer at EOF).
   if (process.platform === 'linux' && Bun.which('strip')) {
     Bun.spawnSync(['strip', '--strip-unneeded', runtimePath], { stdout: 'ignore', stderr: 'ignore' })
   }
@@ -943,13 +974,13 @@ if (import.meta.main) {
 
   for (const target of targets) {
     const { platform, arch } = splitDesktopTarget(target)
-    const homeTarget = homeAppTargetFor(target)
+    const homeTarget = homeTargetFor(target)
     const outDir = join(output, target)
     rmSync(outDir, { recursive: true, force: true })
     mkdirSync(outDir, { recursive: true })
 
-    const [homeAppBin, craftRuntime] = await Promise.all([
-      resolveHomeAppBinary(homeTarget, root),
+    const [homeBin, craftRuntime] = await Promise.all([
+      resolveHomeRuntime(homeTarget, root),
       resolveSlimCraftRuntime(target, root),
     ])
 
@@ -994,7 +1025,7 @@ if (import.meta.main) {
     if (platform === 'darwin') {
       const compressedBundle = Buffer.from(Bun.zstdCompressSync(Buffer.from(bundleJs, 'utf8'), { level: 19 }))
       console.log(
-        `[desktop-home] ${target}: runtime ${(statSync(homeAppBin).size / 1048576).toFixed(2)} MiB + `
+        `[desktop-home] ${target}: runtime ${(statSync(homeBin).size / 1048576).toFixed(2)} MiB + `
         + `Resources/launcher.bundle.js.zst ${(Buffer.byteLength(bundleJs) / 1024).toFixed(0)} KB -> ${(compressedBundle.byteLength / 1024).toFixed(0)} KB zstd | `
         + `craft ${(statSync(craftRuntime).size / 1048576).toFixed(2)} MiB`,
       )
@@ -1002,7 +1033,7 @@ if (import.meta.main) {
         config,
         root,
         target,
-        runtimeBinary: homeAppBin,
+        runtimeBinary: homeBin,
         compressedBundle,
         craftRuntime,
         outDir,
@@ -1012,7 +1043,7 @@ if (import.meta.main) {
     }
     else {
       const agentOut = join(work, platform === 'win32' ? `agent-${target}.exe` : `agent-${target}`)
-      const sizes = writeStandaloneHomeApp(homeAppBin, bundleJs, agentOut, {
+      const sizes = writeStandaloneHomeApp(homeBin, bundleJs, agentOut, {
         windowsGui: platform === 'win32',
         compress: 'zstd',
       })
